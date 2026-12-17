@@ -1,36 +1,101 @@
 # 多备一份 · Duobei
 
-开源自托管多节点备份面板（Go 单二进制控制面 + Agent + 内嵌 React/React Flow 控制台）。
+开源自托管多节点备份面板 —— **Go 单二进制（零 CGO）** + **内嵌 React / React Flow 双视图控制台** + **纯 Go SQLite**。
 
-> 设计基线与演进路线：[ROADMAP.md](ROADMAP.md) · [技术设计目录](docs/README.md) · [分阶段任务清单](docs/TASKS.md) · [独立恢复手册](docs/RECOVERY_GUIDE.md)
+面向个人及中小团队自建场景：支持无公网 IP 节点主动接入、已有 Restic 仓库零写入只读导入、多目标分支独立调度、离线可验证加密分卷与增量归档链、受控自动清理保护、跨平台桌面 Agent 以及直连失败后的可选端到端加密中继。
 
-## v0.1（P1 + P2 + P3）已实现能力
+> 路线与文档：[开发路线图](ROADMAP.md) · [技术设计目录](docs/README.md) · [分阶段任务清单](docs/TASKS.md) · [独立恢复手册](docs/RECOVERY_GUIDE.md) · [贡献指南](CONTRIBUTING.md) · [安全反馈](SECURITY.md)
 
-### P1 · 本机原型与安全地基
-- **单二进制多入口**：`duobei server`（控制面 + 内嵌 React 控制台）、`duobei agent`（设备身份/能力探测/主动出站 WSS）、`duobei watchdog`（脱离进程组的独立停服复服看护）、`duobei version`。
-- **SQLite 版本化迁移**：严格开启外键与 WAL，升级前自动 `VACUUM INTO` 备份、校验和核验与高版本拒开保护。
-- **单管理员与主密钥分离凭据库**：一次性 `setup.token`、Argon2id 会话与 CSRF 校验、AES-256-GCM 信封加密，支持自动解锁（受限密钥文件 / Docker Secret）、手动口令解锁与主密钥轮换。
-- **已有 Restic 仓库只读导入与 SQLite 在线导出**：分离导入/新建入口，只读导入全程 `--no-lock` + 外部缓存零写入；SQLite 使用 `VACUUM INTO` + `PRAGMA integrity_check` 在线导出并自动排除活动 WAL/SHM。
+---
 
-### P2 · 跨机调度与双视图编辑
-- **无公网 IP 节点主动接入**：一次性注册码、Ed25519 挑战签名、出站 WSS（可选 mTLS）、15s 心跳、90s 租约续期、节点吊销与本地尝试日志断线对账。
-- **版本化脚本与隔离**：脚本正文 Vault 加密，节点本机独立授权开关（服务端无法开启），剥离工具/主密钥环境变量与进程组超时强杀。
-- **分支独立时钟与物理仓库锁**：支持 `manual` / `on_success` / `interval` / 跨月 `calendar` / 五字段 `cron`、IANA 时区与夏令时、`all` / `last_per_day` / `latest_in_window` 选版、`merge` / `replay` / `skip` 补跑；按规范化 `physical_key` 排序加锁、写者优先与节点并发槽位限额。
-- **React Flow 双视图控制台 + SSE**：画布与表单共享单一草稿，拖拽仅更新独立 `layoutRev` 不改变执行 `rev`，支持未来 5 次触发预览、多后端探测（`rest-server` / S3 R2 / Rclone OneDrive / WebDAV OpenList）、Rclone `/dev/shm` 令牌续期与 Webhook 告警。
+## 核心特性（P1–P6 全阶段已实现）
 
-### P3 · v0.1 多目标复制与独立灾难恢复
-- **在线跨仓精确复制与三种离线签名归档**：按精确快照 ID 执行 `restic copy`；支持 `tar_zst`（须显式确认明文）、`tar_zst_age`（标准 X25519 age 公钥加密）与 `restic_tar`（独立加密仓库包），自动拆分有序 SHA-256 分卷并用 Ed25519 签署 `manifest.sig`，支持同集合缺卷断点补传。
-- **模式降级与预算保护**：认证失败先重授权、限流退避、持续锁不兼容按授权与空间/流量预算切换隔离归档前缀，加密分支永不自动降级明文。
-- **独立口令加密 Recovery Kit 与面板自备**：按目的地导出限时单次下载的 `.duobei-kit.enc`（含原生恢复命令、凭证、验签公钥与批次索引），支持脱离面板/A/B 独立还原；提供控制面 SQLite 一致性自备导出。
-- **安全手动维护**：预览精确快照与受保护排除原因（外部导入、活跃保护引用、未达标异地副本），执行前再次鉴权并在独占锁内复算防漂移（v0.1 自动清理保持关闭）。
+### 1. 控制面、身份安全与凭据库
+- **单二进制多入口**：`duobei server`（控制面 + 内嵌控制台）、`duobei agent`（主动出站 WSS 节点）、`duobei watchdog`（脱离进程组的独立停服复服看护）、`duobei version`。
+- **SQLite 版本化迁移（Schema v6）**：严格开启 `PRAGMA foreign_keys=ON` 与 WAL 模式，升级前自动执行 `VACUUM INTO` 备份、SHA-256 校验和核验与高版本数据库拒开保护。
+- **主密钥分离凭据库**：一次性 `setup.token` 单管理员初始化、Argon2id 会话 + CSRF 校验；每条密钥采用独立随机 DEK 的 **AES-256-GCM 信封加密（绑定 AAD）**，支持独立受限密钥文件 / Docker Secret 自动解锁、手动口令解锁与主密钥轮换。
+- **灾备暂停重建**：支持 `duobei server --paused` 从控制面一致性自备（`sbk_*.sqlite`）安全重建，核验密钥、历史与在线 Agent 对账后再恢复调度。
 
-## 快速构建与启动
+### 2. 已有仓库保护、应用采集与扩展引擎
+- **已有 Restic 仓库只读导入**：与「新建仓库」入口严格分离，默认只读且采用 `--no-lock` + 外部缓存，导入/列举/恢复/软解绑全程零写入；写入与维护权限独立开启。
+- **SQLite 在线一致导出 & Docker 维护窗口**：SQLite 通过 `VACUUM INTO` + `PRAGMA integrity_check` 在线导出并自动排除活动 WAL/SHM；需要目录与数据库同时静止时支持维护窗口停写 + 独立 `watchdog` 超时自动复服。
+- **结构化数据库模板（MySQL / MariaDB / PostgreSQL）**：纯参数数组执行（禁用 Shell 拼接，口令仅经隔离环境变量传递），导出失败自动删除残余并中止采集，内置隔离导入与健康查询断言。
+- **Docker 命名卷与原文件同步（Rclone / Rsync）**：命名卷仅允许重建到全新卷名，禁止覆盖生产卷；原文件同步默认 `copy` 不删除，`mirror` 模式强制生成并复核实时差异删除摘要，且硬拦截任何已注册快照仓库路径。
+- **受限无 Agent SSH 采集**：基于 `golang.org/x/crypto/ssh` 固定主机公钥 SHA-256 指纹与允许源目录，仅执行固定只读 `tar` 采集模板，主机指纹变化立即暂停，离线独立失败不影响其他流程。
+
+### 3. 跨机调度、多目标复制与离线可恢复归档
+- **无公网 IP 节点主动接入**：一次性注册码、Ed25519 挑战签名与防重放、出站 WSS（可选 mTLS）、15s 心跳、90s 租约续期、节点吊销与断线对账。
+- **版本化脚本与严格隔离**：脚本正文 Vault 加密，自定义脚本开关仅由目标节点本机启用（服务端不可远程开启），剥离工具/主密钥环境并支持进程组超时强杀。
+- **分支独立时钟与物理仓库锁**：支持 `manual` / `on_success` / `interval` / 跨月 `calendar` / 五字段 `cron`、IANA 时区与夏令时、`all` / `last_per_day` / `latest_in_window` 选版、`merge` / `replay` / `skip` 补跑；按规范化 `physical_key` 排序加锁、写者优先与并发槽位限额。
+- **多级流程、无秘密模板与只读回放**：支持 3+ 跳级联、源机直传、局部重试不重复已完成上游、自动剥离密钥的模板导入导出，以及固定到历史 `flow_rev` 的只读运行回放。
+- **在线精确复制、三种离线签名归档与增量归档链**：
+  - 按精确快照 ID 执行 `restic copy`（禁止盲目使用 `latest`）。
+  - 离线归档支持 `tar_zst`（须显式确认明文）、`tar_zst_age`（X25519 age 公钥加密）与 `restic_tar`（独立加密仓库包），自动拆分有序 SHA-256 分卷并以 Ed25519 签署 `manifest.sig`，支持缺卷断点补传与预算降级（加密分支永不自动降级明文）。
+  - 增量归档链支持 `native_delta`（及可选 Duplicity 探测）、周期全量与最大增量轮转、无缓存中间版本恢复、缺卷影响范围定位（重建新基线不伪造旧历史）与递归前序清理保护。
+
+### 4. 日常运维、桌面 Agent 与可选加密中继
+- **网页恢复与托管接收端**：按批次选源、文件树分页浏览、授权单文件流式下载、离线归档空间预估与安全解包；受控接收端支持凭据轮换与失挂哨兵保护。
+- **仓库巡检、多通道告警与可选自动清理**：支持结构检查与数据回读巡检、Webhook / Telegram / Email 去重告警与恢复通知；**自动清理默认关闭**，需逐仓逐任务显式开启，且受暂停状态、撤权、活跃恢复、过期校验、外部导入与增量链前序依赖多重阻断保护。
+- **独立口令加密 Recovery Kit**：按目的地导出限时单次下载的 `.duobei-kit.enc`，仅凭单个异地目的地与恢复包即可完全脱离面板独立恢复业务。
+- **跨平台桌面 Agent（Linux / Windows / macOS）**：统一平台抽象与差异矩阵，支持 Windows 中文与 `\\?\` 超长路径映射、macOS 目录撤权诊断、休眠/唤醒与换网后先对账再恢复（拒绝复用旧租约继续写，已完成副本不重复，未确认操作不释锁）。
+- **直连优先的可选端到端加密中继**：先执行 TCP 直连诊断，仅直连失败且用户显式授权时按流量配额开启短期会话，采用端到端 `X25519 + HKDF-SHA256 + AES-256-GCM` 密文透传（网关不持仓库密码、不存副本），设备吊销时实时终止活跃中继会话。
+
+---
+
+## 开发进度总览
+
+| 阶段 | 目标范围 | 状态 |
+| --- | --- | --- |
+| P0 · 技术验证 | 测试夹具、遗留仓库脚本、离线归档与增量验证（外部实盘 R2/OneDrive/OpenList 实测待用户按实际账号执行） | 本地夹具与自动验证完成 |
+| P1 · 本机原型 | 单二进制、迁移、Vault、只读导入、SQLite、停服看护、部署模板 | 已完成 |
+| P2 · 跨机内测 | 出站 WSS、对账、脚本隔离、分支调度、仓库锁、React Flow 双视图、SSE | 已完成 |
+| P3 · v0.1 | 多目标复制、三种离线签名归档、Recovery Kit、自备、手动维护、百节点控制面压测 | 已完成（待定开源许可证） |
+| P4 · v0.2 | 网页文件树与流式下载、归档重组、定时自备、托管接收端、巡检告警、可选自动清理 | 已完成 |
+| P5 · v0.3 | 增量归档链与清理保护、MySQL/MariaDB/PG 模板、Docker 卷与裸文件同步预览、多跳回放、受限 SSH | 已完成 |
+| P6 · v0.4+ | 跨平台抽象与差异表、Windows/macOS 桌面 Agent 休眠对账、直连诊断与端到端加密中继、故障组合回归 | 已完成 |
+
+---
+
+## 快速开始
+
+### 方式一：Docker / Docker Compose（推荐）
+
+每次发版自动构建 `linux/amd64` 与 `linux/arm64` 多架构镜像并推送至 GHCR：
 
 ```bash
-# 1. 构建前端并编译单二进制
+docker pull ghcr.io/acnoway/duobei:latest
+```
+
+或使用仓库内置编排文件 [deploy/docker-compose.yml](deploy/docker-compose.yml)：
+
+```bash
+docker compose -f deploy/docker-compose.yml up -d
+```
+
+### 方式二：下载预编译单二进制包
+
+前往 GitHub Releases 下载对应平台压缩包（支持 `linux` / `darwin` / `windows` 的 `amd64` 与 `arm64`），先核验校验值再运行：
+
+```bash
+sha256sum -c SHA256SUMS.txt
+tar -xzf duobei_<version>_linux_amd64.tar.gz
+cd duobei_<version>_linux_amd64
+./duobei version
+```
+
+### 方式三：从源码构建
+
+要求：Go 1.24+、Node.js 20+、`restic`、`sqlite3`。
+
+```bash
+# 1. 构建前端控制台并编译单二进制
 make all
 
-# 2. 启动控制面服务端（默认监听 :8090）
+# 2. 运行文档与模型校验 + Go 测试套件
+python3 docs/reference/check.py
+go test ./...
+
+# 3. 启动控制面服务端（默认监听 :8090）
 ./bin/duobei server \
   --listen=127.0.0.1:8090 \
   --data-dir=./var/server \
@@ -39,15 +104,29 @@ make all
   --allowed-repos=/tmp/duobei-repos \
   --allowed-restores=/tmp/duobei-restores
 
-# 3. 远端节点一次性注册并建立出站 WSS 连接
+# 4. 远端节点一次性注册并建立出站 WSS 连接
 ./bin/duobei agent \
   --server=https://panel.example.com \
   --enroll-token=enr_xxxxxxxx \
   --state-dir=/var/lib/duobei/agent
 ```
 
-## 部署模板
-- 原生 Linux + systemd：`deploy/install.sh`、`deploy/systemd/`
-- Docker Compose：`deploy/Dockerfile`、`deploy/docker-compose.yml`
-- 大盘机 B 只追加接收端：`deploy/rest-server/docker-compose.yml`
-- Nginx WSS/SSE 反代：`deploy/nginx/duobei-wss.conf`
+---
+
+## 部署模板索引
+
+| 场景 | 路径 |
+| --- | --- |
+| 原生 Linux 安装与 systemd 服务 | [deploy/install.sh](deploy/install.sh)、`deploy/systemd/` |
+| 控制面多架构镜像与 Compose | [deploy/Dockerfile](deploy/Dockerfile)、[deploy/docker-compose.yml](deploy/docker-compose.yml) |
+| 大盘机 B 只追加 `rest-server` | [deploy/rest-server/docker-compose.yml](deploy/rest-server/docker-compose.yml) |
+| Nginx WSS / SSE 反向代理 | [deploy/nginx/duobei-wss.conf](deploy/nginx/duobei-wss.conf) |
+| Windows 桌面 Agent（Service + 长路径） | [deploy/windows/install-agent.ps1](deploy/windows/install-agent.ps1) |
+| macOS 桌面 Agent（LaunchAgent） | [deploy/macos/com.duobei.agent.plist](deploy/macos/com.duobei.agent.plist) |
+
+---
+
+## CI 与自动化发版
+
+- **持续集成**（[.github/workflows/ci.yml](.github/workflows/ci.yml)）：每次推送 `master`/`main` 或发起 PR 时自动校验设计文档与参考模型、构建前端并运行 `go test -race ./...`。
+- **自动化发版**（[.github/workflows/release.yml](.github/workflows/release.yml)）：推送语义化版本标签（例如 `git tag v0.4.0 && git push origin v0.4.0`）或在 Actions 页面手动触发 `Release`，自动完成测试门禁、6 平台单二进制归档、`SHA256SUMS.txt`、多架构 Docker 镜像推送（GHCR，若配置 `DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN` 则同步推送 Docker Hub）、构建来源证明（Provenance Attestation）与 GitHub Release 发布。

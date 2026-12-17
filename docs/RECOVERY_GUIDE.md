@@ -47,4 +47,17 @@ cat part-* | zstd -d | tar -xf - -C /tmp/restore-v1
 
 ## 场景三：重建面板控制面
 1. 取回面板一致性自备文件（`sbk_*.sqlite`）与 `sbk_*.manifest.json`，核对 `sha256` 与 `schemaVersion`。
-2. 将 SQLite 文件与独立保管的主密钥文件（或手动模式口令）放置到新控制面主机，以暂停模式启动后对账在线 Agent，确认无冲突后再恢复调度。
+2. 将 SQLite 文件与独立保管的主密钥文件（或手动模式口令）放置到新控制面主机，以暂停模式启动后对账在线 Agent，确认无冲突后再在控制台点击恢复调度（或调用 `POST /api/v1/system/resume`）：
+
+```bash
+duobei server \
+  --paused \
+  --listen=127.0.0.1:8090 \
+  --data-dir=/var/lib/duobei/server \
+  --key-file=/etc/duobei/master.key
+```
+
+## 场景四：无缓存恢复增量归档链（`native_delta`）
+1. 取得同一目的地下的增量归档链目录（含各版本 `vNNNN-<setId>/manifest.json`、`manifest.sig` 与分卷 `part-*`），以及 Recovery Kit 中的可信 Ed25519 公钥和（如加密）`age` 私钥。
+2. 定位目标版本 `manifest.json` 中的 `baseVersionNo`，先对 `baseVersionNo` 至目标版本逐个验证 `manifest.sig` 与全部分卷 SHA-256。
+3. 从 `baseVersionNo` 全量基线起按版本号顺序逐层解密/解压覆盖到空目录，并在每层按 `deletedPaths` 删除已移除文件，最后逐文件核对目标版本 `manifest.json` 中的 `files[].sha256`。

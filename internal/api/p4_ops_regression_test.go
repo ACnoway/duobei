@@ -212,7 +212,10 @@ func TestP4WebRestoreManagedReceiverPatrolAndAutoCleanupGuardrails(t *testing.T)
 	}
 
 	// 3. Managed Receiver Credential Rotation & Mount Sentinel Loss Protection (4.04)
-	rcvDir := filepath.Join(root, "managed-pool")
+	if rr := doReq("POST", "/api/v1/receivers", map[string]any{"name": "outside", "dataDir": filepath.Join(root, "outside")}); rr.Code != http.StatusForbidden {
+		t.Fatalf("accepted receiver outside repo roots: %d", rr.Code)
+	}
+	rcvDir := filepath.Join(repoRoot, "managed-pool")
 	rrRcv := doReq("POST", "/api/v1/receivers", map[string]any{"name": "nas-b", "dataDir": rcvDir, "listenAddr": ":8443"})
 	if rrRcv.Code != http.StatusCreated {
 		t.Fatalf("create receiver failed: %d %s", rrRcv.Code, rrRcv.Body.String())

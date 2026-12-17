@@ -63,7 +63,12 @@ func Create(ctx context.Context, db *store.DB, v *vault.Vault, ownerID string, n
 
 	id := store.NewID("rcv")
 	sentinelPath := filepath.Join(dataDir, ".duobei-mount-sentinel")
-	if err := os.WriteFile(sentinelPath, []byte("duobei-receiver:"+id+"\n"), 0o600); err != nil {
+	f, err := os.OpenFile(sentinelPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, nil, err
+	}
+	_, writeErr := f.WriteString("duobei-receiver:" + id + "\n")
+	if err := errors.Join(writeErr, f.Close()); err != nil {
 		return nil, nil, fmt.Errorf("write mount sentinel: %w", err)
 	}
 
@@ -110,8 +115,8 @@ func RotateCredentials(ctx context.Context, db *store.DB, v *vault.Vault, receiv
 	var htRef sql.NullString
 	var credVer int
 	err := db.SQL.QueryRowContext(ctx, `
-		SELECT owner_id, data_dir, sentinel_file, htpasswd_ref, cred_version FROM managed_receivers WHERE id=?
-	`, receiverID).Scan(&ownerID, &dataDir, &sentinel, &htRef, &credVer)
+		SELECT owner_id, data_dir, sentinel_file, htpasswd_ref, cred_version FROM managed_receivers WHERE id=? AND owner_id=?
+	`, receiverID, actor).Scan(&ownerID, &dataDir, &sentinel, &htRef, &credVer)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -179,6 +184,10 @@ func VerifyHtpasswd(htpasswdPath, username, password string) bool {
 }
 
 func verifySentinel(sentinelPath, receiverID string) error {
+	info, err := os.Lstat(sentinelPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 256 {
+		return ErrMountLost
+	}
 	raw, err := os.ReadFile(sentinelPath)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrMountLost, err)
@@ -195,11 +204,16 @@ func writeHtpasswd(path, username, password string) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(username+":"+string(hash)+"\n"), 0o600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), ".htpasswd-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	defer os.Remove(f.Name())
+	_, writeErr := f.WriteString(username + ":" + string(hash) + "\n")
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 func randomSecret(nBytes int) string {

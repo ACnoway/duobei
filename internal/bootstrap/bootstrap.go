@@ -96,6 +96,7 @@ func RunServer(ctx context.Context, cfg ServerConfig) error {
 		EnableDocker:    cfg.EnableDocker,
 		EnableScripts:   cfg.EnableScripts,
 		BinaryPath:      binPath,
+		ProtectedPaths:  []string{cfg.DataDir, cfg.KeyFile},
 	}
 
 	resticEng := engine.NewResticEngine()

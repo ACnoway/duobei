@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/ACnoway/duobei/internal/agent"
 	"github.com/ACnoway/duobei/internal/archive"
 	"github.com/ACnoway/duobei/internal/engine"
 	"github.com/ACnoway/duobei/internal/flow"
@@ -117,6 +119,16 @@ func (s *Server) handleCreateArchiveChain(w http.ResponseWriter, r *http.Request
 	if req.Engine == "" {
 		req.Engine = archive.ChainEngineNativeDelta
 	}
+	if req.Engine != archive.ChainEngineNativeDelta {
+		writeErr(w, r, http.StatusUnprocessableEntity, "UNSUPPORTED_ENGINE", "仅支持 native_delta", "engine", "", false)
+		return
+	}
+	base, err := s.localPath(r.Context(), req.BaseDir, s.agentCfg.AllowedRepos)
+	if err != nil {
+		denyLocalPath(w, r, "baseDir")
+		return
+	}
+	req.BaseDir = base
 	if req.Format == "" {
 		req.Format = archive.FormatTarZstAge
 	}
@@ -165,12 +177,12 @@ func (s *Server) handleAppendArchiveChain(w http.ResponseWriter, r *http.Request
 		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", "", false)
 		return
 	}
-	var repoID, format, baseDir string
+	var repoID, format, baseDir, chainEngine string
 	var fullInterval, maxInc int
 	err := s.db.SQL.QueryRowContext(r.Context(), `
-		SELECT repo_id, format, full_interval_days, max_incrementals, base_dir
+		SELECT repo_id, format, full_interval_days, max_incrementals, base_dir, engine
 		FROM archive_chains WHERE id=? AND owner_id=?
-	`, chainID, sess.UserID).Scan(&repoID, &format, &fullInterval, &maxInc, &baseDir)
+	`, chainID, sess.UserID).Scan(&repoID, &format, &fullInterval, &maxInc, &baseDir, &chainEngine)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "增量归档链不存在", "", "", false)
 		return
@@ -180,6 +192,20 @@ func (s *Server) handleAppendArchiveChain(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if chainEngine != archive.ChainEngineNativeDelta {
+		writeErr(w, r, http.StatusUnprocessableEntity, "UNSUPPORTED_ENGINE", "仅支持 native_delta", "engine", "", false)
+		return
+	}
+	baseDir, err = s.chainBase(r.Context(), baseDir, chainID)
+	if err != nil {
+		denyLocalPath(w, r, "baseDir")
+		return
+	}
+	req.SourceDir, err = s.localPath(r.Context(), req.SourceDir, s.agentCfg.AllowedSources)
+	if err != nil {
+		denyLocalPath(w, r, "sourceDir")
+		return
+	}
 	signerID, pub, priv, err := s.ensureActiveSigningKey(r.Context(), sess.UserID)
 	if err != nil {
 		writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", err.Error(), "", "", false)
@@ -228,6 +254,11 @@ func (s *Server) handleInspectArchiveChainImpact(w http.ResponseWriter, r *http.
 		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "增量归档链不存在", "", "", false)
 		return
 	}
+	baseDir, err := s.chainBase(r.Context(), baseDir, chainID)
+	if err != nil {
+		denyLocalPath(w, r, "baseDir")
+		return
+	}
 	_, pub, _, err := s.ensureActiveSigningKey(r.Context(), sess.UserID)
 	if err != nil {
 		writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", err.Error(), "", "", false)
@@ -264,6 +295,16 @@ func (s *Server) handleRestoreArchiveChain(w http.ResponseWriter, r *http.Reques
 		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "增量归档链不存在", "", "", false)
 		return
 	}
+	baseDir, err := s.chainBase(r.Context(), baseDir, chainID)
+	if err != nil {
+		denyLocalPath(w, r, "baseDir")
+		return
+	}
+	req.TargetDir, err = s.localPath(r.Context(), req.TargetDir, s.agentCfg.AllowedRestores)
+	if err != nil || agent.CheckEmptyDir(req.TargetDir) != nil {
+		denyLocalPath(w, r, "targetDir")
+		return
+	}
 	_, pub, _, err := s.ensureActiveSigningKey(r.Context(), sess.UserID)
 	if err != nil {
 		writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", err.Error(), "", "", false)
@@ -292,6 +333,19 @@ func (s *Server) handleDBTemplatesCompat(w http.ResponseWriter, r *http.Request)
 	})
 }
 
+// Reject removed execution controls rather than silently performing a different operation.
+func decodeStrictRequest(w http.ResponseWriter, r *http.Request, dst any) error {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if dec.Decode(new(any)) != io.EOF {
+		return errors.New("expected a single JSON request")
+	}
+	return nil
+}
+
 func (s *Server) handleDBTemplateExport(w http.ResponseWriter, r *http.Request) {
 	sess := getSession(r.Context())
 	var req struct {
@@ -303,22 +357,25 @@ func (s *Server) handleDBTemplateExport(w http.ResponseWriter, r *http.Request) 
 		Database       string `json:"database"`
 		OutputFile     string `json:"outputFile"`
 		TimeoutSeconds int    `json:"timeoutSeconds"`
-		BinaryOverride string `json:"binaryOverride"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeStrictRequest(w, r, &req); err != nil {
 		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", "", false)
 		return
 	}
+	output, err := s.localPath(r.Context(), req.OutputFile, s.agentCfg.AllowedRestores)
+	if err != nil {
+		writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "导出文件必须位于允许恢复的目录内且不得与受保护路径重叠", "outputFile", "", false)
+		return
+	}
 	res, err := engine.ExportDatabase(r.Context(), engine.DBExportSpec{
-		Engine:         req.Engine,
-		Host:           req.Host,
-		Port:           req.Port,
-		Username:       req.Username,
-		Password:       req.Password,
-		Database:       req.Database,
-		OutputFile:     req.OutputFile,
-		Timeout:        time.Duration(req.TimeoutSeconds) * time.Second,
-		BinaryOverride: req.BinaryOverride,
+		Engine:     req.Engine,
+		Host:       req.Host,
+		Port:       req.Port,
+		Username:   req.Username,
+		Password:   req.Password,
+		Database:   req.Database,
+		OutputFile: output,
+		Timeout:    time.Duration(req.TimeoutSeconds) * time.Second,
 	})
 	if err != nil {
 		_ = s.db.RecordAudit(r.Context(), sess.UserID, "db_template.export", req.Database, "abort:export_failed", getReqID(r.Context()))
@@ -339,13 +396,16 @@ func (s *Server) handleDBTemplateVerify(w http.ResponseWriter, r *http.Request) 
 		Password         string `json:"password"`
 		TargetDatabase   string `json:"targetDatabase"`
 		DumpFile         string `json:"dumpFile"`
-		HealthQuery      string `json:"healthQuery"`
 		ExpectedContains string `json:"expectedContains"`
 		TimeoutSeconds   int    `json:"timeoutSeconds"`
-		BinaryOverride   string `json:"binaryOverride"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeStrictRequest(w, r, &req); err != nil {
 		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", "", false)
+		return
+	}
+	dump, err := s.localPath(r.Context(), req.DumpFile, s.agentCfg.AllowedSources)
+	if err != nil {
+		writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "导入文件必须位于允许采集的目录内且不得与受保护路径重叠", "dumpFile", "", false)
 		return
 	}
 	res, err := engine.ImportAndVerifyDatabase(r.Context(), engine.DBImportVerifySpec{
@@ -355,11 +415,9 @@ func (s *Server) handleDBTemplateVerify(w http.ResponseWriter, r *http.Request) 
 		Username:         req.Username,
 		Password:         req.Password,
 		TargetDatabase:   req.TargetDatabase,
-		DumpFile:         req.DumpFile,
-		HealthQuery:      req.HealthQuery,
+		DumpFile:         dump,
 		ExpectedContains: req.ExpectedContains,
 		Timeout:          time.Duration(req.TimeoutSeconds) * time.Second,
-		BinaryOverride:   req.BinaryOverride,
 	})
 	if err != nil {
 		writeErr(w, r, http.StatusBadRequest, "DB_VERIFY_FAILED", err.Error(), "", "", false)
@@ -372,22 +430,31 @@ func (s *Server) handleDBTemplateVerify(w http.ResponseWriter, r *http.Request) 
 // --- 5.04 Docker Named Volumes & Raw File Sync ---
 
 func (s *Server) handleRebuildDockerVolume(w http.ResponseWriter, r *http.Request) {
+	if !s.agentCfg.EnableDocker {
+		writeErr(w, r, http.StatusForbidden, "DOCKER_DISABLED", "本节点未开启 Docker 操作", "", "", false)
+		return
+	}
 	sess := getSession(r.Context())
 	var req struct {
 		SourceVolumeName string `json:"sourceVolumeName"`
 		TargetVolumeName string `json:"targetVolumeName"`
 		ArchiveTar       string `json:"archiveTar"`
-		HelperImage      string `json:"helperImage"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeStrictRequest(w, r, &req); err != nil {
 		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", "", false)
+		return
+	}
+	protected, err := s.protectedLocalPaths(r.Context())
+	if err != nil {
+		denyLocalPath(w, r, "archiveTar")
 		return
 	}
 	res, err := engine.RebuildDockerVolumeToNewName(r.Context(), engine.VolumeRebuildSpec{
 		SourceVolumeName: req.SourceVolumeName,
 		TargetVolumeName: req.TargetVolumeName,
 		ArchiveTar:       req.ArchiveTar,
-		HelperImage:      req.HelperImage,
+		AllowedRoots:     s.agentCfg.AllowedSources,
+		ProtectedPaths:   protected,
 	})
 	if err != nil {
 		status := http.StatusBadRequest
@@ -465,6 +532,21 @@ func (s *Server) handleCreateSyncJob(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusBadRequest, "MISSING_FIELDS", "name、sourcePath、targetPath 为必填项", "", "", false)
 		return
 	}
+	if req.CryptEnabled {
+		writeErr(w, r, http.StatusUnprocessableEntity, "SYNC_CRYPT_UNSUPPORTED", engine.ErrSyncCryptUnsupported.Error(), "cryptEnabled", "", false)
+		return
+	}
+	src, err := agent.ValidateAllowedPath(req.SourcePath, s.agentCfg.AllowedSources)
+	if err != nil {
+		denyLocalPath(w, r, "sourcePath")
+		return
+	}
+	dst, err := agent.ValidateAllowedPath(req.TargetPath, s.agentCfg.AllowedRestores)
+	if err != nil || agent.CheckNoOverlap([]string{src}, []string{dst}) != nil {
+		denyLocalPath(w, r, "targetPath")
+		return
+	}
+	req.SourcePath, req.TargetPath = src, dst
 	// Hard guard: snapshot repositories can NEVER be registered as raw file sync directories!
 	if err := engine.AssertNotSnapshotRepoPath(r.Context(), s.db, req.SourcePath); err != nil {
 		writeErr(w, r, http.StatusConflict, "SNAPSHOT_REPO_FORBIDDEN", err.Error(), "sourcePath", "", false)
@@ -475,11 +557,12 @@ func (s *Server) handleCreateSyncJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id := store.NewID("syn")
-	crypt := 0
-	if req.CryptEnabled {
-		crypt = 1
+	protected, err := s.protectedLocalPaths(r.Context())
+	if err != nil || agent.CheckNoOverlap([]string{src, dst}, protected) != nil {
+		denyLocalPath(w, r, "")
+		return
 	}
+	id := store.NewID("syn")
 	var runner sql.NullString
 	if req.RunnerID != "" {
 		runner = sql.NullString{String: req.RunnerID, Valid: true}
@@ -487,7 +570,7 @@ func (s *Server) handleCreateSyncJob(w http.ResponseWriter, r *http.Request) {
 	if _, err := s.db.SQL.ExecContext(r.Context(), `
 		INSERT INTO sync_jobs(id, owner_id, name, runner_id, engine, source_path, target_path, mode, crypt_enabled, state, created_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?)
-	`, id, sess.UserID, strings.TrimSpace(req.Name), runner, req.Engine, req.SourcePath, req.TargetPath, req.Mode, crypt, store.NowMillis()); err != nil {
+	`, id, sess.UserID, strings.TrimSpace(req.Name), runner, req.Engine, req.SourcePath, req.TargetPath, req.Mode, 0, store.NowMillis()); err != nil {
 		writeErr(w, r, http.StatusBadRequest, "SYNC_CREATE_FAILED", err.Error(), "", "", false)
 		return
 	}
@@ -513,12 +596,20 @@ func (s *Server) handlePreviewSyncJob(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "同步任务不存在", "", "", false)
 		return
 	}
+	protected, err := s.protectedLocalPaths(r.Context())
+	if err != nil {
+		denyLocalPath(w, r, "")
+		return
+	}
 	preview, err := engine.PreviewRawFileSync(r.Context(), s.db, engine.RawSyncSpec{
-		Engine:       eng,
-		SourcePath:   src,
-		TargetPath:   tgt,
-		Mode:         mode,
-		CryptEnabled: crypt == 1,
+		AllowedSources:  s.agentCfg.AllowedSources,
+		AllowedRestores: s.agentCfg.AllowedRestores,
+		ProtectedPaths:  protected,
+		Engine:          eng,
+		SourcePath:      src,
+		TargetPath:      tgt,
+		Mode:            mode,
+		CryptEnabled:    crypt == 1,
 	})
 	if err != nil {
 		code := "SYNC_PREVIEW_FAILED"
@@ -553,7 +644,15 @@ func (s *Server) handleExecuteSyncJob(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "同步任务不存在", "", "", false)
 		return
 	}
+	protected, err := s.protectedLocalPaths(r.Context())
+	if err != nil {
+		denyLocalPath(w, r, "")
+		return
+	}
 	res, err := engine.ExecuteRawFileSync(r.Context(), s.db, engine.RawSyncSpec{
+		AllowedSources:  s.agentCfg.AllowedSources,
+		AllowedRestores: s.agentCfg.AllowedRestores,
+		ProtectedPaths:  protected,
 		Engine:          eng,
 		SourcePath:      src,
 		TargetPath:      tgt,
@@ -896,6 +995,15 @@ func (s *Server) handleCaptureSSHSource(w http.ResponseWriter, r *http.Request) 
 
 	var allowed []string
 	_ = json.Unmarshal([]byte(pathsJSON), &allowed)
+	if _, err := engine.ValidateRestrictedSSHPath(allowed, req.RequestedPath); err != nil {
+		writeErr(w, r, http.StatusForbidden, "SSH_POLICY_DENIED", err.Error(), "requestedPath", "", false)
+		return
+	}
+	dest, err := s.localPath(r.Context(), req.DestDir, s.agentCfg.AllowedRestores)
+	if err != nil || agent.CheckEmptyDir(dest) != nil {
+		denyLocalPath(w, r, "destDir")
+		return
+	}
 
 	var privKeyPEM []byte
 	var sshPass string
@@ -927,7 +1035,7 @@ func (s *Server) handleCaptureSSHSource(w http.ResponseWriter, r *http.Request) 
 		HostKeyFingerprint: fp,
 		AllowedPaths:       allowed,
 		RequestedPath:      req.RequestedPath,
-		DestDir:            req.DestDir,
+		DestDir:            dest,
 		Timeout:            time.Duration(req.TimeoutSec) * time.Second,
 	})
 	if err != nil {

@@ -95,14 +95,14 @@ make all
 python3 docs/reference/check.py
 go test ./...
 
-# 3. 启动控制面服务端（默认监听 :8090）
+# 3. 启动控制面服务端（默认仅监听 127.0.0.1:8090）
 ./bin/duobei server \
   --listen=127.0.0.1:8090 \
   --data-dir=./var/server \
   --key-file=./var/keys/master.key \
-  --allowed-sources=/srv,/tmp \
-  --allowed-repos=/tmp/duobei-repos \
-  --allowed-restores=/tmp/duobei-restores
+  --allowed-sources=/srv/site \
+  --allowed-repos=/var/lib/duobei/repos \
+  --allowed-restores=/var/lib/duobei/restores
 
 # 4. 远端节点一次性注册并建立出站 WSS 连接
 ./bin/duobei agent \
@@ -112,6 +112,8 @@ go test ./...
 ```
 
 ---
+
+首次初始化请从服务端数据目录读取 `setup.token`。升级前请查看[发布前整改记录](docs/audit-progress.md)，核对路径、数据库格式、卷助手镜像与同步策略的变化。请勿将对其他用户可写的临时目录作为允许根。
 
 ## 部署模板索引
 

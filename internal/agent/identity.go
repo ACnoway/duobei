@@ -25,6 +25,7 @@ type Config struct {
 	EnableDocker     bool
 	EnableScripts    bool
 	BinaryPath       string
+	ProtectedPaths   []string `json:"-"`
 }
 
 type Identity struct {

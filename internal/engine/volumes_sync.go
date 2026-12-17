@@ -12,10 +12,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/ACnoway/duobei/internal/agent"
 	"github.com/ACnoway/duobei/internal/store"
 )
 
@@ -32,22 +35,25 @@ var (
 	ErrMirrorPreviewRequired = errors.New("mirror mode requires a matching confirmed preview digest before execution")
 	ErrMirrorPreviewStale    = errors.New("mirror preview is stale because source or target changed since preview")
 	ErrVolumeOverwriteDenied = errors.New("docker named volume rebuild must target a new volume name")
+	ErrSyncCryptUnsupported  = errors.New("encrypted raw file sync is not supported; refusing plaintext transfer")
 )
 
 // --- Docker Named Volume Export & Safe Rebuild ---
 
 type VolumeExportSpec struct {
-	VolumeName  string
-	OutputTar   string
-	HelperImage string // default: alpine:3.20
-	Timeout     time.Duration
+	VolumeName     string
+	OutputTar      string
+	AllowedRoots   []string `json:"-"`
+	ProtectedPaths []string `json:"-"`
+	Timeout        time.Duration
 }
 
 type VolumeRebuildSpec struct {
 	SourceVolumeName string // optional; if set, TargetVolumeName must differ!
 	TargetVolumeName string
 	ArchiveTar       string
-	HelperImage      string
+	AllowedRoots     []string `json:"-"`
+	ProtectedPaths   []string `json:"-"`
 	Timeout          time.Duration
 }
 
@@ -58,16 +64,61 @@ type VolumeRebuildResult struct {
 	Note         string `json:"note"`
 }
 
+var (
+	volumeNamePattern   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
+	volumeDigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+)
+
+func validateVolumeName(name string) error {
+	if !volumeNamePattern.MatchString(name) {
+		return errors.New("invalid docker volume name")
+	}
+	return nil
+}
+
+func volumeHelperImage() (string, error) {
+	digest := os.Getenv("DUOBEI_DOCKER_HELPER_DIGEST")
+	if !volumeDigestPattern.MatchString(digest) {
+		return "", errors.New("DUOBEI_DOCKER_HELPER_DIGEST must pin a trusted Alpine image by sha256 digest")
+	}
+	return "docker.io/library/alpine@" + digest, nil
+}
+
+// Only the named volume is mounted. Archive bytes travel over stdin/stdout,
+// never via a bind mount of the archive's parent directory.
+func volumeHelperArgs(image, name string, readOnly bool, command ...string) []string {
+	mount := "type=volume,src=" + name + ",dst=/volume,volume-nocopy"
+	args := []string{"run", "--rm", "--pull=never", "--network=none", "--read-only", "--security-opt=no-new-privileges"}
+	if readOnly {
+		mount += ",readonly"
+	} else {
+		args = append(args, "-i")
+	}
+	args = append(args, "--mount", mount, "--", image)
+	return append(args, command...)
+}
+
+func validateTransferPath(path string, roots, protected []string) (string, error) {
+	canon, err := agent.ValidateAllowedPath(path, roots)
+	if err != nil {
+		return "", err
+	}
+	if err := agent.CheckNoOverlap([]string{canon}, protected); err != nil {
+		return "", err
+	}
+	return canon, nil
+}
+
 // ExportDockerVolume exports a Docker named volume read-only into a standalone tar file.
 func ExportDockerVolume(ctx context.Context, spec VolumeExportSpec) error {
 	if err := validateVolumeName(spec.VolumeName); err != nil {
 		return err
 	}
-	if strings.TrimSpace(spec.OutputTar) == "" {
-		return errors.New("outputTar is required")
+	absOut, err := validateTransferPath(spec.OutputTar, spec.AllowedRoots, spec.ProtectedPaths)
+	if err != nil {
+		return err
 	}
-	helper := firstNonEmpty(spec.HelperImage, "alpine:3.20")
-	absOut, err := filepath.Abs(spec.OutputTar)
+	helper, err := volumeHelperImage()
 	if err != nil {
 		return err
 	}
@@ -81,18 +132,18 @@ func ExportDockerVolume(ctx context.Context, spec VolumeExportSpec) error {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	args := []string{
-		"run", "--rm",
-		"-v", spec.VolumeName + ":/src:ro",
-		"-v", filepath.Dir(absOut) + ":/out",
-		helper,
-		"tar", "-cf", "/out/" + filepath.Base(absOut), "-C", "/src", ".",
+	archive, err := os.OpenFile(absOut, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
 	}
+	args := volumeHelperArgs(helper, spec.VolumeName, true, "tar", "-cf", "-", "-C", "/volume", ".")
 	cmd := exec.CommandContext(runCtx, "docker", args...)
+	cmd.Stdout = archive
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("docker volume export failed: %v: %s", err, strings.TrimSpace(stderr.String()))
+	if err := errors.Join(cmd.Run(), archive.Close()); err != nil {
+		_ = os.Remove(absOut)
+		return fmt.Errorf("docker volume export failed: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	return nil
 }
@@ -103,17 +154,37 @@ func RebuildDockerVolumeToNewName(ctx context.Context, spec VolumeRebuildSpec) (
 	if err := validateVolumeName(spec.TargetVolumeName); err != nil {
 		return nil, err
 	}
-	if spec.SourceVolumeName != "" && spec.SourceVolumeName == spec.TargetVolumeName {
-		return nil, ErrVolumeOverwriteDenied
+	if spec.SourceVolumeName != "" {
+		if err := validateVolumeName(spec.SourceVolumeName); err != nil {
+			return nil, err
+		}
+		if spec.SourceVolumeName == spec.TargetVolumeName {
+			return nil, ErrVolumeOverwriteDenied
+		}
 	}
-	absTar, err := filepath.Abs(spec.ArchiveTar)
+	absTar, err := validateTransferPath(spec.ArchiveTar, spec.AllowedRoots, spec.ProtectedPaths)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := os.Stat(absTar); err != nil {
-		return nil, fmt.Errorf("archive tar not found: %w", err)
+	helper, err := volumeHelperImage()
+	if err != nil {
+		return nil, err
 	}
-	helper := firstNonEmpty(spec.HelperImage, "alpine:3.20")
+	info, err := os.Lstat(absTar)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("archive tar must be a regular file")
+	}
+	archive, err := os.Open(absTar)
+	if err != nil {
+		return nil, err
+	}
+	defer archive.Close()
+	if opened, err := archive.Stat(); err != nil || !os.SameFile(info, opened) {
+		return nil, errors.New("archive tar changed while opening")
+	}
 	timeout := spec.Timeout
 	if timeout <= 0 {
 		timeout = 15 * time.Minute
@@ -122,39 +193,39 @@ func RebuildDockerVolumeToNewName(ctx context.Context, spec VolumeRebuildSpec) (
 	defer cancel()
 
 	// Check if target volume already exists -> refuse to overwrite live data!
-	inspectCmd := exec.CommandContext(runCtx, "docker", "volume", "inspect", spec.TargetVolumeName)
+	inspectCmd := exec.CommandContext(runCtx, "docker", "volume", "inspect", "--", spec.TargetVolumeName)
 	if err := inspectCmd.Run(); err == nil {
 		return nil, fmt.Errorf("%w: volume %q already exists", ErrVolumeOverwriteDenied, spec.TargetVolumeName)
 	}
 
-	if out, err := exec.CommandContext(runCtx, "docker", "volume", "create", spec.TargetVolumeName).CombinedOutput(); err != nil {
+	// Docker create is idempotent for existing names. Require our fresh label
+	// even when the initial inspect failed or another creator won the race.
+	claim := store.NewID("rebuild")
+	if out, err := exec.CommandContext(runCtx, "docker", "volume", "create", "--label", "duobei.rebuild="+claim, "--", spec.TargetVolumeName).CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("docker volume create failed: %v: %s", err, strings.TrimSpace(string(out)))
 	}
-
-	extractArgs := []string{
-		"run", "--rm",
-		"-v", spec.TargetVolumeName + ":/dst",
-		"-v", filepath.Dir(absTar) + ":/in:ro",
-		helper,
-		"tar", "-xf", "/in/" + filepath.Base(absTar), "-C", "/dst",
+	label, err := exec.CommandContext(runCtx, "docker", "volume", "inspect", "--format", `{{index .Labels "duobei.rebuild"}}`, "--", spec.TargetVolumeName).Output()
+	if err != nil || strings.TrimSpace(string(label)) != claim {
+		return nil, ErrVolumeOverwriteDenied
 	}
-	if out, err := exec.CommandContext(runCtx, "docker", extractArgs...).CombinedOutput(); err != nil {
+
+	extractArgs := volumeHelperArgs(helper, spec.TargetVolumeName, false, "tar", "-xf", "-", "-C", "/volume")
+	extract := exec.CommandContext(runCtx, "docker", extractArgs...)
+	extract.Stdin = archive
+	if out, err := extract.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("docker volume extract failed: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 
 	// Verify restored volume file count read-only before administrator switches production container
-	verifyArgs := []string{
-		"run", "--rm",
-		"-v", spec.TargetVolumeName + ":/dst:ro",
-		helper,
-		"sh", "-c", "find /dst -mindepth 1 | wc -l",
-	}
-	out, err := exec.CommandContext(runCtx, "docker", verifyArgs...).CombinedOutput()
+	verifyArgs := volumeHelperArgs(helper, spec.TargetVolumeName, true, "sh", "-o", "pipefail", "-c", `find /volume -mindepth 1 -print0 | tr -cd '\000' | wc -c`)
+	out, err := exec.CommandContext(runCtx, "docker", verifyArgs...).Output()
 	if err != nil {
 		return nil, fmt.Errorf("docker volume verify failed: %v: %s", err, strings.TrimSpace(string(out)))
 	}
-	var count int
-	_, _ = fmt.Sscanf(strings.TrimSpace(string(out)), "%d", &count)
+	count, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil || count < 0 {
+		return nil, errors.New("invalid docker volume verification result")
+	}
 
 	return &VolumeRebuildResult{
 		TargetVolume: spec.TargetVolumeName,
@@ -164,29 +235,18 @@ func RebuildDockerVolumeToNewName(ctx context.Context, spec VolumeRebuildSpec) (
 	}, nil
 }
 
-func validateVolumeName(name string) error {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return errors.New("docker volume name is required")
-	}
-	for _, r := range name {
-		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-'
-		if !ok {
-			return fmt.Errorf("invalid docker volume name %q", name)
-		}
-	}
-	return nil
-}
-
 // --- Raw File Sync (Rclone / Rsync) with Copy Default, Mirror Preview & Snapshot Repo Guard ---
 
 type RawSyncSpec struct {
-	Engine          string `json:"engine"` // rclone | rsync
-	SourcePath      string `json:"sourcePath"`
-	TargetPath      string `json:"targetPath"`
-	Mode            string `json:"mode"` // copy (default) | mirror
-	CryptEnabled    bool   `json:"cryptEnabled"`
-	ConfirmedDigest string `json:"confirmedDigest,omitempty"`
+	AllowedSources  []string `json:"-"`
+	AllowedRestores []string `json:"-"`
+	ProtectedPaths  []string `json:"-"`
+	Engine          string   `json:"engine"` // rclone | rsync
+	SourcePath      string   `json:"sourcePath"`
+	TargetPath      string   `json:"targetPath"`
+	Mode            string   `json:"mode"` // copy (default) | mirror
+	CryptEnabled    bool     `json:"cryptEnabled"`
+	ConfirmedDigest string   `json:"confirmedDigest,omitempty"`
 }
 
 type RawSyncPreview struct {
@@ -218,49 +278,52 @@ type RawSyncResult struct {
 // AssertNotSnapshotRepoPath guarantees that a Restic snapshot repository is NEVER mistaken
 // for a business raw-file directory in rclone/rsync sync operations.
 func AssertNotSnapshotRepoPath(ctx context.Context, db *store.DB, candidatePath string) error {
-	cleanCand, err := filepath.Abs(candidatePath)
+	cleanCand, err := agent.CanonicalPath(candidatePath)
 	if err != nil {
-		cleanCand = filepath.Clean(candidatePath)
+		return err
 	}
-	cleanCand = filepath.Clean(cleanCand)
-
-	// 1. Check on-disk Restic repository fingerprint (config + data/ + snapshots/ + keys/)
-	if looksLikeResticRepoDir(cleanCand) {
-		return fmt.Errorf("%w: %s matches Restic snapshot repository layout", ErrSnapshotRepoForbidden, cleanCand)
+	// Reject subdirectories of unregistered repositories too. Nested repos
+	// below the candidate are checked by the tree scan before any transfer.
+	for dir := cleanCand; ; dir = filepath.Dir(dir) {
+		if looksLikeResticRepoDir(dir) {
+			return fmt.Errorf("%w: %s matches Restic snapshot repository layout", ErrSnapshotRepoForbidden, dir)
+		}
+		if filepath.Dir(dir) == dir {
+			break
+		}
 	}
 
-	// 2. Check all registered repositories in DB (exact match, subdirectory, or parent containment)
-	if db != nil {
-		rows, err := db.SQL.QueryContext(ctx, `SELECT locator, physical_key FROM repositories WHERE detached_at IS NULL`)
-		if err == nil {
-			var repoPaths []string
-			for rows.Next() {
-				var loc, pkey string
-				if rows.Scan(&loc, &pkey) == nil {
-					repoPaths = append(repoPaths, loc)
-					if strings.HasPrefix(pkey, "local:") {
-						repoPaths = append(repoPaths, strings.TrimPrefix(pkey, "local:"))
-					}
-				}
+	if db == nil {
+		return nil
+	}
+	rows, err := db.SQL.QueryContext(ctx, `SELECT locator, physical_key FROM repositories WHERE detached_at IS NULL`)
+	if err != nil {
+		return fmt.Errorf("check registered repositories: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var loc, key string
+		if err := rows.Scan(&loc, &key); err != nil {
+			return err
+		}
+		paths := []string{loc}
+		if local, ok := strings.CutPrefix(key, "local:"); ok {
+			paths = append(paths, local)
+		}
+		for _, path := range paths {
+			if path == "" || (!filepath.IsAbs(path) && strings.Contains(path, "://")) {
+				continue
 			}
-			_ = rows.Close()
-			for _, rp := range repoPaths {
-				rp = strings.TrimSpace(rp)
-				if rp == "" || strings.Contains(rp, "://") {
-					continue
-				}
-				absRP, err := filepath.Abs(rp)
-				if err != nil {
-					continue
-				}
-				absRP = filepath.Clean(absRP)
-				if pathsOverlap(cleanCand, absRP) {
-					return fmt.Errorf("%w: %s overlaps registered snapshot repository %s", ErrSnapshotRepoForbidden, cleanCand, absRP)
-				}
+			repo, err := agent.CanonicalPath(path)
+			if err != nil {
+				return err
+			}
+			if agent.IsWithin(cleanCand, repo) || agent.IsWithin(repo, cleanCand) {
+				return fmt.Errorf("%w: %s overlaps registered snapshot repository %s", ErrSnapshotRepoForbidden, cleanCand, repo)
 			}
 		}
 	}
-	return nil
+	return rows.Err()
 }
 
 func looksLikeResticRepoDir(dir string) bool {
@@ -277,19 +340,12 @@ func looksLikeResticRepoDir(dir string) bool {
 	return matched >= 2
 }
 
-func pathsOverlap(a, b string) bool {
-	a = filepath.Clean(a)
-	b = filepath.Clean(b)
-	if a == b {
-		return true
-	}
-	sep := string(os.PathSeparator)
-	return strings.HasPrefix(a, b+sep) || strings.HasPrefix(b, a+sep)
-}
-
 // PreviewRawFileSync computes an exact diff (toCopy, toUpdate, toDelete) and deterministic SHA-256 digest
 // between source and target directories. In copy mode toDelete is always empty.
 func PreviewRawFileSync(ctx context.Context, db *store.DB, spec RawSyncSpec) (*RawSyncPreview, error) {
+	if spec.CryptEnabled {
+		return nil, ErrSyncCryptUnsupported
+	}
 	if spec.Engine != SyncEngineRclone && spec.Engine != SyncEngineRsync {
 		return nil, fmt.Errorf("unsupported sync engine %q (must be rclone or rsync)", spec.Engine)
 	}
@@ -299,6 +355,18 @@ func PreviewRawFileSync(ctx context.Context, db *store.DB, spec RawSyncSpec) (*R
 	if spec.Mode != SyncModeCopy && spec.Mode != SyncModeMirror {
 		return nil, fmt.Errorf("unsupported sync mode %q", spec.Mode)
 	}
+	var err error
+	spec.SourcePath, err = validateTransferPath(spec.SourcePath, spec.AllowedSources, spec.ProtectedPaths)
+	if err != nil {
+		return nil, err
+	}
+	spec.TargetPath, err = validateTransferPath(spec.TargetPath, spec.AllowedRestores, spec.ProtectedPaths)
+	if err != nil {
+		return nil, err
+	}
+	if err := agent.CheckNoOverlap([]string{spec.SourcePath}, []string{spec.TargetPath}); err != nil {
+		return nil, err
+	}
 	if err := AssertNotSnapshotRepoPath(ctx, db, spec.SourcePath); err != nil {
 		return nil, err
 	}
@@ -306,16 +374,13 @@ func PreviewRawFileSync(ctx context.Context, db *store.DB, spec RawSyncSpec) (*R
 		return nil, err
 	}
 
-	srcFiles, err := mapTreeHashes(spec.SourcePath)
+	srcFiles, err := mapTreeHashes(ctx, spec.SourcePath, false)
 	if err != nil {
 		return nil, fmt.Errorf("scan source: %w", err)
 	}
-	dstFiles, err := mapTreeHashes(spec.TargetPath)
-	if err != nil && !os.IsNotExist(err) {
+	dstFiles, err := mapTreeHashes(ctx, spec.TargetPath, true)
+	if err != nil {
 		return nil, fmt.Errorf("scan target: %w", err)
-	}
-	if dstFiles == nil {
-		dstFiles = map[string]string{}
 	}
 
 	var toCopy, toUpdate, toDelete []string
@@ -349,23 +414,21 @@ func PreviewRawFileSync(ctx context.Context, db *store.DB, spec RawSyncSpec) (*R
 	}
 
 	digestPayload, _ := json.Marshal(struct {
-		Engine       string   `json:"engine"`
-		Mode         string   `json:"mode"`
-		CryptEnabled bool     `json:"cryptEnabled"`
-		SourcePath   string   `json:"sourcePath"`
-		TargetPath   string   `json:"targetPath"`
-		ToCopy       []string `json:"toCopy"`
-		ToUpdate     []string `json:"toUpdate"`
-		ToDelete     []string `json:"toDelete"`
+		Engine       string            `json:"engine"`
+		Mode         string            `json:"mode"`
+		CryptEnabled bool              `json:"cryptEnabled"`
+		SourcePath   string            `json:"sourcePath"`
+		TargetPath   string            `json:"targetPath"`
+		SourceHashes map[string]string `json:"sourceHashes"`
+		TargetHashes map[string]string `json:"targetHashes"`
 	}{
 		Engine:       spec.Engine,
 		Mode:         spec.Mode,
 		CryptEnabled: spec.CryptEnabled,
 		SourcePath:   filepath.Clean(spec.SourcePath),
 		TargetPath:   filepath.Clean(spec.TargetPath),
-		ToCopy:       toCopy,
-		ToUpdate:     toUpdate,
-		ToDelete:     toDelete,
+		SourceHashes: srcFiles,
+		TargetHashes: dstFiles,
 	})
 	sum := sha256.Sum256(digestPayload)
 
@@ -395,6 +458,9 @@ func ExecuteRawFileSync(ctx context.Context, db *store.DB, spec RawSyncSpec) (*R
 	if err != nil {
 		return nil, err
 	}
+	// Use the checked canonical paths, not the original aliases or relative
+	// names (which external tools may interpret as remote specifications).
+	spec.SourcePath, spec.TargetPath = livePreview.SourcePath, livePreview.TargetPath
 	if spec.Mode == SyncModeMirror {
 		if strings.TrimSpace(spec.ConfirmedDigest) == "" {
 			return nil, ErrMirrorPreviewRequired
@@ -404,6 +470,9 @@ func ExecuteRawFileSync(ctx context.Context, db *store.DB, spec RawSyncSpec) (*R
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(spec.TargetPath, 0o750); err != nil {
 		return nil, err
 	}
@@ -420,7 +489,7 @@ func ExecuteRawFileSync(ctx context.Context, db *store.DB, spec RawSyncSpec) (*R
 			}
 			srcArg := strings.TrimRight(spec.SourcePath, string(os.PathSeparator)) + string(os.PathSeparator)
 			dstArg := strings.TrimRight(spec.TargetPath, string(os.PathSeparator)) + string(os.PathSeparator)
-			args = append(args, srcArg, dstArg)
+			args = append(args, "--", srcArg, dstArg)
 			cmd := exec.CommandContext(ctx, bin, args...)
 			var stderr bytes.Buffer
 			cmd.Stderr = &stderr
@@ -431,12 +500,12 @@ func ExecuteRawFileSync(ctx context.Context, db *store.DB, spec RawSyncSpec) (*R
 			toolCmd = append([]string{bin}, args...)
 		}
 	} else if spec.Engine == SyncEngineRclone {
-		if bin, lookErr := exec.LookPath("rclone"); lookErr == nil && !spec.CryptEnabled {
+		if bin, lookErr := exec.LookPath("rclone"); lookErr == nil {
 			sub := "copy"
 			if spec.Mode == SyncModeMirror {
 				sub = "sync"
 			}
-			args := []string{sub, spec.SourcePath, spec.TargetPath}
+			args := []string{sub, "--", spec.SourcePath, spec.TargetPath}
 			cmd := exec.CommandContext(ctx, bin, args...)
 			var stderr bytes.Buffer
 			cmd.Stderr = &stderr
@@ -450,17 +519,32 @@ func ExecuteRawFileSync(ctx context.Context, db *store.DB, spec RawSyncSpec) (*R
 
 	// Deterministic built-in local sync fallback if external tool is not installed in the host environment
 	if !usedTool {
+		src, err := os.OpenRoot(spec.SourcePath)
+		if err != nil {
+			return nil, err
+		}
+		defer src.Close()
+		dst, err := os.OpenRoot(spec.TargetPath)
+		if err != nil {
+			return nil, err
+		}
+		defer dst.Close()
 		for _, rel := range append(append([]string{}, livePreview.ToCopy...), livePreview.ToUpdate...) {
-			if err := copySingleFile(
-				filepath.Join(spec.SourcePath, filepath.FromSlash(rel)),
-				filepath.Join(spec.TargetPath, filepath.FromSlash(rel)),
-			); err != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if err := copySingleFile(src, dst, filepath.FromSlash(rel)); err != nil {
 				return nil, err
 			}
 		}
 		if spec.Mode == SyncModeMirror {
 			for _, rel := range livePreview.ToDelete {
-				_ = os.Remove(filepath.Join(spec.TargetPath, filepath.FromSlash(rel)))
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if err := dst.Remove(filepath.FromSlash(rel)); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -479,8 +563,11 @@ func ExecuteRawFileSync(ctx context.Context, db *store.DB, spec RawSyncSpec) (*R
 	}, nil
 }
 
-func mapTreeHashes(root string) (map[string]string, error) {
-	st, err := os.Stat(root)
+func mapTreeHashes(ctx context.Context, root string, allowMissing bool) (map[string]string, error) {
+	st, err := os.Lstat(root)
+	if allowMissing && os.IsNotExist(err) {
+		return map[string]string{}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -492,8 +579,17 @@ func mapTreeHashes(root string) (map[string]string, error) {
 		if walkErr != nil {
 			return walkErr
 		}
-		if info.IsDir() || !info.Mode().IsRegular() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if info.IsDir() {
+			if looksLikeResticRepoDir(p) {
+				return fmt.Errorf("%w: nested repository %s", ErrSnapshotRepoForbidden, p)
+			}
 			return nil
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("raw sync refuses symlinks and special files: %s", p)
 		}
 		rel, err := filepath.Rel(root, p)
 		if err != nil {
@@ -509,16 +605,24 @@ func mapTreeHashes(root string) (map[string]string, error) {
 	return res, err
 }
 
-func copySingleFile(src, dst string) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
-		return err
+func copySingleFile(src, dst *os.Root, rel string) error {
+	// Go 1.24's Root provides Mkdir but not MkdirAll. Keep creation and
+	// opens confined to the checked trees, even if a subtree is replaced.
+	dir := ""
+	if parent := filepath.Dir(rel); parent != "." {
+		for _, component := range strings.Split(parent, string(os.PathSeparator)) {
+			dir = filepath.Join(dir, component)
+			if err := dst.Mkdir(dir, 0o750); err != nil && !os.IsExist(err) {
+				return err
+			}
+		}
 	}
-	in, err := os.Open(src)
+	in, err := src.Open(rel)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
+	out, err := dst.OpenFile(rel, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
 	if err != nil {
 		return err
 	}

@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -25,6 +26,12 @@ var (
 	ErrSSHArbitraryShell    = errors.New("arbitrary remote shell execution is forbidden on restricted SSH sources")
 	ErrSSHSourceOffline     = errors.New("restricted SSH source is unreachable or offline")
 	ErrSSHUnsafeArchivePath = errors.New("SSH capture stream contained unsafe archive path")
+	ErrSSHArchiveLimit      = errors.New("SSH capture archive exceeds extraction limits")
+)
+
+const (
+	maxSSHArchiveEntries = 100_000
+	maxSSHArchiveBytes   = 10 << 30 // 10 GiB of uncompressed file data
 )
 
 type RestrictedSSHSpec struct {
@@ -41,35 +48,54 @@ type RestrictedSSHSpec struct {
 }
 
 type RestrictedSSHResult struct {
-	Host               string   `json:"host"`
-	Port               int      `json:"port"`
-	VerifiedHostKey    string   `json:"verifiedHostKey"`
-	CapturedPath       string   `json:"capturedPath"`
-	DestDir            string   `json:"destDir"`
-	FixedCommand       string   `json:"fixedCommand"`
-	ExtractedFiles     int      `json:"extractedFiles"`
-	TotalBytes         int64    `json:"totalBytes"`
-	TreeSHA256         string   `json:"treeSha256"`
-	DurationMs         int64    `json:"durationMs"`
+	Host            string `json:"host"`
+	Port            int    `json:"port"`
+	VerifiedHostKey string `json:"verifiedHostKey"`
+	CapturedPath    string `json:"capturedPath"`
+	DestDir         string `json:"destDir"`
+	FixedCommand    string `json:"fixedCommand"`
+	ExtractedFiles  int    `json:"extractedFiles"`
+	TotalBytes      int64  `json:"totalBytes"`
+	TreeSHA256      string `json:"treeSha256"`
+	DurationMs      int64  `json:"durationMs"`
 }
 
-// ValidateRestrictedSSHPath enforces strict path allowlisting and rejects any shell metacharacters.
-func ValidateRestrictedSSHPath(allowedPaths []string, requested string) (string, error) {
-	req := strings.TrimSpace(requested)
-	if req == "" || !strings.HasPrefix(req, "/") {
+// Validate raw arguments before cleaning: never trim whitespace or resolve a
+// traversal component into an otherwise allowed path.
+func cleanSSHPath(raw string) (string, error) {
+	if !strings.HasPrefix(raw, "/") {
 		return "", fmt.Errorf("%w: path must be absolute POSIX path", ErrSSHPathNotAllowed)
 	}
-	if strings.ContainsAny(req, ";|&$`\r\n><\"'\\") {
-		return "", fmt.Errorf("%w: disallowed metacharacters in path %q", ErrSSHArbitraryShell, req)
+	for part := range strings.SplitSeq(raw, "/") {
+		if part == "." || part == ".." {
+			return "", ErrSSHPathNotAllowed
+		}
+		if strings.HasPrefix(part, "-") {
+			return "", ErrSSHArbitraryShell
+		}
+		for _, r := range part {
+			if !unicode.IsLetter(r) && !unicode.IsNumber(r) && !strings.ContainsRune("._-+@", r) {
+				return "", ErrSSHArbitraryShell
+			}
+		}
 	}
-	cleanReq := path.Clean(req)
-	if strings.Contains(cleanReq, "..") {
-		return "", fmt.Errorf("%w: traversal not allowed", ErrSSHPathNotAllowed)
+	clean := path.Clean(raw)
+	if clean == "/" {
+		return "", fmt.Errorf("%w: cannot capture root directory", ErrSSHPathNotAllowed)
+	}
+	return clean, nil
+}
+
+// ValidateRestrictedSSHPath applies the same policy to stored roots and requests.
+func ValidateRestrictedSSHPath(allowedPaths []string, requested string) (string, error) {
+	cleanReq, err := cleanSSHPath(requested)
+	if err != nil {
+		return "", err
 	}
 
 	for _, rawAllow := range allowedPaths {
-		allow := path.Clean(strings.TrimSpace(rawAllow))
-		if allow == "" || !strings.HasPrefix(allow, "/") {
+		allow, err := cleanSSHPath(rawAllow)
+		if err != nil {
 			continue
 		}
 		if cleanReq == allow || strings.HasPrefix(cleanReq, allow+"/") {
@@ -82,15 +108,13 @@ func ValidateRestrictedSSHPath(allowedPaths []string, requested string) (string,
 // BuildPinnedTarCommand builds the ONLY remote command permitted for restricted SSH capture:
 // read-only tar stream of a validated single directory without arbitrary shell chaining.
 func BuildPinnedTarCommand(validatedPath string) (string, error) {
-	if strings.ContainsAny(validatedPath, ";|&$`\r\n><\"'\\") || !strings.HasPrefix(validatedPath, "/") {
-		return "", ErrSSHArbitraryShell
+	clean, err := cleanSSHPath(validatedPath)
+	if err != nil {
+		return "", err
 	}
-	parent := path.Dir(validatedPath)
-	base := path.Base(validatedPath)
-	if base == "." || base == "/" || base == ".." {
-		return "", fmt.Errorf("%w: cannot capture root directory directly", ErrSSHPathNotAllowed)
-	}
-	return fmt.Sprintf("tar -cf - -C %s %s", parent, base), nil
+	// cleanSSHPath excludes single quotes. Quote both arguments independently
+	// and terminate option processing even for tar implementations using getopt.
+	return fmt.Sprintf("tar -cf - -C '%s' -- '%s'", path.Dir(clean), path.Base(clean)), nil
 }
 
 // CaptureRestrictedSSH connects to a remote SSH host with strict SHA-256 host key fingerprint pinning,
@@ -111,6 +135,9 @@ func CaptureRestrictedSSH(ctx context.Context, spec RestrictedSSHSpec) (*Restric
 	fixedCmd, err := BuildPinnedTarCommand(validatedPath)
 	if err != nil {
 		return nil, err
+	}
+	if !filepath.IsAbs(spec.DestDir) || filepath.Clean(spec.DestDir) != spec.DestDir {
+		return nil, errors.New("SSH capture destination must be a canonical absolute path")
 	}
 
 	port := spec.Port
@@ -190,15 +217,12 @@ func CaptureRestrictedSSH(ctx context.Context, spec RestrictedSSHSpec) (*Restric
 		return nil, fmt.Errorf("ssh start capture template: %w", err)
 	}
 
-	if err := os.MkdirAll(spec.DestDir, 0o750); err != nil {
-		return nil, err
-	}
 	filesCount, totalBytes, treeHash, extractErr := safeExtractSSHTarStream(stdout, spec.DestDir)
-	waitErr := sess.Wait()
 	if extractErr != nil {
+		// Do not wait for a sender blocked on a stream we stopped reading.
 		return nil, extractErr
 	}
-	if waitErr != nil {
+	if waitErr := sess.Wait(); waitErr != nil {
 		return nil, fmt.Errorf("ssh capture command failed: %v: %s", waitErr, strings.TrimSpace(stderr.String()))
 	}
 
@@ -217,6 +241,69 @@ func CaptureRestrictedSSH(ctx context.Context, spec RestrictedSSHSpec) (*Restric
 }
 
 func safeExtractSSHTarStream(r io.Reader, destDir string) (int, int64, string, error) {
+	return extractSSHTar(r, destDir, maxSSHArchiveEntries, maxSSHArchiveBytes)
+}
+
+// Open each child relative to its parent. A pre-existing symlink must not
+// redirect creation of either the destination or an archive subdirectory.
+func openSSHSubdir(parent *os.Root, dir string) (*os.Root, error) {
+	current, err := parent.OpenRoot(".")
+	if err != nil {
+		return nil, err
+	}
+	for component := range strings.SplitSeq(dir, string(filepath.Separator)) {
+		if component == "." || component == "" {
+			continue
+		}
+		info, err := current.Lstat(component)
+		if errors.Is(err, os.ErrNotExist) {
+			err = current.Mkdir(component, 0o750)
+		} else if err == nil && !info.IsDir() {
+			err = ErrSSHUnsafeArchivePath
+		}
+		if err != nil {
+			current.Close()
+			return nil, err
+		}
+		next, err := current.OpenRoot(component)
+		current.Close()
+		if err != nil {
+			return nil, err
+		}
+		current = next
+	}
+	return current, nil
+}
+
+func extractSSHTar(r io.Reader, destDir string, maxEntries int, maxBytes int64) (int, int64, string, error) {
+	volume := filepath.VolumeName(destDir) + string(filepath.Separator)
+	if !filepath.IsAbs(destDir) || filepath.Clean(destDir) != destDir || destDir == volume {
+		return 0, 0, "", ErrSSHUnsafeArchivePath
+	}
+	base, err := os.OpenRoot(volume)
+	if err != nil {
+		return 0, 0, "", err
+	}
+	root, err := openSSHSubdir(base, strings.TrimPrefix(destDir, volume))
+	base.Close()
+	if err != nil {
+		return 0, 0, "", err
+	}
+	defer root.Close()
+	// Recheck after the SSH handshake using the actual extraction handle.
+	dir, err := root.Open(".")
+	if err != nil {
+		return 0, 0, "", err
+	}
+	_, err = dir.Readdirnames(1)
+	dir.Close()
+	if err == nil {
+		return 0, 0, "", fmt.Errorf("%w: destination is not empty", ErrSSHUnsafeArchivePath)
+	}
+	if !errors.Is(err, io.EOF) {
+		return 0, 0, "", err
+	}
+
 	tr := tar.NewReader(r)
 	h := sha256.New()
 	count := 0
@@ -230,31 +317,40 @@ func safeExtractSSHTarStream(r io.Reader, destDir string) (int, int64, string, e
 		if err != nil {
 			return 0, 0, "", err
 		}
-		if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink || hdr.Typeflag == tar.TypeChar || hdr.Typeflag == tar.TypeBlock || hdr.Typeflag == tar.TypeFifo {
-			return 0, 0, "", fmt.Errorf("%w: disallowed entry type %s", ErrSSHUnsafeArchivePath, hdr.Name)
+		if maxEntries <= 0 || hdr.Size < 0 || hdr.Size > maxBytes-totalBytes {
+			return 0, 0, "", ErrSSHArchiveLimit
 		}
-		clean := filepath.Clean(filepath.FromSlash(hdr.Name))
-		if clean == "." {
-			continue
+		maxEntries--
+		name := hdr.Name
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			name = strings.TrimSuffix(name, "/")
+		case tar.TypeReg, tar.TypeRegA:
+		default:
+			return 0, 0, "", fmt.Errorf("%w: disallowed entry type %q", ErrSSHUnsafeArchivePath, name)
 		}
-		if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
-			return 0, 0, "", fmt.Errorf("%w: %s", ErrSSHUnsafeArchivePath, hdr.Name)
+		clean, err := filepath.Localize(name)
+		if err != nil || clean == "." || strings.ContainsAny(name, `\:`) {
+			return 0, 0, "", fmt.Errorf("%w: %q", ErrSSHUnsafeArchivePath, name)
 		}
-		dst := filepath.Join(destDir, clean)
+		parent := filepath.Dir(clean)
 		if hdr.Typeflag == tar.TypeDir {
-			if err := os.MkdirAll(dst, 0o750); err != nil {
-				return 0, 0, "", err
-			}
-			continue
+			parent = clean
 		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+		subdir, err := openSSHSubdir(root, parent)
+		if err != nil {
 			return 0, 0, "", err
+		}
+		if hdr.Typeflag == tar.TypeDir {
+			subdir.Close()
+			continue
 		}
 		mode := os.FileMode(hdr.Mode) & 0o666
 		if mode == 0 {
 			mode = 0o640
 		}
-		out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+		out, err := subdir.OpenFile(filepath.Base(clean), os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+		subdir.Close()
 		if err != nil {
 			return 0, 0, "", err
 		}

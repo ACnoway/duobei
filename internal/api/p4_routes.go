@@ -441,6 +441,12 @@ func (s *Server) handleCreateReceiver(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", "", false)
 		return
 	}
+	dir, err := s.localPath(r.Context(), req.DataDir, s.agentCfg.AllowedRepos)
+	if err != nil || agent.CheckEmptyDir(dir) != nil {
+		denyLocalPath(w, r, "dataDir")
+		return
+	}
+	req.DataDir = dir
 	ao := true
 	if req.AppendOnly != nil {
 		ao = *req.AppendOnly
@@ -457,7 +463,26 @@ func (s *Server) handleCreateReceiver(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"receiver": rec, "initialCredentials": creds})
 }
 
+func (s *Server) validReceiverPath(r *http.Request) bool {
+	id := r.PathValue("id")
+	var dir, sentinel string
+	err := s.db.SQL.QueryRowContext(r.Context(), `SELECT data_dir, sentinel_file FROM managed_receivers WHERE id=? AND owner_id=?`, id, getSession(r.Context()).UserID).Scan(&dir, &sentinel)
+	if err != nil || sentinel != filepath.Join(dir, ".duobei-mount-sentinel") {
+		return false
+	}
+	protected, err := s.localExclusions(r.Context(), "", id)
+	if err != nil {
+		return false
+	}
+	canon, err := checkedPath(dir, s.agentCfg.AllowedRepos, protected)
+	return err == nil && canon == dir
+}
+
 func (s *Server) handleRotateReceiverCreds(w http.ResponseWriter, r *http.Request) {
+	if !s.validReceiverPath(r) {
+		denyLocalPath(w, r, "dataDir")
+		return
+	}
 	sess := getSession(r.Context())
 	id := r.PathValue("id")
 	creds, err := receiver.RotateCredentials(r.Context(), s.db, s.vault, id, sess.UserID, getReqID(r.Context()))
@@ -475,6 +500,10 @@ func (s *Server) handleRotateReceiverCreds(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleCheckReceiverMount(w http.ResponseWriter, r *http.Request) {
+	if !s.validReceiverPath(r) {
+		denyLocalPath(w, r, "dataDir")
+		return
+	}
 	id := r.PathValue("id")
 	ok, err := receiver.CheckMountHealth(r.Context(), s.db, id)
 	if err != nil {

@@ -131,7 +131,10 @@ func TestP5ExtendedEnginesChainProtectionDBSyncMultiHopAndRestrictedSSH(t *testi
 		t.Fatalf("system status=%d", code)
 	}
 	feats := sysResp["features"].(map[string]any)
-	for _, f := range []string{"incrementalArchive", "dbTemplates", "namedVolumes", "rawFileSync", "multiHopTemplates", "restrictedSsh"} {
+	if feats["namedVolumes"] != false {
+		t.Fatal("must not advertise named volume operations when Docker is disabled")
+	}
+	for _, f := range []string{"incrementalArchive", "dbTemplates", "rawFileSync", "multiHopTemplates", "restrictedSsh"} {
 		if feats[f] != true {
 			t.Fatalf("expected P5 feature flag %s=true", f)
 		}
@@ -191,6 +194,20 @@ func TestP5ExtendedEnginesChainProtectionDBSyncMultiHopAndRestrictedSSH(t *testi
 		t.Fatalf("create archive chain: %d %v", code, chnResp)
 	}
 	chainID := chnResp["id"].(string)
+	for _, invalid := range []struct {
+		path string
+		body map[string]any
+	}{
+		{"/archive-chains", map[string]any{"name": "outside", "repoId": repoCID, "baseDir": t.TempDir()}},
+		{"/archive-chains/" + chainID + "/append", map[string]any{"sourceDir": chainBase}},
+		{"/archive-chains/" + chainID + "/restore", map[string]any{"targetDir": chainSrc}},
+		{"/sync-jobs", map[string]any{"name": "nested", "sourcePath": chainSrc, "targetPath": filepath.Join(chainSrc, "copy")}},
+		{"/sync-jobs", map[string]any{"name": "state", "sourcePath": chainSrc, "targetPath": dataDir}},
+	} {
+		if status, resp := doJSON("POST", "/api/v1"+invalid.path, invalid.body); status != 403 || resp["code"] != "PATH_NOT_ALLOWED" {
+			t.Fatalf("%s unexpected path response: %d %v", invalid.path, status, resp)
+		}
+	}
 
 	code, app1 := doJSON("POST", "/api/v1/archive-chains/"+chainID+"/append", map[string]any{
 		"sourceDir":          chainSrc,
@@ -243,8 +260,14 @@ func TestP5ExtendedEnginesChainProtectionDBSyncMultiHopAndRestrictedSSH(t *testi
 	}
 
 	// Create tiny mock pg_dump/psql scripts to verify argument-array execution, abort-on-failure & health check
-	mockFailBin := filepath.Join(tmp, "mock-pg-fail.sh")
-	_ = os.WriteFile(mockFailBin, []byte("#!/bin/sh\necho 'partial' > \"$9\"\nexit 2\n"), 0o755)
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	mock := func(name, script string) {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mock("pg_dump", "echo partial; exit 2")
 	failOut := filepath.Join(tmp, "dumps", "fail.sql")
 	code, failResp := doJSON("POST", "/api/v1/db-templates/export", map[string]any{
 		"engine":         "postgresql",
@@ -254,7 +277,6 @@ func TestP5ExtendedEnginesChainProtectionDBSyncMultiHopAndRestrictedSSH(t *testi
 		"password":       "SuperSecretDBPass",
 		"database":       "appdb",
 		"outputFile":     failOut,
-		"binaryOverride": mockFailBin,
 	})
 	if code != 400 || failResp["code"] != "DB_EXPORT_FAILED" {
 		t.Fatalf("expected DB_EXPORT_FAILED on non-zero exit, got %d %v", code, failResp)
@@ -263,8 +285,7 @@ func TestP5ExtendedEnginesChainProtectionDBSyncMultiHopAndRestrictedSSH(t *testi
 		t.Fatalf("partial dump file must be deleted on export failure")
 	}
 
-	mockOkDump := filepath.Join(tmp, "mock-pg-dump.sh")
-	_ = os.WriteFile(mockOkDump, []byte("#!/bin/sh\nwhile [ $# -gt 0 ]; do if [ \"$1\" = \"-f\" ]; then out=\"$2\"; fi; shift; done\necho 'CREATE TABLE t(id int);' > \"$out\"\n"), 0o755)
+	mock("pg_dump", "echo mock-custom-dump")
 	okOut := filepath.Join(tmp, "dumps", "ok.sql")
 	code, okResp := doJSON("POST", "/api/v1/db-templates/export", map[string]any{
 		"engine":         "postgresql",
@@ -274,14 +295,13 @@ func TestP5ExtendedEnginesChainProtectionDBSyncMultiHopAndRestrictedSSH(t *testi
 		"password":       "SuperSecretDBPass",
 		"database":       "appdb",
 		"outputFile":     okOut,
-		"binaryOverride": mockOkDump,
 	})
 	if code != 200 || okResp["sha256"] == "" {
 		t.Fatalf("expected DB export success, got %d %v", code, okResp)
 	}
 
-	mockPsql := filepath.Join(tmp, "mock-psql.sh")
-	_ = os.WriteFile(mockPsql, []byte("#!/bin/sh\necho '42'\n"), 0o755)
+	mock("pg_restore", "cat >/dev/null")
+	mock("psql", "echo 42")
 	code, verResp := doJSON("POST", "/api/v1/db-templates/verify", map[string]any{
 		"engine":           "postgresql",
 		"host":             "127.0.0.1",
@@ -291,7 +311,6 @@ func TestP5ExtendedEnginesChainProtectionDBSyncMultiHopAndRestrictedSSH(t *testi
 		"targetDatabase":   "verify_appdb",
 		"dumpFile":         okOut,
 		"expectedContains": "42",
-		"binaryOverride":   mockPsql,
 	})
 	if code != 200 || verResp["healthPassed"] != true {
 		t.Fatalf("expected DB import+verify pass, got %d %v", code, verResp)
@@ -305,8 +324,8 @@ func TestP5ExtendedEnginesChainProtectionDBSyncMultiHopAndRestrictedSSH(t *testi
 		"targetVolumeName": "prod_pgdata",
 		"archiveTar":       okOut,
 	})
-	if code != 409 || volResp["code"] != "VOLUME_REBUILD_DENIED" {
-		t.Fatalf("expected 409 VOLUME_REBUILD_DENIED when targeting same volume name, got %d %v", code, volResp)
+	if code != 403 || volResp["code"] != "DOCKER_DISABLED" {
+		t.Fatalf("expected 403 DOCKER_DISABLED, got %d %v", code, volResp)
 	}
 
 	// Hard guard: Restic snapshot repo directory CANNOT be used as raw sync target!
@@ -328,6 +347,12 @@ func TestP5ExtendedEnginesChainProtectionDBSyncMultiHopAndRestrictedSSH(t *testi
 		t.Fatalf("expected 409 SNAPSHOT_REPO_FORBIDDEN for repo path, got %d %v", code, badSync)
 	}
 
+	if status, resp := doJSON("POST", "/api/v1/sync-jobs", map[string]any{
+		"name": "encrypted", "engine": "rclone", "sourcePath": rawSrc, "targetPath": rawDst, "cryptEnabled": true,
+	}); status != 422 || resp["code"] != "SYNC_CRYPT_UNSUPPORTED" {
+		t.Fatalf("unexpected crypt request response: %d %v", status, resp)
+	}
+
 	// Default copy mode: copies a.txt, does NOT delete extra.txt!
 	code, copyJob := doJSON("POST", "/api/v1/sync-jobs", map[string]any{
 		"name":       "safe-copy",
@@ -345,6 +370,15 @@ func TestP5ExtendedEnginesChainProtectionDBSyncMultiHopAndRestrictedSSH(t *testi
 	}
 	if _, err := os.Stat(filepath.Join(rawDst, "extra.txt")); err != nil {
 		t.Fatalf("copy mode must NOT delete extra.txt: %v", err)
+	}
+	// A previously valid job must be checked again against current roots.
+	if _, err := db.SQL.ExecContext(ctx, `UPDATE sync_jobs SET target_path=? WHERE id=?`, t.TempDir(), copyJob["id"]); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []string{"preview", "execute"} {
+		if status, _ := doJSON("POST", "/api/v1/sync-jobs/"+copyJob["id"].(string)+"/"+op, map[string]any{}); status < 400 {
+			t.Fatalf("%s accepted a stored out-of-bounds target", op)
+		}
 	}
 
 	// Mirror mode: MUST preview first, rejects missing/stale digest, deletes extra.txt only on exact confirmed digest!
@@ -545,6 +579,13 @@ func TestP5ExtendedEnginesChainProtectionDBSyncMultiHopAndRestrictedSSH(t *testi
 		t.Fatalf("create ssh source failed: %d %v", code, sshCreate)
 	}
 	sshID := sshCreate["id"].(string)
+	for _, dest := range []string{t.TempDir(), rawSrc, repoADir, workDir} {
+		if status, _ := doJSON("POST", "/api/v1/ssh-sources/"+sshID+"/capture", map[string]any{
+			"requestedPath": "/srv/site", "destDir": dest,
+		}); status != 403 {
+			t.Fatalf("unsafe SSH destination %s: %d", dest, status)
+		}
+	}
 
 	// Disallowed path or shell injection MUST be blocked with 403 SSH_POLICY_DENIED
 	code, deniedPath := doJSON("POST", "/api/v1/ssh-sources/"+sshID+"/capture", map[string]any{

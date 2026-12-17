@@ -237,7 +237,7 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 			"restoreEmptyDir":    true,
 			"incrementalArchive": true,
 			"dbTemplates":        true,
-			"namedVolumes":       true,
+			"namedVolumes":       s.agentCfg.EnableDocker,
 			"rawFileSync":        true,
 			"multiHopTemplates":   true,
 			"restrictedSsh":       true,

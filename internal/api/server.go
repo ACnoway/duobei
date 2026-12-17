@@ -74,6 +74,7 @@ func NewServer(db *store.DB, authSvc *auth.Service, v *vault.Vault, restic *engi
 	s.registerP2Routes()
 	s.registerP3Routes()
 	s.registerP4Routes()
+	s.registerP5Routes()
 	return s
 }
 
@@ -229,8 +230,14 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 			"singleFileDownload": true,
 			"managedReceivers":  true,
 			"patrolAlerts":      true,
-			"optInAutoClean":    true,
-			"restoreEmptyDir":   true,
+			"optInAutoClean":     true,
+			"restoreEmptyDir":    true,
+			"incrementalArchive": true,
+			"dbTemplates":        true,
+			"namedVolumes":       true,
+			"rawFileSync":        true,
+			"multiHopTemplates":  true,
+			"restrictedSsh":      true,
 		},
 	})
 }

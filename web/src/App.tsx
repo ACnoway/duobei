@@ -17,7 +17,7 @@ import {
 } from './api';
 import FlowDualEditor from './FlowDualEditor';
 
-type Tab = 'overview' | 'nodes' | 'repos' | 'flows' | 'hooks' | 'runs' | 'restore' | 'settings';
+type Tab = 'overview' | 'nodes' | 'repos' | 'flows' | 'hooks' | 'runs' | 'restore' | 'engines' | 'settings';
 
 function fmtTime(ms?: number) {
   if (!ms) return '-';
@@ -106,6 +106,16 @@ export default function App() {
   const [receivers, setReceivers] = useState<any[]>([]);
   const [cleanupPolicies, setCleanupPolicies] = useState<any[]>([]);
 
+  // P5 Extended Engine states (incremental chains, DB templates, raw sync, restricted SSH, templates, run replay)
+  const [archiveChains, setArchiveChains] = useState<any[]>([]);
+  const [duplicityProbe, setDuplicityProbe] = useState<any>(null);
+  const [dbCompat, setDbCompat] = useState<any[]>([]);
+  const [syncJobs, setSyncJobs] = useState<any[]>([]);
+  const [sshSources, setSshSources] = useState<any[]>([]);
+  const [flowTemplates, setFlowTemplates] = useState<any[]>([]);
+  const [runReplay, setRunReplay] = useState<any>(null);
+  const [syncPreview, setSyncPreview] = useState<any>(null);
+
   // Settings vault & webhook
   const [switchPass, setSwitchPass] = useState('');
   const [webhookName, setWebhookName] = useState('告警 Webhook');
@@ -120,7 +130,7 @@ export default function App() {
   }, []);
 
   const loadAllData = useCallback(async () => {
-    const [n, ep, r, f, hk, rn, au, nt, ov, sb, ptl, rcv, clp] = await Promise.all([
+    const [n, ep, r, f, hk, rn, au, nt, ov, sb, ptl, rcv, clp, chn, dbc, syn, sshs, ftpl] = await Promise.all([
       apiFetch<{ items: NodeItem[] }>('/nodes'),
       apiFetch<{ items: EndpointItem[] }>('/endpoints'),
       apiFetch<{ items: RepoItem[] }>('/repositories'),
@@ -134,6 +144,11 @@ export default function App() {
       apiFetch<{ items: any[] }>('/patrols'),
       apiFetch<{ items: any[] }>('/receivers'),
       apiFetch<{ items: any[] }>('/cleanup-policies'),
+      apiFetch<{ items: any[]; duplicityProbe: any }>('/archive-chains'),
+      apiFetch<{ templates: any[] }>('/db-templates/compat'),
+      apiFetch<{ items: any[] }>('/sync-jobs'),
+      apiFetch<{ items: any[] }>('/ssh-sources'),
+      apiFetch<{ items: any[] }>('/flow-templates'),
     ]);
     setNodes(n.items);
     setEndpoints(ep.items);
@@ -148,6 +163,12 @@ export default function App() {
     setPatrols(ptl.items || []);
     setReceivers(rcv.items || []);
     setCleanupPolicies(clp.items || []);
+    setArchiveChains(chn.items || []);
+    setDuplicityProbe(chn.duplicityProbe || null);
+    setDbCompat(dbc.templates || []);
+    setSyncJobs(syn.items || []);
+    setSshSources(sshs.items || []);
+    setFlowTemplates(ftpl.items || []);
     if (!hookNodeId && n.items.length > 0) setHookNodeId(n.items[0].id);
   }, [hookNodeId]);
 
@@ -575,6 +596,7 @@ export default function App() {
           ['hooks', '脚本钩子'],
           ['runs', '运行记录'],
           ['restore', '快照恢复'],
+          ['engines', '扩展引擎'],
           ['settings', '设置与告警'],
         ] as [Tab, string][]).map(([key, label]) => (
           <button key={key} className={`nav-btn ${tab === key ? 'active' : ''}`} onClick={() => setTab(key)}>
@@ -1067,11 +1089,36 @@ export default function App() {
                     <td>{rn.flowName} <span className="badge">rev {rn.flowRev}</span></td>
                     <td>{stateBadge(rn.state)}</td>
                     <td>{fmtTime(rn.startedAt)}</td>
-                    <td><button className="btn secondary" onClick={() => openRunDetail(rn.id)}>详情与日志</button></td>
+                    <td>
+                      <button className="btn secondary" onClick={() => openRunDetail(rn.id)}>详情与日志</button>{' '}
+                      <button className="btn secondary" onClick={async () => {
+                        try {
+                          const rp = await apiFetch<any>(`/runs/${rn.id}/replay`);
+                          setRunReplay(rp);
+                        } catch (e: any) { flash('danger', e.message); }
+                      }}>只读回放</button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
+            {runReplay && (
+              <div className="card" style={{ background: 'var(--surface-2)', marginTop: 16 }}>
+                <div className="space-between">
+                  <h3 style={{ margin: 0 }}>
+                    历史运行只读回放：{runReplay.runId}（固定版本 rev {runReplay.pinnedFlowRev}
+                    {runReplay.configDrifted ? ` · 当前活跃 rev ${runReplay.currentActiveRev}` : ''}）
+                  </h3>
+                  <button className="btn secondary" onClick={() => setRunReplay(null)}>关闭回放</button>
+                </div>
+                <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 6 }}>
+                  只读模式（不以当前配置重跑）· 历史计划摘要 <code>{String(runReplay.digest || '').slice(0, 16)}</code> · 步骤数 {runReplay.historicalSteps?.length || 0}
+                </div>
+                <pre style={{ marginTop: 8, maxHeight: 240, overflow: 'auto', fontSize: 12 }}>
+                  {JSON.stringify({ steps: runReplay.historicalSteps, attempts: runReplay.attempts }, null, 2)}
+                </pre>
+              </div>
+            )}
             {runDetail && (
               <div className="card" style={{ background: 'var(--surface-2)', marginTop: 16 }}>
                 <div className="space-between">
@@ -1170,6 +1217,144 @@ export default function App() {
                 </table>
               </div>
             )}
+          </>
+        )}
+
+        {tab === 'engines' && (
+          <>
+            <div className="card">
+              <h2>增量归档链与清理依赖保护 (P5.01 / 5.02)</h2>
+              {duplicityProbe && (
+                <div className="banner ok" style={{ marginBottom: 12 }}>
+                  <strong>增量引擎探测：</strong> {duplicityProbe.note} {duplicityProbe.version ? `(${duplicityProbe.version})` : ''}
+                </div>
+              )}
+              {archiveChains.length === 0 ? (
+                <p style={{ color: 'var(--muted)' }}>尚无增量归档链。支持周期全量、最大增量次数限制、无缓存中间版本恢复与缺卷影响范围定位。</p>
+              ) : (
+                <table>
+                  <thead><tr><th>链名称</th><th>引擎 / 格式</th><th>全量周期 / 增量上限</th><th>当前增量数</th><th>状态</th></tr></thead>
+                  <tbody>
+                    {archiveChains.map((c) => (
+                      <tr key={c.id}>
+                        <td><strong>{c.name}</strong><div style={{ fontSize: 11, color: 'var(--muted)' }}><code>{c.id}</code></div></td>
+                        <td><code>{c.engine}</code> / <code>{c.format}</code></td>
+                        <td>{c.fullIntervalDays} 天 / {c.maxIncrementals} 次</td>
+                        <td>{c.incrementCount}</td>
+                        <td>{stateBadge(c.state)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+
+            <div className="card">
+              <h2>数据库导出 / 隔离验证模板兼容矩阵 (P5.03)</h2>
+              <table>
+                <thead><tr><th>引擎</th><th>兼容版本</th><th>导出工具</th><th>导入验证工具</th><th>一致性参数</th></tr></thead>
+                <tbody>
+                  {dbCompat.map((t) => (
+                    <tr key={t.engine}>
+                      <td><strong>{t.engine}</strong></td>
+                      <td>{(t.supportedVersions || []).join(', ')}</td>
+                      <td><code>{t.exportBinary}</code></td>
+                      <td><code>{t.importBinary}</code></td>
+                      <td><code>{(t.consistentFlags || []).join(' ')}</code></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="card">
+              <h2>原文件复制 / 镜像预览 (Rclone / Rsync · P5.04)</h2>
+              <p style={{ fontSize: 12, color: 'var(--muted)' }}>
+                默认复制不删除目标文件；镜像模式执行前必须生成并核验差异删除预览摘要；已注册快照仓库路径严格禁止作为裸文件同步目录。
+              </p>
+              {syncJobs.length === 0 ? (
+                <p style={{ color: 'var(--muted)' }}>尚无原文件同步任务。</p>
+              ) : (
+                <table>
+                  <thead><tr><th>名称</th><th>引擎 / 模式</th><th>源 → 目标</th><th>状态</th><th>操作</th></tr></thead>
+                  <tbody>
+                    {syncJobs.map((j) => (
+                      <tr key={j.id}>
+                        <td><strong>{j.name}</strong> {j.cryptEnabled && <span className="badge">crypt</span>}</td>
+                        <td><code>{j.engine}</code> / <span className="badge">{j.mode}</span></td>
+                        <td><code>{j.sourcePath}</code> → <code>{j.targetPath}</code></td>
+                        <td>{stateBadge(j.state)}</td>
+                        <td>
+                          <button className="btn secondary" onClick={async () => {
+                            try {
+                              const pv = await apiFetch<any>(`/sync-jobs/${j.id}/preview`, { method: 'POST' });
+                              setSyncPreview({ jobId: j.id, ...pv });
+                            } catch (e: any) { flash('danger', e.message); }
+                          }}>差异预览</button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+              {syncPreview && (
+                <div className="card" style={{ background: 'var(--surface-2)', marginTop: 12 }}>
+                  <div className="space-between">
+                    <strong>同步预览摘要 <code>{String(syncPreview.digest || '').slice(0, 14)}</code>（新增 {syncPreview.toCopy?.length || 0} / 更新 {syncPreview.toUpdate?.length || 0} / 删除 {syncPreview.toDelete?.length || 0}）</strong>
+                    <button className="btn" onClick={async () => {
+                      try {
+                        await apiFetch(`/sync-jobs/${syncPreview.jobId}/execute`, { method: 'POST', body: { confirmedDigest: syncPreview.digest } });
+                        setSyncPreview(null);
+                        await loadAllData();
+                        flash('ok', '原文件同步已按确认预览执行完成');
+                      } catch (e: any) { flash('danger', e.message); }
+                    }}>按预览摘要执行</button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="grid-2" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: 16 }}>
+              <div className="card">
+                <h2>受限无 Agent SSH 采集源 (P5.06)</h2>
+                <p style={{ fontSize: 12, color: 'var(--muted)' }}>
+                  固定主机公钥 SHA-256 指纹与允许源目录，仅执行固定只读采集模板，主机身份变化立即暂停，禁止扩展为任意远程脚本。
+                </p>
+                {sshSources.length === 0 ? (
+                  <p style={{ color: 'var(--muted)' }}>尚无受限 SSH 源。</p>
+                ) : (
+                  <table>
+                    <thead><tr><th>名称</th><th>主机</th><th>指纹</th><th>状态</th></tr></thead>
+                    <tbody>
+                      {sshSources.map((s) => (
+                        <tr key={s.id}>
+                          <td><strong>{s.name}</strong></td>
+                          <td><code>{s.username}@{s.host}:{s.port}</code></td>
+                          <td><code>{String(s.hostKeyFingerprint || '').slice(0, 18)}…</code></td>
+                          <td>{stateBadge(s.status)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+
+              <div className="card">
+                <h2>无秘密多级流程模板 (P5.05)</h2>
+                <p style={{ fontSize: 12, color: 'var(--muted)' }}>
+                  模板自动剥离全部凭据与秘密字段，支持三跳级联、源机直传与局部重试不重复上游。
+                </p>
+                {flowTemplates.length === 0 ? (
+                  <p style={{ color: 'var(--muted)' }}>尚无已保存流程模板。</p>
+                ) : (
+                  <ul style={{ fontSize: 13 }}>
+                    {flowTemplates.map((t) => (
+                      <li key={t.id}><strong>{t.name}</strong> — {t.description || '无描述'}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
           </>
         )}
 

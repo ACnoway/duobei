@@ -18,6 +18,7 @@ import (
 	"github.com/ACnoway/duobei/internal/relay"
 	"github.com/ACnoway/duobei/internal/scheduler"
 	"github.com/ACnoway/duobei/internal/store"
+	"github.com/ACnoway/duobei/internal/vault"
 )
 
 func (s *Server) registerP2Routes() {
@@ -194,22 +195,21 @@ func (s *Server) handleCreateHook(w http.ResponseWriter, r *http.Request) {
 	hookID := store.NewID("hok")
 	sum := sha256.Sum256([]byte(req.Body))
 	digest := hex.EncodeToString(sum[:])
-	keyVer, wrapped, sealed, err := s.vault.SealArbitrary(fmt.Sprintf("%s:v1", hookID), []byte(req.Body))
-	if err != nil {
-		writeErr(w, r, http.StatusInternalServerError, "VAULT_ERROR", err.Error(), "", "", false)
-		return
-	}
 	argsJSON, _ := json.Marshal(req.Args)
 	now := store.NowMillis()
 
-	err = s.db.WithTx(r.Context(), func(tx *sql.Tx) error {
+	err := s.vault.WithEnvelopeTx(r.Context(), func(tx *vault.EnvelopeTx) error {
+		keyVer, wrapped, sealed, err := tx.Seal(vault.HookTag(hookID, 1), []byte(req.Body))
+		if err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(r.Context(), `
 			INSERT INTO hooks(id, owner_id, name, node_id, phase, active_rev, created_at)
 			VALUES(?,?,?,?,?,1,?)
 		`, hookID, sess.UserID, req.Name, req.NodeID, req.Phase, now); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(r.Context(), `
+		_, err = tx.ExecContext(r.Context(), `
 			INSERT INTO hook_versions(hook_id, rev, digest, interpreter, args_json, workdir, timeout_seconds, run_as, key_version, wrapped_key, sealed_body, created_at)
 			VALUES(?,1,?,?,?,?,?,?,?,?,?,?)
 		`, hookID, digest, req.Interpreter, string(argsJSON), req.WorkDir, req.TimeoutSeconds, req.RunAs, keyVer, wrapped, sealed, now)
@@ -256,22 +256,21 @@ func (s *Server) handleAddHookVersion(w http.ResponseWriter, r *http.Request) {
 	}
 	sum := sha256.Sum256([]byte(req.Body))
 	digest := hex.EncodeToString(sum[:])
-	keyVer, wrapped, sealed, err := s.vault.SealArbitrary(fmt.Sprintf("%s:v%d", hookID, newRev), []byte(req.Body))
-	if err != nil {
-		writeErr(w, r, http.StatusInternalServerError, "VAULT_ERROR", err.Error(), "", "", false)
-		return
-	}
 	argsJSON, _ := json.Marshal(req.Args)
 	now := store.NowMillis()
 
-	err = s.db.WithTx(r.Context(), func(tx *sql.Tx) error {
+	err = s.vault.WithEnvelopeTx(r.Context(), func(tx *vault.EnvelopeTx) error {
+		keyVer, wrapped, sealed, err := tx.Seal(vault.HookTag(hookID, newRev), []byte(req.Body))
+		if err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(r.Context(), `
 			INSERT INTO hook_versions(hook_id, rev, digest, interpreter, args_json, workdir, timeout_seconds, run_as, key_version, wrapped_key, sealed_body, created_at)
 			VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
 		`, hookID, newRev, digest, req.Interpreter, string(argsJSON), req.WorkDir, req.TimeoutSeconds, req.RunAs, keyVer, wrapped, sealed, now); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(r.Context(), `UPDATE hooks SET active_rev=? WHERE id=?`, newRev, hookID)
+		_, err = tx.ExecContext(r.Context(), `UPDATE hooks SET active_rev=? WHERE id=?`, newRev, hookID)
 		return err
 	})
 	if err != nil {
@@ -291,16 +290,15 @@ func (s *Server) handleRunHook(w http.ResponseWriter, r *http.Request) {
 	hookID := r.PathValue("id")
 	var (
 		ownerID, nodeID, phase, interp, argsJSON, workdir, runAs string
-		rev, timeout, keyVer                                     int
-		wrapped, sealed                                          []byte
+		rev, timeout                                             int
 	)
 	err := s.db.SQL.QueryRowContext(r.Context(), `
 		SELECT h.owner_id, h.node_id, h.phase, h.active_rev,
-		       v.interpreter, v.args_json, v.workdir, v.timeout_seconds, v.run_as, v.key_version, v.wrapped_key, v.sealed_body
+		       v.interpreter, v.args_json, v.workdir, v.timeout_seconds, v.run_as
 		FROM hooks h
 		JOIN hook_versions v ON v.hook_id = h.id AND v.rev = h.active_rev
 		WHERE h.id = ?
-	`, hookID).Scan(&ownerID, &nodeID, &phase, &rev, &interp, &argsJSON, &workdir, &timeout, &runAs, &keyVer, &wrapped, &sealed)
+	`, hookID).Scan(&ownerID, &nodeID, &phase, &rev, &interp, &argsJSON, &workdir, &timeout, &runAs)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "脚本不存在", "", "", false)
 		return
@@ -309,7 +307,19 @@ func (s *Server) handleRunHook(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusForbidden, "FORBIDDEN", "无权运行该脚本", "", "", false)
 		return
 	}
-	bodyBytes, err := s.vault.OpenArbitrary(fmt.Sprintf("%s:v%d", hookID, rev), keyVer, wrapped, sealed)
+	var bodyBytes []byte
+	err = s.vault.WithEnvelopeTx(r.Context(), func(tx *vault.EnvelopeTx) error {
+		var keyVer int
+		var wrapped, sealed []byte
+		if err := tx.QueryRowContext(r.Context(), `
+			SELECT key_version, wrapped_key, sealed_body FROM hook_versions WHERE hook_id=? AND rev=?
+		`, hookID, rev).Scan(&keyVer, &wrapped, &sealed); err != nil {
+			return err
+		}
+		var openErr error
+		bodyBytes, openErr = tx.Open(vault.HookTag(hookID, rev), keyVer, wrapped, sealed)
+		return openErr
+	})
 	if err != nil {
 		writeErr(w, r, http.StatusInternalServerError, "VAULT_ERROR", err.Error(), "", "", false)
 		return

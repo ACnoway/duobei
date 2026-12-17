@@ -24,6 +24,7 @@ import (
 var (
 	ErrAlreadyInitialized = errors.New("admin already initialized")
 	ErrInvalidSetupToken  = errors.New("invalid setup token")
+	ErrSetupTransaction   = errors.New("setup transaction failed")
 	ErrInvalidCredentials = errors.New("invalid login or password")
 	ErrUnauthenticated    = errors.New("unauthenticated")
 	ErrForbidden          = errors.New("forbidden")
@@ -124,8 +125,15 @@ func (s *Service) IsInitialized(ctx context.Context) (bool, error) {
 	return count > 0, nil
 }
 
-// SetupAdmin creates the initial single administrator account. Fails with ErrAlreadyInitialized on repeat calls.
+// SetupAdmin creates only the administrator. HTTP setup must use SetupAdminWith
+// to commit the initial administrator and Vault metadata together.
 func (s *Service) SetupAdmin(ctx context.Context, setupToken, login, password, requestID string) (*store.User, error) {
+	return s.SetupAdminWith(ctx, setupToken, login, password, requestID, s.db.WithTx)
+}
+
+// SetupAdminWith checks the one-time token before invoking initialize. The latter
+// must call insertAdmin synchronously and return nil only after committing its transaction.
+func (s *Service) SetupAdminWith(ctx context.Context, setupToken, login, password, requestID string, initialize func(context.Context, func(*sql.Tx) error) error) (*store.User, error) {
 	login = strings.TrimSpace(login)
 	if len(login) < 3 {
 		return nil, errors.New("login must be at least 3 characters")
@@ -153,15 +161,9 @@ func (s *Service) SetupAdmin(ctx context.Context, setupToken, login, password, r
 	if err != nil {
 		return nil, err
 	}
-	user := &store.User{
-		ID:           store.NewID("usr"),
-		Login:        login,
-		PasswordHash: hash,
-		Disabled:     false,
-		CreatedAt:    store.NowMillis(),
-	}
-
-	err = s.db.WithTx(ctx, func(tx *sql.Tx) error {
+	user := &store.User{ID: store.NewID("usr"), Login: login, CreatedAt: store.NowMillis()}
+	inserted := false
+	err = initialize(ctx, func(tx *sql.Tx) error {
 		var count int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&count); err != nil {
 			return err
@@ -169,13 +171,23 @@ func (s *Service) SetupAdmin(ctx context.Context, setupToken, login, password, r
 		if count > 0 {
 			return ErrAlreadyInitialized
 		}
-		_, err := tx.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 			INSERT INTO users(id, login, password_hash, disabled, created_at) VALUES(?,?,?,0,?)
-		`, user.ID, user.Login, user.PasswordHash, user.CreatedAt)
-		return err
+		`, user.ID, user.Login, hash, user.CreatedAt)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return ErrSetupTransaction
+		}
+		inserted = true
+		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrSetupTransaction, err)
+	}
+	if !inserted {
+		return nil, ErrSetupTransaction
 	}
 
 	// Clean up setup token file once consumed.

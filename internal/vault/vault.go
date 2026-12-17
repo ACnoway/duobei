@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 
@@ -103,6 +102,9 @@ func (v *Vault) LoadAndTryUnlock(ctx context.Context) error {
 	v.keyID = keyID
 	v.masterKey = nil
 
+	if err := v.recoverFiles(mode, keyID, activeKeyVersion, verifyNonce, verifyCipher); err != nil {
+		return err
+	}
 	if mode == "manual" {
 		v.lockReason = "manual unlock required"
 		return nil
@@ -122,80 +124,45 @@ func (v *Vault) LoadAndTryUnlock(ctx context.Context) error {
 	return nil
 }
 
-// InitAuto creates a new random master key, saves it to keyFilePath (0600), and persists vault_meta.
-// If keyFilePath already exists with a valid 32-byte key, it uses that key.
 func (v *Vault) InitAuto(ctx context.Context) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-
-	if v.initialized {
-		return nil
-	}
-	var existing int
-	if err := v.db.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM vault_meta WHERE id=1`).Scan(&existing); err != nil {
-		return err
-	}
-	if existing > 0 {
-		return errors.New("vault already initialized")
-	}
-
-	mk, err := readKeyFile(v.keyFilePath)
-	if err != nil {
-		mk = make([]byte, 32)
-		if _, err := rand.Read(mk); err != nil {
-			return err
-		}
-		if err := writeKeyFile(v.keyFilePath, mk); err != nil {
-			return fmt.Errorf("write master key file: %w", err)
-		}
-	}
-
-	keyID := keyFingerprint(mk)
-	nonce, ct, err := sealCanary(mk, keyID, 1)
-	if err != nil {
-		return err
-	}
-	_, err = v.db.SQL.ExecContext(ctx, `
-		INSERT INTO vault_meta(id, mode, active_key_version, key_id, kdf_params_json, wrapped_master_key, verify_nonce, verify_ciphertext, updated_at)
-		VALUES(1, 'auto', 1, ?, NULL, NULL, ?, ?, ?)
-	`, keyID, nonce, ct, store.NowMillis())
-	if err != nil {
-		return err
-	}
-	v.initialized = true
-	v.mode = "auto"
-	v.activeKeyVersion = 1
-	v.keyID = keyID
-	v.masterKey = mk
-	v.lockReason = ""
-	return nil
+	return v.InitWith(ctx, "auto", "", nil)
 }
 
 // InitManual initializes the vault in manual unlock mode using an Argon2id-wrapped master key.
 func (v *Vault) InitManual(ctx context.Context, passphrase string) error {
-	if len(passphrase) < 8 {
-		return errors.New("vault passphrase must be at least 8 characters")
-	}
+	return v.InitWith(ctx, "manual", passphrase, nil)
+}
+
+// InitWith publishes in-memory state only after the account and vault commit together.
+func (v *Vault) InitWith(ctx context.Context, mode, passphrase string, insertAdmin func(*sql.Tx) error) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-
-	var existing int
-	if err := v.db.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM vault_meta WHERE id=1`).Scan(&existing); err != nil {
-		return err
-	}
-	if existing > 0 {
+	if v.initialized {
 		return errors.New("vault already initialized")
 	}
-
-	mk := make([]byte, 32)
-	if _, err := rand.Read(mk); err != nil {
-		return err
+	var mk, wrapped []byte
+	var kdf sql.NullString
+	var err error
+	switch mode {
+	case "auto":
+		mk, err = readKeyFile(v.keyFilePath)
+		if os.IsNotExist(err) {
+			mk = make([]byte, 32)
+			if _, err = rand.Read(mk); err == nil {
+				err = createKeyFile(v.keyFilePath, mk)
+			}
+		}
+	case "manual":
+		if len(passphrase) < 8 {
+			return errors.New("vault passphrase must be at least 8 characters")
+		}
+		mk = make([]byte, 32)
+		if _, err = rand.Read(mk); err == nil {
+			kdf, wrapped, err = manualEnvelope(mk, passphrase)
+		}
+	default:
+		return errors.New("invalid vault mode")
 	}
-	params, wrapped, err := wrapWithPassphrase(mk, passphrase)
-	if err != nil {
-		return err
-	}
-	kdfBytes, err := json.Marshal(params)
 	if err != nil {
 		return err
 	}
@@ -205,15 +172,24 @@ func (v *Vault) InitManual(ctx context.Context, passphrase string) error {
 		return err
 	}
 
-	_, err = v.db.SQL.ExecContext(ctx, `
-		INSERT INTO vault_meta(id, mode, active_key_version, key_id, kdf_params_json, wrapped_master_key, verify_nonce, verify_ciphertext, updated_at)
-		VALUES(1, 'manual', 1, ?, ?, ?, ?, ?, ?)
-	`, keyID, string(kdfBytes), wrapped, nonce, ct, store.NowMillis())
+	err = v.db.WithTx(ctx, func(tx *sql.Tx) error {
+		if insertAdmin != nil {
+			if err := insertAdmin(tx); err != nil {
+				return err
+			}
+		}
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO vault_meta(id, mode, active_key_version, key_id, kdf_params_json, wrapped_master_key, verify_nonce, verify_ciphertext, updated_at)
+			VALUES(1, ?, 1, ?, ?, ?, ?, ?, ?)
+		`, mode, keyID, kdf, wrapped, nonce, ct, store.NowMillis())
+		return checkMetaWrite(res, err)
+	})
 	if err != nil {
+		clear(mk)
 		return err
 	}
 	v.initialized = true
-	v.mode = "manual"
+	v.mode = mode
 	v.activeKeyVersion = 1
 	v.keyID = keyID
 	v.masterKey = mk
@@ -316,195 +292,20 @@ func (v *Vault) IsUnlocked() bool {
 	return v.initialized && len(v.masterKey) == 32
 }
 
-// SwitchMode toggles between auto and manual unlock modes after verifying the current vault is unlocked.
-func (v *Vault) SwitchMode(ctx context.Context, newMode string, passphrase string) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-
-	if !v.initialized || len(v.masterKey) != 32 {
-		return ErrVaultLocked
-	}
-	switch newMode {
-	case "manual":
-		if len(passphrase) < 8 {
-			return errors.New("passphrase must be at least 8 characters")
-		}
-		params, wrapped, err := wrapWithPassphrase(v.masterKey, passphrase)
-		if err != nil {
-			return err
-		}
-		// Verify unwrap before persisting
-		checkMK, err := unwrapWithPassphrase(wrapped, passphrase, params)
-		if err != nil || keyFingerprint(checkMK) != v.keyID {
-			return errors.New("passphrase verification failed")
-		}
-		kdfBytes, _ := json.Marshal(params)
-		_, err = v.db.SQL.ExecContext(ctx, `
-			UPDATE vault_meta SET mode='manual', kdf_params_json=?, wrapped_master_key=?, updated_at=? WHERE id=1
-		`, string(kdfBytes), wrapped, store.NowMillis())
-		if err != nil {
-			return err
-		}
-		v.mode = "manual"
-		return nil
-	case "auto":
-		if err := writeKeyFile(v.keyFilePath, v.masterKey); err != nil {
-			return fmt.Errorf("write key file: %w", err)
-		}
-		checkMK, err := readKeyFile(v.keyFilePath)
-		if err != nil || keyFingerprint(checkMK) != v.keyID {
-			return errors.New("failed to verify written key file")
-		}
-		_, err = v.db.SQL.ExecContext(ctx, `
-			UPDATE vault_meta SET mode='auto', kdf_params_json=NULL, wrapped_master_key=NULL, updated_at=? WHERE id=1
-		`, store.NowMillis())
-		if err != nil {
-			return err
-		}
-		v.mode = "auto"
-		return nil
-	default:
-		return fmt.Errorf("unsupported vault mode %q", newMode)
-	}
-}
-
-// RotateMasterKey generates a new master key, re-wraps all stored credential DEKs atomically, and updates key material.
-func (v *Vault) RotateMasterKey(ctx context.Context, passphrase string) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-
-	if !v.initialized || len(v.masterKey) != 32 {
-		return ErrVaultLocked
-	}
-	oldMK := v.masterKey
-	newMK := make([]byte, 32)
-	if _, err := rand.Read(newMK); err != nil {
-		return err
-	}
-	newKeyVer := v.activeKeyVersion + 1
-	newKeyID := keyFingerprint(newMK)
-
-	var kdfJSON sql.NullString
-	var wrappedMaster []byte
-	if v.mode == "manual" {
-		if len(passphrase) < 8 {
-			return errors.New("manual mode requires passphrase (min 8 chars) for rotation")
-		}
-		params, wrapped, err := wrapWithPassphrase(newMK, passphrase)
-		if err != nil {
-			return err
-		}
-		b, _ := json.Marshal(params)
-		kdfJSON = sql.NullString{String: string(b), Valid: true}
-		wrappedMaster = wrapped
-	}
-
-	nonce, ct, err := sealCanary(newMK, newKeyID, newKeyVer)
-	if err != nil {
-		return err
-	}
-
-	err = v.db.WithTx(ctx, func(tx *sql.Tx) error {
-		type credRow struct {
-			id      string
-			ver     int
-			keyVer  int
-			wrapped []byte
-		}
-		rows, err := tx.QueryContext(ctx, `SELECT id, version, key_version, wrapped_key FROM credentials`)
-		if err != nil {
-			return err
-		}
-		var creds []credRow
-		for rows.Next() {
-			var r credRow
-			if err := rows.Scan(&r.id, &r.ver, &r.keyVer, &r.wrapped); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			creds = append(creds, r)
-		}
-		_ = rows.Close()
-
-		for _, r := range creds {
-			dek, err := openWithAAD(oldMK, r.wrapped, dekAAD(r.id, r.ver, r.keyVer))
-			if err != nil {
-				return fmt.Errorf("unwrap dek for %s: %w", r.id, err)
-			}
-			reWrapped, err := sealWithAAD(newMK, dek, dekAAD(r.id, r.ver, newKeyVer))
-			if err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE credentials SET key_version=?, wrapped_key=? WHERE id=?`, newKeyVer, reWrapped, r.id); err != nil {
-				return err
-			}
-		}
-
-		vrows, err := tx.QueryContext(ctx, `SELECT credential_id, version, key_version, wrapped_key FROM credential_versions`)
-		if err != nil {
-			return err
-		}
-		var vers []credRow
-		for vrows.Next() {
-			var r credRow
-			if err := vrows.Scan(&r.id, &r.ver, &r.keyVer, &r.wrapped); err != nil {
-				_ = vrows.Close()
-				return err
-			}
-			vers = append(vers, r)
-		}
-		_ = vrows.Close()
-
-		for _, r := range vers {
-			dek, err := openWithAAD(oldMK, r.wrapped, dekAAD(r.id, r.ver, r.keyVer))
-			if err != nil {
-				return fmt.Errorf("unwrap version dek for %s v%d: %w", r.id, r.ver, err)
-			}
-			reWrapped, err := sealWithAAD(newMK, dek, dekAAD(r.id, r.ver, newKeyVer))
-			if err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE credential_versions SET key_version=?, wrapped_key=? WHERE credential_id=? AND version=?`, newKeyVer, reWrapped, r.id, r.ver); err != nil {
-				return err
-			}
-		}
-
-		_, err = tx.ExecContext(ctx, `
-			UPDATE vault_meta
-			SET active_key_version=?, key_id=?, kdf_params_json=?, wrapped_master_key=?, verify_nonce=?, verify_ciphertext=?, updated_at=?
-			WHERE id=1
-		`, newKeyVer, newKeyID, kdfJSON, wrappedMaster, nonce, ct, store.NowMillis())
-		return err
-	})
-	if err != nil {
-		return err
-	}
-
-	if v.mode == "auto" {
-		if err := writeKeyFile(v.keyFilePath, newMK); err != nil {
-			return fmt.Errorf("persist rotated master key file: %w", err)
-		}
-	}
-	v.masterKey = newMK
-	v.activeKeyVersion = newKeyVer
-	v.keyID = newKeyID
-	return nil
-}
-
 // CreateCredential encrypts secretBytes with a fresh random DEK and stores it in credentials + credential_versions.
 func (v *Vault) CreateCredential(ctx context.Context, ownerID, name, kind string, secretBytes []byte) (*store.Credential, error) {
 	v.mu.RLock()
+	defer v.mu.RUnlock()
 	if !v.initialized || len(v.masterKey) != 32 {
-		v.mu.RUnlock()
 		return nil, ErrVaultLocked
 	}
-	mk := append([]byte(nil), v.masterKey...)
+	mk := v.masterKey
 	keyVer := v.activeKeyVersion
-	v.mu.RUnlock()
 
 	id := store.NewID("crd")
 	ver := 1
 	dek := make([]byte, 32)
+	defer clear(dek)
 	if _, err := rand.Read(dek); err != nil {
 		return nil, err
 	}
@@ -519,6 +320,9 @@ func (v *Vault) CreateCredential(ctx context.Context, ownerID, name, kind string
 	now := store.NowMillis()
 
 	err = v.db.WithTx(ctx, func(tx *sql.Tx) error {
+		if err := checkEnvelopeKey(ctx, tx, mk, keyVer); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO credentials(id, owner_id, name, kind, version, key_version, wrapped_key, sealed_value, updated_at)
 			VALUES(?,?,?,?,?,?,?,?,?)
@@ -548,13 +352,12 @@ func (v *Vault) CreateCredential(ctx context.Context, ownerID, name, kind string
 // UpdateCredential rotates the secret value of an existing credential, incrementing its version.
 func (v *Vault) UpdateCredential(ctx context.Context, id, ownerID string, secretBytes []byte) (*store.Credential, error) {
 	v.mu.RLock()
+	defer v.mu.RUnlock()
 	if !v.initialized || len(v.masterKey) != 32 {
-		v.mu.RUnlock()
 		return nil, ErrVaultLocked
 	}
-	mk := append([]byte(nil), v.masterKey...)
+	mk := v.masterKey
 	keyVer := v.activeKeyVersion
-	v.mu.RUnlock()
 
 	var cred store.Credential
 	err := v.db.SQL.QueryRowContext(ctx, `
@@ -569,6 +372,7 @@ func (v *Vault) UpdateCredential(ctx context.Context, id, ownerID string, secret
 
 	newVer := cred.Version + 1
 	dek := make([]byte, 32)
+	defer clear(dek)
 	if _, err := rand.Read(dek); err != nil {
 		return nil, err
 	}
@@ -583,12 +387,20 @@ func (v *Vault) UpdateCredential(ctx context.Context, id, ownerID string, secret
 	now := store.NowMillis()
 
 	err = v.db.WithTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE credentials SET version=?, key_version=?, wrapped_key=?, sealed_value=?, updated_at=? WHERE id=?
-		`, newVer, keyVer, wrappedDEK, sealedVal, now, id); err != nil {
+		if err := checkEnvelopeKey(ctx, tx, mk, keyVer); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
+			UPDATE credentials SET version=?, key_version=?, wrapped_key=?, sealed_value=?, updated_at=?
+			WHERE id=? AND version=? AND owner_id=? AND revoked_at IS NULL
+		`, newVer, keyVer, wrappedDEK, sealedVal, now, id, cred.Version, ownerID)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return store.ErrConflict
+		}
+		_, err = tx.ExecContext(ctx, `
 			INSERT INTO credential_versions(credential_id, version, key_version, wrapped_key, sealed_value, created_at)
 			VALUES(?,?,?,?,?,?)
 		`, id, newVer, keyVer, wrappedDEK, sealedVal, now)
@@ -606,12 +418,11 @@ func (v *Vault) UpdateCredential(ctx context.Context, id, ownerID string, secret
 // DecryptCredential unwraps and returns the plaintext secret bytes for internal engine execution only.
 func (v *Vault) DecryptCredential(ctx context.Context, id string) ([]byte, error) {
 	v.mu.RLock()
+	defer v.mu.RUnlock()
 	if !v.initialized || len(v.masterKey) != 32 {
-		v.mu.RUnlock()
 		return nil, ErrVaultLocked
 	}
-	mk := append([]byte(nil), v.masterKey...)
-	v.mu.RUnlock()
+	mk := v.masterKey
 
 	var (
 		kind       string
@@ -637,6 +448,7 @@ func (v *Vault) DecryptCredential(ctx context.Context, id string) ([]byte, error
 	if err != nil {
 		return nil, fmt.Errorf("unwrap dek: %w", err)
 	}
+	defer clear(dek)
 	plain, err := openWithAAD(dek, sealedVal, valAAD(id, kind, ver))
 	if err != nil {
 		return nil, fmt.Errorf("open credential: %w", err)
@@ -644,22 +456,47 @@ func (v *Vault) DecryptCredential(ctx context.Context, id string) ([]byte, error
 	return plain, nil
 }
 
-// SealArbitrary encrypts an arbitrary payload (such as a hook script body) using envelope encryption bound to aadTag.
+// EnvelopeTx is valid only inside WithEnvelopeTx. Use the supplied transaction
+// for all DB operations and never re-enter the Vault from its callback.
+type EnvelopeTx struct {
+	*sql.Tx
+	v *Vault
+}
+
+// WithEnvelopeTx takes the vault lock BEFORE acquiring the sole DB connection,
+// keeping the key stable through lookup/decryption or encryption/commit.
+func (v *Vault) WithEnvelopeTx(ctx context.Context, fn func(*EnvelopeTx) error) error {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	if !v.initialized || len(v.masterKey) != 32 {
+		return ErrVaultLocked
+	}
+	return v.db.WithTx(ctx, func(tx *sql.Tx) error {
+		if err := checkEnvelopeKey(ctx, tx, v.masterKey, v.activeKeyVersion); err != nil {
+			return err
+		}
+		return fn(&EnvelopeTx{Tx: tx, v: v})
+	})
+}
+
+// SealArbitrary is for in-memory envelopes only. Persist through WithEnvelopeTx.
 func (v *Vault) SealArbitrary(aadTag string, plaintext []byte) (keyVer int, wrappedDEK, sealed []byte, err error) {
 	v.mu.RLock()
+	defer v.mu.RUnlock()
 	if !v.initialized || len(v.masterKey) != 32 {
-		v.mu.RUnlock()
 		return 0, nil, nil, ErrVaultLocked
 	}
-	mk := append([]byte(nil), v.masterKey...)
-	keyVer = v.activeKeyVersion
-	v.mu.RUnlock()
+	return (&EnvelopeTx{v: v}).Seal(aadTag, plaintext)
+}
 
+func (tx *EnvelopeTx) Seal(aadTag string, plaintext []byte) (keyVer int, wrappedDEK, sealed []byte, err error) {
+	keyVer = tx.v.activeKeyVersion
 	dek := make([]byte, 32)
+	defer clear(dek)
 	if _, err = rand.Read(dek); err != nil {
 		return 0, nil, nil, err
 	}
-	wrappedDEK, err = sealWithAAD(mk, dek, []byte(fmt.Sprintf("duobei:blob-dek:%s:%d", aadTag, keyVer)))
+	wrappedDEK, err = sealWithAAD(tx.v.masterKey, dek, blobDEKAAD(aadTag, keyVer))
 	if err != nil {
 		return 0, nil, nil, err
 	}
@@ -673,17 +510,19 @@ func (v *Vault) SealArbitrary(aadTag string, plaintext []byte) (keyVer int, wrap
 // OpenArbitrary decrypts an arbitrary envelope-encrypted payload bound to aadTag.
 func (v *Vault) OpenArbitrary(aadTag string, keyVer int, wrappedDEK, sealed []byte) ([]byte, error) {
 	v.mu.RLock()
+	defer v.mu.RUnlock()
 	if !v.initialized || len(v.masterKey) != 32 {
-		v.mu.RUnlock()
 		return nil, ErrVaultLocked
 	}
-	mk := append([]byte(nil), v.masterKey...)
-	v.mu.RUnlock()
+	return (&EnvelopeTx{v: v}).Open(aadTag, keyVer, wrappedDEK, sealed)
+}
 
-	dek, err := openWithAAD(mk, wrappedDEK, []byte(fmt.Sprintf("duobei:blob-dek:%s:%d", aadTag, keyVer)))
+func (tx *EnvelopeTx) Open(aadTag string, keyVer int, wrappedDEK, sealed []byte) ([]byte, error) {
+	dek, err := openWithAAD(tx.v.masterKey, wrappedDEK, blobDEKAAD(aadTag, keyVer))
 	if err != nil {
 		return nil, err
 	}
+	defer clear(dek)
 	return openWithAAD(dek, sealed, []byte("duobei:blob-val:"+aadTag))
 }
 
@@ -762,6 +601,9 @@ func verifyMasterKey(mk []byte, keyID string, keyVer int, nonce, ct []byte) erro
 		return err
 	}
 	aad := []byte(fmt.Sprintf("duobei:canary:%s:%d", keyID, keyVer))
+	if len(nonce) != gcm.NonceSize() {
+		return ErrInvalidMasterKey
+	}
 	plain, err := gcm.Open(nil, nonce, ct, aad)
 	if err != nil || string(plain) != verifyPlaintext {
 		return ErrInvalidMasterKey
@@ -826,15 +668,4 @@ func parseKeyMaterial(s string) ([]byte, error) {
 		return []byte(s), nil
 	}
 	return nil, errors.New("invalid 32-byte master key encoding")
-}
-
-func writeKeyFile(path string, mk []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(hex.EncodeToString(mk)+"\n"), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
 }

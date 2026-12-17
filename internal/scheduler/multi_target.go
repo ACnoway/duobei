@@ -426,37 +426,38 @@ func ReplicateBatchArchive(ctx context.Context, db *store.DB, v *vault.Vault, re
 }
 
 // EnsureSigningKey returns the owner's Ed25519 manifest signing keypair, creating and sealing it in Vault if absent.
-func EnsureSigningKey(ctx context.Context, db *store.DB, v *vault.Vault, ownerID string) (string, ed25519.PrivateKey, error) {
+func EnsureSigningKey(ctx context.Context, _ *store.DB, v *vault.Vault, ownerID string) (string, ed25519.PrivateKey, error) {
 	var id string
-	var keyVer int
-	var wrapped, sealed []byte
-	err := db.SQL.QueryRowContext(ctx, `
-		SELECT id, key_version, wrapped_key, sealed_private FROM signing_keys WHERE owner_id=? ORDER BY created_at DESC LIMIT 1
-	`, ownerID).Scan(&id, &keyVer, &wrapped, &sealed)
-	if err == nil {
-		priv, derr := v.OpenArbitrary("signing:"+id, keyVer, wrapped, sealed)
-		if derr != nil {
-			return "", nil, derr
+	var priv ed25519.PrivateKey
+	err := v.WithEnvelopeTx(ctx, func(tx *vault.EnvelopeTx) error {
+		var keyVer int
+		var wrapped, sealed []byte
+		err := tx.QueryRowContext(ctx, `
+			SELECT id, key_version, wrapped_key, sealed_private FROM signing_keys WHERE owner_id=? ORDER BY created_at DESC LIMIT 1
+		`, ownerID).Scan(&id, &keyVer, &wrapped, &sealed)
+		if err == nil {
+			priv, err = tx.Open(vault.SigningTag(id), keyVer, wrapped, sealed)
+			return err
 		}
-		return id, ed25519.PrivateKey(priv), nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return "", nil, err
-	}
-
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return "", nil, err
-	}
-	id = store.NewID("sgn")
-	kv, wk, sp, err := v.SealArbitrary("signing:"+id, priv)
-	if err != nil {
-		return "", nil, err
-	}
-	_, err = db.SQL.ExecContext(ctx, `
-		INSERT INTO signing_keys(id, owner_id, public_key_b64, key_version, wrapped_key, sealed_private, created_at)
-		VALUES(?,?,?,?,?,?,?)
-	`, id, ownerID, base64.StdEncoding.EncodeToString(pub), kv, wk, sp, store.NowMillis())
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		var pub ed25519.PublicKey
+		pub, priv, err = ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return err
+		}
+		id = store.NewID("sgn")
+		kv, wk, sp, err := tx.Seal(vault.SigningTag(id), priv)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO signing_keys(id, owner_id, public_key_b64, key_version, wrapped_key, sealed_private, created_at)
+			VALUES(?,?,?,?,?,?,?)
+		`, id, ownerID, base64.StdEncoding.EncodeToString(pub), kv, wk, sp, store.NowMillis())
+		return err
+	})
 	if err != nil {
 		return "", nil, err
 	}

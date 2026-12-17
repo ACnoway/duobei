@@ -261,29 +261,34 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", "", false)
 		return
 	}
-	user, err := s.auth.SetupAdmin(r.Context(), req.SetupToken, req.Login, req.Password, getReqID(r.Context()))
+	switch req.VaultMode {
+	case "":
+		req.VaultMode = "auto"
+	case "auto", "manual":
+	default:
+		writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_VAULT_MODE", "密钥库模式必须为 auto 或 manual", "vaultMode", "", false)
+		return
+	}
+	initialize := func(ctx context.Context, insertAdmin func(*sql.Tx) error) error {
+		return s.vault.InitWith(ctx, req.VaultMode, req.VaultPassphrase, insertAdmin)
+	}
+	user, err := s.auth.SetupAdminWith(r.Context(), req.SetupToken, req.Login, req.Password, getReqID(r.Context()), initialize)
 	if err != nil {
 		switch {
 		case errors.Is(err, auth.ErrAlreadyInitialized):
 			writeErr(w, r, http.StatusConflict, "ALREADY_INITIALIZED", "管理员已初始化，禁止二次初始化", "", "", false)
 		case errors.Is(err, auth.ErrInvalidSetupToken):
 			writeErr(w, r, http.StatusForbidden, "INVALID_SETUP_TOKEN", "初始化令牌无效", "setupToken", "", false)
+		case errors.Is(err, auth.ErrSetupTransaction):
+			if req.VaultMode == "manual" && len(req.VaultPassphrase) < 8 {
+				writeErr(w, r, http.StatusUnprocessableEntity, "VAULT_INIT_FAILED", "密钥库口令至少需要 8 个字节", "vaultPassphrase", "", false)
+			} else {
+				writeErr(w, r, http.StatusInternalServerError, "VAULT_INIT_FAILED", "管理员与密钥库初始化失败，请检查服务端存储后重试", "", "", false)
+			}
 		default:
 			writeErr(w, r, http.StatusUnprocessableEntity, "SETUP_FAILED", err.Error(), "", "", false)
 		}
 		return
-	}
-
-	if req.VaultMode == "manual" {
-		if err := s.vault.InitManual(r.Context(), req.VaultPassphrase); err != nil {
-			writeErr(w, r, http.StatusUnprocessableEntity, "VAULT_INIT_FAILED", err.Error(), "vaultPassphrase", "", false)
-			return
-		}
-	} else {
-		if err := s.vault.InitAuto(r.Context()); err != nil {
-			writeErr(w, r, http.StatusInternalServerError, "VAULT_INIT_FAILED", err.Error(), "", "", false)
-			return
-		}
 	}
 
 	rawToken, sess, err := s.auth.Login(r.Context(), req.Login, req.Password, getReqID(r.Context()))

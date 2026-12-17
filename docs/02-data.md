@@ -60,6 +60,12 @@ SQLite 唯一索引只能阻止两个写锁，读写互斥还要在同一个 `BE
 | P3 | archive_parts(set_id, ordinal, bytes, sha256, remote_path, verified_at)、kit_exports(repo, key_ids, exported_at, actor)、notifications(dedupe_key, state, next_at) | 清单签名在仓库独立保存。分卷断点与同一 set_id 绑定。恢复包只存审计信息 |
 | P4+ | restore_jobs(batch, source, dest, state)、chain_members(chain, version, predecessor)、roles、resource_grants | 恢复临时文件有到期时间，保留依赖不能被日志清理误删。实际多用户界面另定版本 |
 
+## 仓库互斥（迁移 0007）
+
+`maintenance_holds(repo_id, holder_id, created_at)` 表示单仓独占维护。数据库触发器让它与 `repo_holds` 以及 `restore_jobs` 中未终结的读取双向互斥。恢复可与普通读并行，不可与写并行。仅 `succeeded`、`failed`、`canceled`、`cancelled` 是恢复终态；新状态默认保留保护。解绑在同一条更新中检查这三类占用。
+
+手动维护以同一事务确认预览摘要、抢占计划并申请锁；自动清理也必须先取锁。外部工具运行时保留已提交的锁而不长期占用数据库事务。维护仅凭本次持有者标识释放锁。进程异常退出或终态更新失败时，先核对任务、外部进程、实际仓库与索引，再人工对账，不按超时自动解锁。
+
 ## 迁移与回退
 
 1. 启动前校验迁移校验和、版本和空闲空间。只允许一个迁移者，先制作一致性数据库副本并记录对应主密钥版本。

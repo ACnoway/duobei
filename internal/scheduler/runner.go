@@ -509,14 +509,17 @@ func (r *Runner) StartRestoreJob(ctx context.Context, actorID string, req Restor
 	if !r.vault.IsUnlocked() {
 		return nil, vault.ErrVaultLocked
 	}
-	if req.SnapshotID == "" && req.ReplicaID != "" {
+	if req.ReplicaID != "" {
 		var repoID, locator string
-		err := r.db.SQL.QueryRowContext(ctx, `SELECT repo_id, locator FROM replicas WHERE id=?`, req.ReplicaID).Scan(&repoID, &locator)
+		err := r.db.SQL.QueryRowContext(ctx, `SELECT repo_id, locator FROM replicas WHERE id=? AND format='restic'`, req.ReplicaID).Scan(&repoID, &locator)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, store.ErrNotFound
 		}
 		if err != nil {
 			return nil, err
+		}
+		if (req.RepoID != "" && req.RepoID != repoID) || (req.SnapshotID != "" && req.SnapshotID != locator) {
+			return nil, store.ErrNotFound
 		}
 		req.RepoID = repoID
 		req.SnapshotID = locator
@@ -579,19 +582,33 @@ func (r *Runner) StartRestoreJob(ctx context.Context, actorID string, req Restor
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if _, err := r.db.SQL.ExecContext(ctx, `
-		INSERT INTO jobs(id, kind, state, ref_id, payload_json, created_at, updated_at)
-		VALUES(?,?,?,?,?,?,?)
-	`, job.ID, job.Kind, job.State, req.RepoID, string(payload), now, now); err != nil {
+	if err := r.db.WithTx(ctx, func(tx *sql.Tx) error {
+		if err := requireRestoreRow(tx.ExecContext(ctx, `
+			INSERT INTO jobs(id, kind, state, ref_id, payload_json, created_at, updated_at)
+			VALUES(?,?,?,?,?,?,?)
+		`, job.ID, job.Kind, job.State, req.RepoID, string(payload), now, now)); err != nil {
+			return err
+		}
+		read := RestoreRead{OwnerID: actorID, RepoID: req.RepoID, ReplicaID: req.ReplicaID, Format: "restic", Locator: req.SnapshotID, TargetDir: canonTarget}
+		if read.ReplicaID == "" {
+			err := tx.QueryRowContext(ctx, `SELECT id FROM replicas WHERE repo_id=? AND format='restic' AND locator=?`, req.RepoID, req.SnapshotID).Scan(&read.ReplicaID)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+		return read.register(ctx, tx, job.ID)
+	}); err != nil {
 		return nil, err
 	}
 	_ = r.db.RecordAudit(ctx, actorID, "restore.start", req.RepoID+":"+req.SnapshotID, "allow", requestID)
 
 	go func() {
+		// Do not mutate job: the HTTP handler may still be encoding it.
+		var outcome store.Job
 		passBytes, err := r.vault.DecryptCredential(context.Background(), secretRef.String)
 		if err != nil {
-			eb, _ := json.Marshal(map[string]any{"code": "vault_error", "message": "failed to decrypt repository credential"})
-			_, _ = r.db.SQL.ExecContext(context.Background(), `UPDATE jobs SET state='failed', error_json=?, updated_at=? WHERE id=?`, string(eb), store.NowMillis(), jobID)
+			outcome.ErrorJSON, _ = json.Marshal(map[string]any{"code": "vault_error", "message": "failed to decrypt repository credential"})
+			_ = r.finishRestore(jobID, false, 0, &outcome)
 			return
 		}
 		cacheDir := filepath.Join(r.agentCfg.WorkDir, "cache", req.RepoID)
@@ -603,18 +620,12 @@ func (r *Runner) StartRestoreJob(ctx context.Context, actorID string, req Restor
 			TargetDir:  canonTarget,
 			ReadOnly:   readOnly,
 		}, nil)
-		resBytes, _ := json.Marshal(res)
+		outcome.ResultJSON, _ = json.Marshal(res)
 		if runErr != nil {
 			msg := engine.Redact(runErr.Error(), []string{string(passBytes)})
-			eb, _ := json.Marshal(map[string]any{"code": "restore_failed", "message": msg})
-			_, _ = r.db.SQL.ExecContext(context.Background(), `
-				UPDATE jobs SET state='failed', result_json=?, error_json=?, updated_at=? WHERE id=?
-			`, string(resBytes), string(eb), store.NowMillis(), jobID)
-			return
+			outcome.ErrorJSON, _ = json.Marshal(map[string]any{"code": "restore_failed", "message": msg})
 		}
-		_, _ = r.db.SQL.ExecContext(context.Background(), `
-			UPDATE jobs SET state='succeeded', result_json=?, updated_at=? WHERE id=?
-		`, string(resBytes), store.NowMillis(), jobID)
+		_ = r.finishRestore(jobID, runErr == nil, 0, &outcome)
 	}()
 
 	return job, nil

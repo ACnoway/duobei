@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -456,16 +457,18 @@ func (s *Server) handleDetachRepository(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Refuse detach if active repo_holds exist.
-	var activeHolds int
-	if err := s.db.SQL.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM repo_holds WHERE repo_id=?`, repoID).Scan(&activeHolds); err == nil && activeHolds > 0 {
-		writeErr(w, r, http.StatusConflict, "REPO_BUSY", fmt.Sprintf("该仓库当前有 %d 个活动任务，无法解除绑定", activeHolds), "", "", true)
+	// Check all three kinds of claims atomically with the soft detach.
+	now := store.NowMillis()
+	var detachedID string
+	err = s.db.SQL.QueryRowContext(r.Context(), `UPDATE repositories SET detached_at=? WHERE id=?
+		AND NOT EXISTS (SELECT 1 FROM repo_holds WHERE repo_id=repositories.id)
+		AND NOT EXISTS (SELECT 1 FROM active_restore_repos WHERE repo_id=repositories.id)
+		AND NOT EXISTS (SELECT 1 FROM maintenance_holds WHERE repo_id=repositories.id)
+		RETURNING id`, now, repoID).Scan(&detachedID)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeErr(w, r, http.StatusConflict, "REPO_BUSY", "该仓库当前有活动任务，无法解除绑定", "", "", true)
 		return
 	}
-
-	// Soft-detach only! Never touches or deletes underlying repository files.
-	now := store.NowMillis()
-	_, err = s.db.SQL.ExecContext(r.Context(), `UPDATE repositories SET detached_at=? WHERE id=?`, now, repoID)
 	if err != nil {
 		writeErr(w, r, http.StatusInternalServerError, "DB_ERROR", err.Error(), "", "", false)
 		return

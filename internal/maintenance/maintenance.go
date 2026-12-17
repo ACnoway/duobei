@@ -7,8 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"path/filepath"
 	"sort"
 	"time"
 
@@ -67,9 +65,9 @@ type ExecutionResponse struct {
 	ForgetResult *engine.ForgetResult `json:"forgetResult"`
 }
 
-// PreviewPlan evaluates exact snapshot forget candidates and protection reasons, persisting a signed preview plan.
+// PreviewPlan evaluates snapshot candidates without authorizing any deletions.
 func PreviewPlan(ctx context.Context, db *store.DB, actor string, req PreviewRequest) (*PreviewResponse, error) {
-	payload, err := computePlanPayload(ctx, db, req)
+	payload, err := computePlanPayload(ctx, db, actor, req)
 	if err != nil {
 		return nil, err
 	}
@@ -77,8 +75,10 @@ func PreviewPlan(ctx context.Context, db *store.DB, actor string, req PreviewReq
 	planID := store.NewID("mtn")
 	now := store.NowMillis()
 	expiresAt := now + int64(15*time.Minute/time.Millisecond)
-	raw, _ := json.Marshal(payload)
-
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
 	_, err = db.SQL.ExecContext(ctx, `
 		INSERT INTO maintenance_plans(id, repo_id, digest, payload_json, expires_at, actor, state, created_at)
 		VALUES(?,?,?,?,?,?, 'preview', ?)
@@ -86,31 +86,21 @@ func PreviewPlan(ctx context.Context, db *store.DB, actor string, req PreviewReq
 	if err != nil {
 		return nil, err
 	}
-	return &PreviewResponse{
-		PlanID:    planID,
-		Digest:    digest,
-		ExpiresAt: expiresAt,
-		Payload:   *payload,
-		AutoClean: false,
-	}, nil
+	return &PreviewResponse{PlanID: planID, Digest: digest, ExpiresAt: expiresAt, Payload: *payload}, nil
 }
 
-// ExecutePlan re-validates maintenance permission, plan digest, expiry, and recomputes the protection set
-// inside an exclusive write lock before running `restic forget <exactIDs>` (+ optional `prune`).
-func ExecutePlan(ctx context.Context, db *store.DB, v *vault.Vault, restic *engine.ResticEngine, workDir, planID, expectedDigest, actor string, runPrune bool) (*ExecutionResponse, error) {
+// Claim the plan and repository together. A conflict rolls the CAS back, so a
+// busy repository does not consume a valid preview. No SQL transaction is held
+// while invoking the external tool.
+func ExecutePlan(ctx context.Context, db *store.DB, v *vault.Vault, restic *engine.ResticEngine, workDir, planID, expectedDigest, actor string, runPrune bool, allowedRepos []string) (response *ExecutionResponse, err error) {
 	if !v.IsUnlocked() {
 		return nil, vault.ErrVaultLocked
 	}
-	var (
-		repoID      string
-		storedDig   string
-		payloadJSON string
-		expiresAt   int64
-		state       string
-	)
-	err := db.SQL.QueryRowContext(ctx, `
-		SELECT repo_id, digest, payload_json, expires_at, state FROM maintenance_plans WHERE id=?
-	`, planID).Scan(&repoID, &storedDig, &payloadJSON, &expiresAt, &state)
+	var repoID, digest, raw, state string
+	var expiresAt int64
+	err = db.SQL.QueryRowContext(ctx, `SELECT p.repo_id,p.digest,p.payload_json,p.expires_at,p.state
+		FROM maintenance_plans p JOIN repositories r ON r.id=p.repo_id JOIN endpoints e ON e.id=r.endpoint_id
+		WHERE p.id=? AND p.actor=? AND e.owner_id=?`, planID, actor, actor).Scan(&repoID, &digest, &raw, &expiresAt, &state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -118,223 +108,117 @@ func ExecutePlan(ctx context.Context, db *store.DB, v *vault.Vault, restic *engi
 		return nil, err
 	}
 	if state != "preview" {
-		return nil, fmt.Errorf("%w: plan state is %s", ErrPlanStale, state)
-	}
-	if store.NowMillis() > expiresAt {
-		_, _ = db.SQL.ExecContext(ctx, `UPDATE maintenance_plans SET state='expired' WHERE id=?`, planID)
-		return nil, ErrPlanExpired
-	}
-	if storedDig != expectedDigest {
-		return nil, ErrDigestMismatch
-	}
-
-	var storedPayload PlanPayload
-	if err := json.Unmarshal([]byte(payloadJSON), &storedPayload); err != nil {
-		return nil, err
-	}
-
-	// Verify repository maintenance permission & credentials
-	var (
-		locator    string
-		canMaint   int
-		grantRev   int
-		maintRef   sql.NullString
-		secretRef  sql.NullString
-		detachedAt sql.NullInt64
-	)
-	err = db.SQL.QueryRowContext(ctx, `
-		SELECT locator, can_maintain, grant_rev, maintenance_ref, secret_ref, detached_at FROM repositories WHERE id=?
-	`, repoID).Scan(&locator, &canMaint, &grantRev, &maintRef, &secretRef, &detachedAt)
-	if err != nil {
-		return nil, err
-	}
-	if detachedAt.Valid || canMaint == 0 {
-		return nil, ErrMaintainForbidden
-	}
-
-	// Recompute protection set and verify ZERO drift from preview!
-	targetBatchIDs := make([]string, 0, len(storedPayload.WillForget)+len(storedPayload.Protected))
-	for _, x := range storedPayload.WillForget {
-		targetBatchIDs = append(targetBatchIDs, x.BatchID)
-	}
-	for _, x := range storedPayload.Protected {
-		targetBatchIDs = append(targetBatchIDs, x.BatchID)
-	}
-	freshPayload, err := computePlanPayload(ctx, db, PreviewRequest{
-		RepoID:                repoID,
-		TargetBatchIDs:        targetBatchIDs,
-		IncludeImported:       storedPayload.IncludeImported,
-		RequireVerifiedRemote: storedPayload.RequireVerifiedRemote,
-	})
-	if err != nil {
-		return nil, err
-	}
-	if computePlanDigest(freshPayload) != storedDig || grantRev != storedPayload.GrantRev {
-		_, _ = db.SQL.ExecContext(ctx, `UPDATE maintenance_plans SET state='stale' WHERE id=?`, planID)
 		return nil, ErrPlanStale
 	}
-	if len(storedPayload.WillForget) == 0 {
-		_, _ = db.SQL.ExecContext(ctx, `UPDATE maintenance_plans SET state='executed' WHERE id=?`, planID)
-		return &ExecutionResponse{
-			PlanID:       planID,
-			State:        "executed",
-			ForgetResult: &engine.ForgetResult{ForgetOK: true, ForgetMessage: "no eligible snapshots to forget"},
-		}, nil
+	if store.NowMillis() >= expiresAt {
+		if err := oneRow(db.SQL.ExecContext(ctx, `UPDATE maintenance_plans SET state='expired' WHERE id=? AND actor=? AND state='preview' AND expires_at=?`, planID, actor, expiresAt)); err != nil {
+			return nil, err
+		}
+		return nil, ErrPlanExpired
 	}
-
-	// Choose isolated maintenance credential if configured, else repo secret_ref.
-	credID := ""
-	if maintRef.Valid && maintRef.String != "" {
-		credID = maintRef.String
-	} else if secretRef.Valid {
-		credID = secretRef.String
+	if digest != expectedDigest {
+		return nil, ErrDigestMismatch
 	}
-	passBytes, err := v.DecryptCredential(ctx, credID)
-	if err != nil {
-		return nil, fmt.Errorf("decrypt maintenance credential: %w", err)
+	var stored PlanPayload
+	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
+		return nil, err
 	}
-
-	// Verify no conflicting repo_holds before running forget/prune
-	var activeHolds int
-	if err := db.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM repo_holds WHERE repo_id=?`, repoID).Scan(&activeHolds); err == nil && activeHolds > 0 {
-		return nil, fmt.Errorf("%w: repository has active operations", store.ErrConflict)
+	if stored.RepoID != repoID || computePlanDigest(&stored) != digest {
+		return nil, ErrPlanStale
 	}
-
-	snapIDs := make([]string, 0, len(storedPayload.WillForget))
-	rplIDs := make([]string, 0, len(storedPayload.WillForget))
-	for _, item := range storedPayload.WillForget {
-		snapIDs = append(snapIDs, item.SnapshotID)
-		rplIDs = append(rplIDs, item.ReplicaID)
-	}
-
-	cacheDir := filepath.Join(workDir, "cache", "maint-"+repoID)
-	forgetRes, runErr := restic.ForgetAndPrune(ctx, engine.ForgetSpec{
-		RepoPath:    locator,
-		Password:    string(passBytes),
-		CacheDir:    cacheDir,
-		SnapshotIDs: snapIDs,
-		RunPrune:    runPrune,
+	holder := store.NewID("manual")
+	err = db.WithTx(ctx, func(tx *sql.Tx) error {
+		err := oneRow(tx.ExecContext(ctx, `UPDATE maintenance_plans SET state='executing'
+			WHERE id=? AND actor=? AND repo_id=? AND state='preview' AND digest=? AND payload_json=? AND expires_at>?`, planID, actor, repoID, digest, raw, store.NowMillis()))
+		if errors.Is(err, store.ErrConflict) {
+			return ErrPlanStale
+		}
+		if err != nil {
+			return err
+		}
+		return store.AcquireMaintenanceTx(ctx, tx, repoID, holder)
 	})
-
-	if forgetRes != nil && forgetRes.ForgetOK {
-		_ = db.WithTx(ctx, func(tx *sql.Tx) error {
-			for _, rid := range rplIDs {
-				_, _ = tx.ExecContext(ctx, `UPDATE replicas SET state='forgotten' WHERE id=?`, rid)
-			}
-			_, _ = tx.ExecContext(ctx, `UPDATE maintenance_plans SET state='executed' WHERE id=?`, planID)
-			return nil
-		})
-	}
-	if runErr != nil {
-		return &ExecutionResponse{PlanID: planID, State: "partial_failed", ForgetResult: forgetRes}, runErr
-	}
-
-	return &ExecutionResponse{
-		PlanID:       planID,
-		State:        "executed",
-		ForgetResult: forgetRes,
-	}, nil
-}
-
-func computePlanPayload(ctx context.Context, db *store.DB, req PreviewRequest) (*PlanPayload, error) {
-	var physKey string
-	var grantRev int
-	if err := db.SQL.QueryRowContext(ctx, `SELECT physical_key, grant_rev FROM repositories WHERE id=? AND detached_at IS NULL`, req.RepoID).Scan(&physKey, &grantRev); err != nil {
-		return nil, fmt.Errorf("load repo for maintenance preview: %w", err)
-	}
-
-	filter := make(map[string]bool, len(req.TargetBatchIDs))
-	for _, id := range req.TargetBatchIDs {
-		filter[id] = true
-	}
-
-	rows, err := db.SQL.QueryContext(ctx, `
-		SELECT r.id, r.batch_id, r.locator, b.provenance
-		FROM replicas r
-		JOIN batches b ON b.id = r.batch_id
-		WHERE r.repo_id=? AND r.state NOT IN ('forgotten')
-		ORDER BY b.captured_at ASC, r.id ASC
-	`, req.RepoID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	payload := &PlanPayload{
-		RepoID:                req.RepoID,
-		GrantRev:              grantRev,
-		IncludeImported:       req.IncludeImported,
-		RequireVerifiedRemote: req.RequireVerifiedRemote,
-		WillForget:            []ForgetCandidate{},
-		Protected:             []ProtectedItem{},
+	defer release(ctx, db, repoID, holder, &err)
+	finalState := "failed"
+	defer func() {
+		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if finishErr := oneRow(db.SQL.ExecContext(finish, `UPDATE maintenance_plans SET state=? WHERE id=? AND actor=? AND state='executing'`, finalState, planID, actor)); finishErr != nil {
+			err = errors.Join(err, finishErr)
+		}
+	}()
+	var locator string
+	var permitted bool
+	err = db.SQL.QueryRowContext(ctx, `SELECT r.locator,r.can_maintain FROM repositories r JOIN endpoints e ON e.id=r.endpoint_id
+		WHERE r.id=? AND e.owner_id=? AND r.detached_at IS NULL`, repoID, actor).Scan(&locator, &permitted)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrMaintainForbidden
 	}
-
-	type rowItem struct {
-		rplID, batchID, snapID, prov string
+	if err != nil {
+		return nil, err
 	}
-	var items []rowItem
-	for rows.Next() {
-		var it rowItem
-		if rows.Scan(&it.rplID, &it.batchID, &it.snapID, &it.prov) == nil {
-			if len(filter) == 0 || filter[it.batchID] {
-				items = append(items, it)
-			}
+	if !permitted {
+		return nil, ErrMaintainForbidden
+	}
+	path, err := maintenancePath(locator, allowedRepos)
+	if err != nil {
+		return nil, err
+	}
+	req := PreviewRequest{RepoID: repoID, IncludeImported: stored.IncludeImported, RequireVerifiedRemote: stored.RequireVerifiedRemote}
+	for _, x := range stored.WillForget {
+		req.TargetBatchIDs = append(req.TargetBatchIDs, x.BatchID)
+	}
+	for _, x := range stored.Protected {
+		req.TargetBatchIDs = append(req.TargetBatchIDs, x.BatchID)
+	}
+	fresh, err := computePlanPayload(ctx, db, actor, req)
+	if err != nil {
+		return nil, err
+	}
+	if computePlanDigest(fresh) != digest {
+		finalState = "stale"
+		return nil, ErrPlanStale
+	}
+	if store.NowMillis() >= expiresAt {
+		finalState = "expired"
+		return nil, ErrPlanExpired
+	}
+	fg := &engine.ForgetResult{ForgetOK: true, ForgetMessage: "no eligible snapshots to forget"}
+	if len(fresh.WillForget) > 0 {
+		fg, err = forgetSnapshots(ctx, db, v, restic, actor, workDir, repoID, path, fresh.WillForget, runPrune)
+		if err != nil {
+			finalState = "partial_failed"
+			return &ExecutionResponse{PlanID: planID, State: finalState, ForgetResult: fg}, err
 		}
 	}
-	_ = rows.Close()
+	finalState = "executed"
+	return &ExecutionResponse{PlanID: planID, State: finalState, ForgetResult: fg}, nil
+}
 
+func computePlanPayload(ctx context.Context, db *store.DB, actor string, req PreviewRequest) (*PlanPayload, error) {
+	var grantRev int
+	err := db.SQL.QueryRowContext(ctx, `SELECT r.grant_rev FROM repositories r JOIN endpoints e ON e.id=r.endpoint_id WHERE r.id=? AND e.owner_id=? AND r.detached_at IS NULL`, req.RepoID, actor).Scan(&grantRev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	items, err := evaluate(ctx, db, actor, req, 0, 0, false)
+	if err != nil {
+		return nil, err
+	}
+	payload := &PlanPayload{RepoID: req.RepoID, GrantRev: grantRev, IncludeImported: req.IncludeImported, RequireVerifiedRemote: req.RequireVerifiedRemote, WillForget: []ForgetCandidate{}, Protected: []ProtectedItem{}}
 	for _, it := range items {
-		// 1. Protect external imported history by default
-		if it.prov == "imported" && !req.IncludeImported {
-			payload.Protected = append(payload.Protected, ProtectedItem{
-				ReplicaID: it.rplID, BatchID: it.batchID, SnapshotID: it.snapID, Reason: "external_imported_history",
-			})
-			continue
+		if it.reason != "" {
+			payload.Protected = append(payload.Protected, it.protection())
+		} else {
+			payload.WillForget = append(payload.WillForget, it.ForgetCandidate)
 		}
-
-		// 2. Check active protection rows (unclosed window, pending retry, active restore, unknown attempt)
-		var protCount int
-		if err := db.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM protections WHERE replica_id=? AND released_at IS NULL`, it.rplID).Scan(&protCount); err == nil && protCount > 0 {
-			payload.Protected = append(payload.Protected, ProtectedItem{
-				ReplicaID: it.rplID, BatchID: it.batchID, SnapshotID: it.snapID, Reason: "active_protection_reference",
-			})
-			continue
-		}
-
-		// 3. Check pending/failed required deliveries still relying on this batch
-		var pendingDeliv int
-		if err := db.SQL.QueryRowContext(ctx, `
-			SELECT COUNT(*) FROM deliveries WHERE batch_id=? AND required=1 AND state IN ('waiting_window','pending','transferring','unverified','failed')
-		`, it.batchID).Scan(&pendingDeliv); err == nil && pendingDeliv > 0 {
-			payload.Protected = append(payload.Protected, ProtectedItem{
-				ReplicaID: it.rplID, BatchID: it.batchID, SnapshotID: it.snapID, Reason: "required_downstream_unverified_or_pending",
-			})
-			continue
-		}
-
-		// 4. Check distinct verified independent physical remote replicas (deduplicated by physical_key!)
-		if req.RequireVerifiedRemote > 0 {
-			var verifiedRemotes int
-			if err := db.SQL.QueryRowContext(ctx, `
-				SELECT COUNT(DISTINCT rep.physical_key)
-				FROM replicas r2
-				JOIN repositories rep ON rep.id = r2.repo_id
-				JOIN checks c ON c.replica_id = r2.id AND c.passed = 1
-				WHERE r2.batch_id = ? AND rep.physical_key <> ? AND r2.state = 'verified'
-			`, it.batchID, physKey).Scan(&verifiedRemotes); err == nil && verifiedRemotes < req.RequireVerifiedRemote {
-				payload.Protected = append(payload.Protected, ProtectedItem{
-					ReplicaID: it.rplID, BatchID: it.batchID, SnapshotID: it.snapID,
-					Reason: fmt.Sprintf("insufficient_verified_remote_replicas (%d/%d)", verifiedRemotes, req.RequireVerifiedRemote),
-				})
-				continue
-			}
-		}
-
-		payload.WillForget = append(payload.WillForget, ForgetCandidate{
-			ReplicaID: it.rplID, BatchID: it.batchID, SnapshotID: it.snapID,
-		})
 	}
-
 	sort.Slice(payload.WillForget, func(i, j int) bool { return payload.WillForget[i].SnapshotID < payload.WillForget[j].SnapshotID })
 	sort.Slice(payload.Protected, func(i, j int) bool { return payload.Protected[i].SnapshotID < payload.Protected[j].SnapshotID })
 	return payload, nil

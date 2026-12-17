@@ -130,6 +130,9 @@ func (lm *LockManager) AcquireOrderedTx(ctx context.Context, tx *sql.Tx, attempt
 		}
 
 		if _, err := tx.ExecContext(ctx, `INSERT INTO repo_holds(repo_id, attempt_id, mode) VALUES(?,?,?)`, tgt.repoID, attemptID, tgt.mode); err != nil {
+			if store.IsRepoHoldConflict(err) {
+				return store.ErrConflict
+			}
 			return err
 		}
 	}

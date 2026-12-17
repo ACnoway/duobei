@@ -25,7 +25,7 @@ func TestTransitionRecovery(t *testing.T) {
 		}
 	}
 	restart(1)
-	if err := os.Remove(p+".next"); err != nil {
+	if err := os.Remove(p + ".next"); err != nil {
 		t.Fatal(err)
 	}
 	if err := v.RotateMasterKey(ctx, ""); err != nil {
@@ -50,7 +50,7 @@ func TestTransitionRecovery(t *testing.T) {
 	if err := v.SwitchMode(ctx, "manual", "manual-pass"); err != nil {
 		t.Fatal(err)
 	}
-	for _, file := range []string{p, p+".retiring", p+".next"} {
+	for _, file := range []string{p, p + ".retiring", p + ".next"} {
 		if _, err := os.Lstat(file); !os.IsNotExist(err) {
 			t.Fatal("manual mode retained key material")
 		}
@@ -62,7 +62,7 @@ func TestTransitionRecovery(t *testing.T) {
 	if err := v.LoadAndTryUnlock(ctx); err != nil || v.IsUnlocked() {
 		t.Fatalf("manual restart: %v", err)
 	}
-	if _, err := os.Stat(p+".retiring"); !os.IsNotExist(err) {
+	if _, err := os.Stat(p + ".retiring"); !os.IsNotExist(err) {
 		t.Fatal("manual recovery retained retired key")
 	}
 	if err := v.Unlock(ctx, "manual-pass", ""); err != nil {

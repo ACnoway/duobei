@@ -373,9 +373,13 @@ func (s *Server) handleMaintenanceExecute(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	res, err := maintenance.ExecutePlan(r.Context(), s.db, s.vault, s.restic, s.agentCfg.WorkDir, req.PlanID, req.Digest, sess.UserID, req.RunPrune)
+	res, err := maintenance.ExecutePlan(r.Context(), s.db, s.vault, s.restic, s.agentCfg.WorkDir, req.PlanID, req.Digest, sess.UserID, req.RunPrune, s.agentCfg.AllowedRepos)
 	if err != nil {
 		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "维护计划不存在", "", "", false)
+		case errors.Is(err, store.ErrConflict):
+			writeErr(w, r, http.StatusConflict, "REPO_BUSY", "仓库正在使用，请稍后重试", "", "", true)
 		case errors.Is(err, vault.ErrVaultLocked):
 			writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "凭据库已锁定", "", "", false)
 		case errors.Is(err, maintenance.ErrMaintainForbidden):

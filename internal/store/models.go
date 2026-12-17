@@ -213,6 +213,9 @@ func AcquireRepoHoldsTx(ctx context.Context, tx *sql.Tx, attemptID string, reqs 
 			return fmt.Errorf("%w: repository %s is busy", ErrConflict, repoID)
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO repo_holds(repo_id, attempt_id, mode) VALUES(?,?,?)`, repoID, attemptID, mode); err != nil {
+			if IsRepoHoldConflict(err) {
+				return ErrConflict
+			}
 			return err
 		}
 	}

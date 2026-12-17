@@ -19,6 +19,7 @@ import (
 	"github.com/ACnoway/duobei/internal/maintenance"
 	"github.com/ACnoway/duobei/internal/patrol"
 	"github.com/ACnoway/duobei/internal/receiver"
+	"github.com/ACnoway/duobei/internal/scheduler"
 	"github.com/ACnoway/duobei/internal/store"
 	"github.com/ACnoway/duobei/internal/vault"
 )
@@ -153,7 +154,14 @@ func (s *Server) handleReplicaEntries(w http.ResponseWriter, r *http.Request) {
 
 	cacheDir := filepath.Join(s.agentCfg.WorkDir, "cache", repoID)
 	readOnly := origin == "imported" || canWrite == 0
+	readID := s.beginRestoreRead(w, r, scheduler.RestoreRead{RepoID: repoID, ReplicaID: replicaID, Format: format, Locator: snapID})
+	if readID == "" {
+		return
+	}
 	page, err := s.restic.ListSnapshotEntries(r.Context(), repoLocator, string(passBytes), cacheDir, snapID, subPath, offset, limit, readOnly)
+	if !s.finishRestoreRead(w, r, readID, err == nil, 0) {
+		return
+	}
 	if err != nil {
 		if errors.Is(err, engine.ErrUnsafeSnapshotPath) {
 			writeErr(w, r, http.StatusUnprocessableEntity, "UNSAFE_PATH", err.Error(), "path", "", false)
@@ -215,6 +223,10 @@ func (s *Server) handleStreamDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	readID := s.beginRestoreRead(w, r, scheduler.RestoreRead{RepoID: repoID, ReplicaID: req.ReplicaID, Format: format, Locator: snapID})
+	if readID == "" {
+		return
+	}
 	_ = s.db.RecordAudit(r.Context(), sess.UserID, "download.file", req.ReplicaID+":"+cleanPath, "allow", getReqID(r.Context()))
 	filename := path.Base(cleanPath)
 	w.Header().Set("Content-Type", "application/octet-stream")
@@ -222,7 +234,8 @@ func (s *Server) handleStreamDownload(w http.ResponseWriter, r *http.Request) {
 
 	cacheDir := filepath.Join(s.agentCfg.WorkDir, "cache", repoID)
 	readOnly := origin == "imported" || canWrite == 0
-	if err := s.restic.StreamSnapshotFile(r.Context(), repoLocator, string(passBytes), cacheDir, snapID, cleanPath, readOnly, w); err != nil {
+	err = s.restic.StreamSnapshotFile(r.Context(), repoLocator, string(passBytes), cacheDir, snapID, cleanPath, readOnly, w)
+	if finishErr := s.runner.FinishRestoreRead(readID, err == nil, 0); finishErr != nil || err != nil {
 		// Response headers may already be written; audit failure cleanly
 		_ = s.db.RecordAudit(r.Context(), sess.UserID, "download.file", req.ReplicaID+":"+cleanPath, "error", getReqID(r.Context()))
 	}
@@ -237,8 +250,8 @@ func (s *Server) handleArchiveEstimate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", "", false)
 		return
 	}
-	var setDir, format string
-	if err := s.db.SQL.QueryRowContext(r.Context(), `SELECT locator, format FROM replicas WHERE id=?`, req.ReplicaID).Scan(&setDir, &format); err != nil {
+	var setDir, format, repoID string
+	if err := s.db.SQL.QueryRowContext(r.Context(), `SELECT locator, format, repo_id FROM replicas WHERE id=?`, req.ReplicaID).Scan(&setDir, &format, &repoID); err != nil {
 		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "归档副本不存在", "", "", false)
 		return
 	}
@@ -246,7 +259,14 @@ func (s *Server) handleArchiveEstimate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusUnprocessableEntity, "NOT_ARCHIVE", "该副本是在线 Restic 仓库快照，无需归档重组", "", "", false)
 		return
 	}
+	readID := s.beginRestoreRead(w, r, scheduler.RestoreRead{RepoID: repoID, ReplicaID: req.ReplicaID, Format: format, Locator: setDir})
+	if readID == "" {
+		return
+	}
 	est, err := archive.EstimateRestoreBudget(setDir, req.AvailableTempBytes)
+	if !s.finishRestoreRead(w, r, readID, err == nil, 0) {
+		return
+	}
 	if err != nil {
 		writeErr(w, r, http.StatusUnprocessableEntity, "ESTIMATE_FAILED", err.Error(), "", "", false)
 		return
@@ -285,18 +305,6 @@ func (s *Server) handleArchiveRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Pre-check download & temp space budget
-	est, err := archive.EstimateRestoreBudget(setDir, req.AvailableTempBytes)
-	if err != nil {
-		writeErr(w, r, http.StatusUnprocessableEntity, "ESTIMATE_FAILED", err.Error(), "", "", false)
-		return
-	}
-	if !est.Sufficient {
-		writeErr(w, r, http.StatusUnprocessableEntity, "INSUFFICIENT_TEMP_SPACE",
-			fmt.Sprintf("临时空间不足：需要 %d 字节，可用 %d 字节", est.RequiredTempBytes, est.AvailableTempBytes), "", "", false)
-		return
-	}
-
 	canonTarget, err := agent.ValidateAllowedPath(req.TargetDir, s.agentCfg.AllowedRestores)
 	if err != nil {
 		writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", err.Error(), "targetDir", "", false)
@@ -307,25 +315,40 @@ func (s *Server) handleArchiveRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	rjID := s.beginRestoreRead(w, r, scheduler.RestoreRead{RepoID: repoID, ReplicaID: req.ReplicaID, Format: format, Locator: setDir, TargetDir: canonTarget})
+	if rjID == "" {
+		return
+	}
+	// Hold the guard across the first manifest read through final verification.
+	est, err := archive.EstimateRestoreBudget(setDir, req.AvailableTempBytes)
+	if err != nil {
+		if s.finishRestoreRead(w, r, rjID, false, 0) {
+			writeErr(w, r, http.StatusUnprocessableEntity, "ESTIMATE_FAILED", err.Error(), "", "", false)
+		}
+		return
+	}
+	if !est.Sufficient {
+		if s.finishRestoreRead(w, r, rjID, false, est.DownloadBytes) {
+			writeErr(w, r, http.StatusUnprocessableEntity, "INSUFFICIENT_TEMP_SPACE",
+				fmt.Sprintf("临时空间不足：需要 %d 字节，可用 %d 字节", est.RequiredTempBytes, est.AvailableTempBytes), "", "", false)
+		}
+		return
+	}
+
 	// Load trusted Ed25519 signing public key from signing_keys
 	var pubB64 string
 	if err := s.db.SQL.QueryRowContext(r.Context(), `
 		SELECT sk.public_key_b64
 		FROM archive_sets a
 		JOIN signing_keys sk ON sk.id = a.signer_id
-		WHERE a.id=?
-	`, est.SetID).Scan(&pubB64); err != nil {
-		writeErr(w, r, http.StatusUnprocessableEntity, "MISSING_SIGNER", "找不到可信验签公钥", "", "", false)
+		WHERE a.id=? AND a.batch_id=? AND a.repo_id=?
+	`, est.SetID, batchID, repoID).Scan(&pubB64); err != nil {
+		if s.finishRestoreRead(w, r, rjID, false, est.DownloadBytes) {
+			writeErr(w, r, http.StatusUnprocessableEntity, "MISSING_SIGNER", "找不到可信验签公钥", "", "", false)
+		}
 		return
 	}
 	pubBytes, _ := base64.StdEncoding.DecodeString(pubB64)
-
-	rjID := store.NewID("rsj")
-	now := store.NowMillis()
-	_, _ = s.db.SQL.ExecContext(r.Context(), `
-		INSERT INTO restore_jobs(id, batch_id, replica_id, repo_id, format, target_dir, state, estimated_bytes, created_at)
-		VALUES(?,?,?,?,?,?,'running',?,?)
-	`, rjID, batchID, req.ReplicaID, repoID, format, canonTarget, est.DownloadBytes, now)
 
 	_, restErr := archive.VerifyAndRestoreArchive(r.Context(), s.restic, archive.RestoreSpec{
 		SetDir:             setDir,
@@ -335,12 +358,13 @@ func (s *Server) handleArchiveRestore(w http.ResponseWriter, r *http.Request) {
 		AgePrivateKey:      req.AgePrivateKey,
 		ResticRepoPassword: req.ResticRepoPassword,
 	})
+	if !s.finishRestoreRead(w, r, rjID, restErr == nil, est.DownloadBytes) {
+		return
+	}
 	if restErr != nil {
-		_, _ = s.db.SQL.ExecContext(r.Context(), `UPDATE restore_jobs SET state='failed', finished_at=? WHERE id=?`, store.NowMillis(), rjID)
 		writeErr(w, r, http.StatusUnprocessableEntity, "ARCHIVE_RESTORE_FAILED", restErr.Error(), "", "", false)
 		return
 	}
-	_, _ = s.db.SQL.ExecContext(r.Context(), `UPDATE restore_jobs SET state='succeeded', finished_at=? WHERE id=?`, store.NowMillis(), rjID)
 	_ = s.db.RecordAudit(r.Context(), sess.UserID, "restore.archive", req.ReplicaID, "allow", getReqID(r.Context()))
 	writeJSON(w, http.StatusOK, map[string]any{"restoreJobId": rjID, "state": "succeeded", "targetDir": canonTarget, "estimate": est})
 }
@@ -722,6 +746,14 @@ func (s *Server) handleCreateCleanupPolicy(w http.ResponseWriter, r *http.Reques
 	if req.Name == "" {
 		req.Name = "自动清理策略"
 	}
+	if _, ownerID, err := s.loadRepoWithOwner(r.Context(), req.RepoID); err != nil || ownerID != sess.UserID {
+		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "仓库不存在", "repoId", "", false)
+		return
+	}
+	if req.KeepLatestCount < 0 || req.RequireVerifiedRemote < 0 {
+		writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_RETENTION", "保留数量和异地校验数量不得为负", "", "", false)
+		return
+	}
 	if req.MaxEvidenceAgeHours <= 0 {
 		req.MaxEvidenceAgeHours = 168
 	}
@@ -747,7 +779,11 @@ func (s *Server) handleRunCleanupPolicy(w http.ResponseWriter, r *http.Request) 
 	sess := getSession(r.Context())
 	id := r.PathValue("id")
 	paused, _ := s.SystemPauseState(r.Context())
-	res, err := maintenance.RunAutoCleanup(r.Context(), s.db, s.vault, s.restic, s.agentCfg.WorkDir, id, paused, sess.UserID, getReqID(r.Context()))
+	res, err := maintenance.RunAutoCleanup(r.Context(), s.db, s.vault, s.restic, s.agentCfg.WorkDir, id, paused, sess.UserID, getReqID(r.Context()), s.agentCfg.AllowedRepos)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "清理策略不存在", "", "", false)
+		return
+	}
 	if err != nil {
 		writeErr(w, r, http.StatusUnprocessableEntity, "AUTOCLEAN_FAILED", err.Error(), "", "", false)
 		return

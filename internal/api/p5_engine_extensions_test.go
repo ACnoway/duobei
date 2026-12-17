@@ -231,7 +231,10 @@ func TestP5ExtendedEnginesChainProtectionDBSyncMultiHopAndRestrictedSSH(t *testi
 	rpl2 := app2["replicaId"].(string)
 
 	// Verify recursive chain dependency protection protects baseline rpl1 whenever rpl2 is kept!
-	protected := maintenance.ComputeProtectedChainSet(ctx, db, []string{rpl2})
+	protected, err := maintenance.ComputeProtectedChainSet(ctx, db, []string{rpl2})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !protected[rpl1] || !protected[rpl2] {
 		t.Fatalf("expected ComputeProtectedChainSet to recursively protect baseline %s & %s, got %v", rpl1, rpl2, protected)
 	}

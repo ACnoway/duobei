@@ -305,10 +305,15 @@ func TestP4WebRestoreManagedReceiverPatrolAndAutoCleanupGuardrails(t *testing.T)
 
 	// Enable repo autoCleanEnabled=true, then test Guardrail C: active restore_job blocks deleting b1!
 	_ = doReq("PATCH", "/api/v1/repositories/"+repoB.ID+"/auto-clean", map[string]any{"autoCleanEnabled": true})
-	_, _ = db.SQL.ExecContext(ctx, `INSERT INTO restore_jobs(id,batch_id,replica_id,repo_id,format,target_dir,state,created_at) VALUES('rj_active',?,?,?,'restic','/tmp/x','running',1)`, b1, rplB1, repoB.ID)
+	if _, err := db.SQL.ExecContext(ctx, `INSERT INTO restore_jobs(id,batch_id,replica_id,repo_id,format,target_dir,state,created_at) VALUES('rj_active',?,?,?,'restic','/tmp/x','running',1)`, b1, rplB1, repoB.ID); err != nil {
+		t.Fatal(err)
+	}
+	if rr := doReq("POST", "/api/v1/repositories/"+repoB.ID+"/detach", nil); rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "REPO_BUSY") {
+		t.Fatalf("detach during restore: %d %s", rr.Code, rr.Body.String())
+	}
 	rrRunC := doReq("POST", "/api/v1/cleanup-policies/"+polOut.ID+"/run", nil)
-	if rrRunC.Code != http.StatusOK || !strings.Contains(rrRunC.Body.String(), "active_restore_in_progress") {
-		t.Fatalf("expected b1 protected by active_restore_in_progress, got %d %s", rrRunC.Code, rrRunC.Body.String())
+	if rrRunC.Code != http.StatusConflict || !strings.Contains(rrRunC.Body.String(), "REPO_BUSY") {
+		t.Fatalf("expected active restore to block cleanup, got %d %s", rrRunC.Code, rrRunC.Body.String())
 	}
 	_, _ = db.SQL.ExecContext(ctx, `UPDATE restore_jobs SET state='succeeded' WHERE id='rj_active'`)
 

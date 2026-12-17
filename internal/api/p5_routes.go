@@ -264,7 +264,14 @@ func (s *Server) handleInspectArchiveChainImpact(w http.ResponseWriter, r *http.
 		writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", err.Error(), "", "", false)
 		return
 	}
+	readID := s.beginChainRead(w, r, chainID, "", nil)
+	if readID == "" {
+		return
+	}
 	report, err := archive.InspectChainImpact(baseDir+"/"+chainID, pub)
+	if !s.finishRestoreRead(w, r, readID, err == nil, 0) {
+		return
+	}
 	if err != nil {
 		writeErr(w, r, http.StatusBadRequest, "CHAIN_INSPECT_FAILED", err.Error(), "", "", false)
 		return
@@ -310,6 +317,10 @@ func (s *Server) handleRestoreArchiveChain(w http.ResponseWriter, r *http.Reques
 		writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", err.Error(), "", "", false)
 		return
 	}
+	readID := s.beginChainRead(w, r, chainID, req.TargetDir, &req.VersionNo)
+	if readID == "" {
+		return
+	}
 	res, err := archive.RestoreChainVersion(r.Context(), archive.RestoreChainSpec{
 		ChainDir:         baseDir + "/" + chainID,
 		VersionNo:        req.VersionNo,
@@ -317,6 +328,9 @@ func (s *Server) handleRestoreArchiveChain(w http.ResponseWriter, r *http.Reques
 		TrustedPublicKey: pub,
 		AgePrivateKey:    req.AgePrivateKey,
 	})
+	if !s.finishRestoreRead(w, r, readID, err == nil, 0) {
+		return
+	}
 	if err != nil {
 		writeErr(w, r, http.StatusBadRequest, "CHAIN_RESTORE_FAILED", err.Error(), "", "", false)
 		return

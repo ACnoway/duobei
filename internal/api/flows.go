@@ -413,6 +413,8 @@ func (s *Server) handleCreateRestore(w http.ResponseWriter, r *http.Request) {
 	job, err := s.runner.StartRestoreJob(r.Context(), sess.UserID, req, getReqID(r.Context()))
 	if err != nil {
 		switch {
+		case errors.Is(err, scheduler.ErrRestoreBusy):
+			writeErr(w, r, http.StatusConflict, "RESTORE_BUSY", "仓库正在写入或维护，请稍后重试", "", "", true)
 		case errors.Is(err, engine.ErrInvalidSnapshotID):
 			writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_SNAPSHOT_ID", "快照 ID 必须是 8 至 64 位十六进制字符", "snapshotId", "", false)
 		case errors.Is(err, vault.ErrVaultLocked):

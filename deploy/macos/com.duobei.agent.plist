@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Duobei macOS LaunchAgent Template (Task 6.03)
+     Place in ~/Library/LaunchAgents/com.duobei.agent.plist and grant Full Disk Access / folder permissions in System Settings. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.duobei.agent</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/duobei</string>
+    <string>agent</string>
+    <string>--state-dir</string>
+    <string>/Users/SHARED_OR_USER/Library/Application Support/Duobei</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/tmp/duobei-agent.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/duobei-agent.err.log</string>
+</dict>
+</plist>

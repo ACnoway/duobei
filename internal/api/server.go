@@ -75,6 +75,7 @@ func NewServer(db *store.DB, authSvc *auth.Service, v *vault.Vault, restic *engi
 	s.registerP3Routes()
 	s.registerP4Routes()
 	s.registerP5Routes()
+	s.registerP6Routes()
 	return s
 }
 
@@ -236,8 +237,12 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 			"dbTemplates":        true,
 			"namedVolumes":       true,
 			"rawFileSync":        true,
-			"multiHopTemplates":  true,
-			"restrictedSsh":      true,
+			"multiHopTemplates":   true,
+			"restrictedSsh":       true,
+			"platformAbstraction": true,
+			"windowsAgent":        true,
+			"macosAgent":          true,
+			"optionalE2eeRelay":   true,
 		},
 	})
 }

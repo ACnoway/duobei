@@ -15,6 +15,7 @@ import (
 	"github.com/ACnoway/duobei/internal/engine"
 	"github.com/ACnoway/duobei/internal/flow"
 	"github.com/ACnoway/duobei/internal/hooks"
+	"github.com/ACnoway/duobei/internal/relay"
 	"github.com/ACnoway/duobei/internal/scheduler"
 	"github.com/ACnoway/duobei/internal/store"
 )
@@ -88,7 +89,8 @@ func (s *Server) handleRevokeNode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusInternalServerError, "REVOKE_FAILED", err.Error(), "", "", false)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": nodeID, "revoked": true})
+	revokedRelays, _ := relay.RevokeNodeSessions(r.Context(), s.db, nodeID)
+	writeJSON(w, http.StatusOK, map[string]any{"id": nodeID, "revoked": true, "revokedRelaySessions": revokedRelays})
 }
 
 func (s *Server) handleProbeEndpoint(w http.ResponseWriter, r *http.Request) {

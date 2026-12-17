@@ -116,6 +116,10 @@ export default function App() {
   const [runReplay, setRunReplay] = useState<any>(null);
   const [syncPreview, setSyncPreview] = useState<any>(null);
 
+  // P6 Desktop & Optional E2EE Relay states
+  const [platformMatrix, setPlatformMatrix] = useState<any[]>([]);
+  const [relayRoutes, setRelayRoutes] = useState<any[]>([]);
+
   // Settings vault & webhook
   const [switchPass, setSwitchPass] = useState('');
   const [webhookName, setWebhookName] = useState('告警 Webhook');
@@ -130,7 +134,7 @@ export default function App() {
   }, []);
 
   const loadAllData = useCallback(async () => {
-    const [n, ep, r, f, hk, rn, au, nt, ov, sb, ptl, rcv, clp, chn, dbc, syn, sshs, ftpl] = await Promise.all([
+    const [n, ep, r, f, hk, rn, au, nt, ov, sb, ptl, rcv, clp, chn, dbc, syn, sshs, ftpl, pmat, rrt] = await Promise.all([
       apiFetch<{ items: NodeItem[] }>('/nodes'),
       apiFetch<{ items: EndpointItem[] }>('/endpoints'),
       apiFetch<{ items: RepoItem[] }>('/repositories'),
@@ -149,6 +153,8 @@ export default function App() {
       apiFetch<{ items: any[] }>('/sync-jobs'),
       apiFetch<{ items: any[] }>('/ssh-sources'),
       apiFetch<{ items: any[] }>('/flow-templates'),
+      apiFetch<{ platforms: any[] }>('/platforms/matrix'),
+      apiFetch<{ items: any[] }>('/relay/routes'),
     ]);
     setNodes(n.items);
     setEndpoints(ep.items);
@@ -169,6 +175,8 @@ export default function App() {
     setSyncJobs(syn.items || []);
     setSshSources(sshs.items || []);
     setFlowTemplates(ftpl.items || []);
+    setPlatformMatrix(pmat.platforms || []);
+    setRelayRoutes(rrt.items || []);
     if (!hookNodeId && n.items.length > 0) setHookNodeId(n.items[0].id);
   }, [hookNodeId]);
 
@@ -1354,6 +1362,42 @@ export default function App() {
                   </ul>
                 )}
               </div>
+            </div>
+            <div className="card">
+              <h2>跨平台桌面 Agent 差异矩阵与可选加密中继 (P6.01–6.04)</h2>
+              <table>
+                <thead><tr><th>平台</th><th>服务管理</th><th>长路径 / 中文</th><th>休眠唤醒对账</th><th>不支持项说明</th></tr></thead>
+                <tbody>
+                  {platformMatrix.map((p) => (
+                    <tr key={p.os}>
+                      <td><strong>{p.displayName}</strong> <code>({p.os})</code></td>
+                      <td><code>{p.serviceManager}</code></td>
+                      <td>{p.longPathsSupported && p.unicodeCjkSafe ? '支持' : '受限'}</td>
+                      <td>{p.sleepWakeAware ? '先对账拒旧租约' : '-'}</td>
+                      <td style={{ fontSize: 12, color: 'var(--muted)' }}>{(p.unsupportedItems || []).join('；')}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <h3 style={{ marginTop: 16 }}>用户显式授权的端到端加密中继路由（仅直连失败时启用，不存副本）</h3>
+              {relayRoutes.length === 0 ? (
+                <p style={{ color: 'var(--muted)', fontSize: 13 }}>尚无已配置中继路由。默认优先直连，仅直连诊断失败且用户显式授权时按配额启用端到端加密转发。</p>
+              ) : (
+                <table>
+                  <thead><tr><th>路由名称</th><th>源 → 目标</th><th>直连策略</th><th>配额使用</th><th>状态</th></tr></thead>
+                  <tbody>
+                    {relayRoutes.map((rt) => (
+                      <tr key={rt.id}>
+                        <td><strong>{rt.name}</strong></td>
+                        <td><code>{rt.sourceNodeId}</code> → <code>{rt.targetNodeId}</code> ({rt.targetAddr})</td>
+                        <td>{rt.onlyOnDirectFailure ? '仅直连失败时启用' : '允许按策略启用'}</td>
+                        <td>{rt.usedBytes} / {rt.quotaBytes} B</td>
+                        <td><span className={`badge ${rt.enabled ? 'ok' : 'warn'}`}>{rt.enabled ? '已授权' : '关闭'}</span></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
             </div>
           </>
         )}

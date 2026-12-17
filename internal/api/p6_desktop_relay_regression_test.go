@@ -249,9 +249,9 @@ func TestP6DesktopPlatformSleepSwitchRevocationQuotaAndRelayInterruption(t *test
 		{`INSERT INTO flow_runs(id, flow_id, rev, trigger_key, state, started_at) VALUES(?,?,1,'manual:p6','running',?)`, []any{runID, flwID, now}},
 		{`INSERT INTO step_runs(id, run_id, flow_id, rev, step_id, state) VALUES(?,?,?,1,'s1','running')`, []any{srDone, runID, flwID}},
 		{`INSERT INTO step_runs(id, run_id, flow_id, rev, step_id, state) VALUES(?,?,?,1,'s2','running')`, []any{srUnconf, runID, flwID}},
-		{`INSERT INTO attempts(id, step_run_id, attempt_no, node_id, epoch, lease_until, state) VALUES(?,?,1,?,1,?,'running')`, []any{attDone, srDone, nodeAID, now + 60000}},
+		{`INSERT INTO attempts(id, step_run_id, attempt_no, node_id, epoch, lease_until, state) VALUES(?,?,1,?,1,?,'succeeded')`, []any{attDone, srDone, nodeAID, now + 60000}},
 		{`INSERT INTO attempts(id, step_run_id, attempt_no, node_id, epoch, lease_until, state) VALUES(?,?,1,?,1,?,'running')`, []any{attUnconf, srUnconf, nodeAID, now + 60000}},
-		{`INSERT INTO batches(id, flow_id, captured_at, complete, provenance) VALUES(?,?,?,1,'duobei')`, []any{batDone, flwID, now}},
+		{`INSERT INTO batches(id, flow_id, capture_run, captured_at, complete, provenance) VALUES(?,?,?,?,1,'duobei')`, []any{batDone, flwID, srDone, now}},
 		{`INSERT INTO batches(id, flow_id, captured_at, complete, provenance) VALUES(?,?,?,1,'duobei')`, []any{batUnconf, flwID, now}},
 		{`INSERT INTO replicas(id, batch_id, repo_id, format, locator, state) VALUES(?,?,?,'restic','snap-done-1','verified')`, []any{rplDone, batDone, repoID}},
 		// Only attUnconf holds a write lock (one_writer constraint); attDone holds read lock
@@ -284,14 +284,15 @@ func TestP6DesktopPlatformSleepSwitchRevocationQuotaAndRelayInterruption(t *test
 		"journal": []agent.LocalAttemptJournal{
 			{AttemptID: attDone, BatchID: batDone, RepoID: repoID, State: "completed_unacked", LockHeld: true},
 			{AttemptID: attUnconf, BatchID: batUnconf, RepoID: repoID, State: "in_flight", LockHeld: true},
+			{AttemptID: attUnconf, BatchID: batDone, RepoID: repoID, State: "completed_unacked", LockHeld: true},
 		},
 	})
 	if code != 200 {
 		t.Fatalf("desktop reconcile: %d %v", code, recResp)
 	}
 	decisions := recResp["decisions"].([]any)
-	if len(decisions) != 2 {
-		t.Fatalf("expected 2 reconcile decisions, got %v", decisions)
+	if len(decisions) != 3 || decisions[2].(map[string]any)["releaseLock"] != false {
+		t.Fatalf("unrelated completed batch must not release a lock: %v", decisions)
 	}
 	d0 := decisions[0].(map[string]any)
 	d1 := decisions[1].(map[string]any)

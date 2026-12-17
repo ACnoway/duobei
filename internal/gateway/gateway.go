@@ -58,7 +58,9 @@ func (lc *liveConn) send(env protocol.Envelope) error {
 }
 
 type pendingOffer struct {
-	ch chan protocol.Envelope
+	nodeID string
+	epoch  int
+	ch     chan protocol.Envelope
 }
 
 type Gateway struct {
@@ -409,6 +411,10 @@ func (g *Gateway) HandleConnect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gateway) handleMessage(ctx context.Context, lc *liveConn, env protocol.Envelope) {
+	// v1 allows these envelope fields to be omitted. They never establish identity.
+	if (env.NodeID != "" && env.NodeID != lc.nodeID) || (env.Generation != 0 && env.Generation != lc.generation) {
+		return
+	}
 	now := store.NowMillis()
 	switch env.Type {
 	case protocol.TypeHeartbeat:
@@ -418,8 +424,9 @@ func (g *Gateway) handleMessage(ctx context.Context, lc *liveConn, env protocol.
 	case protocol.TypeTaskAccept, protocol.TypeTaskReject:
 		g.mu.RLock()
 		po, ok := g.pendingOffers[env.AttemptID]
+		current := g.conns[lc.nodeID] == lc
 		g.mu.RUnlock()
-		if ok {
+		if ok && current && po.nodeID == lc.nodeID && po.epoch == env.Epoch {
 			select {
 			case po.ch <- env:
 			default:
@@ -435,10 +442,13 @@ func (g *Gateway) handleMessage(ctx context.Context, lc *liveConn, env protocol.
 			return
 		}
 		newLease := now + 90_000
-		res, _ := g.db.SQL.ExecContext(ctx, `
+		res, err := g.db.SQL.ExecContext(ctx, `
 			UPDATE attempts SET lease_until=? WHERE id=? AND node_id=? AND epoch=? AND state IN ('offered','running','cancel_pending')
 		`, newLease, env.AttemptID, lc.nodeID, env.Epoch)
-		if affected, _ := res.RowsAffected(); affected > 0 {
+		if err != nil {
+			return
+		}
+		if affected, err := res.RowsAffected(); err == nil && affected == 1 {
 			_ = lc.send(protocol.Envelope{
 				V: 1, Type: protocol.TypeLeaseGranted, MessageID: store.NewID("msg"),
 				NodeID: lc.nodeID, AttemptID: env.AttemptID, Epoch: env.Epoch,
@@ -446,36 +456,11 @@ func (g *Gateway) handleMessage(ctx context.Context, lc *liveConn, env protocol.
 			})
 		}
 
-	case protocol.TypeTaskProgress:
-		// Deduplicate by (attempt_id, local_seq)
-		_, err := g.db.SQL.ExecContext(ctx, `
-			INSERT OR IGNORE INTO events(attempt_id, local_seq, kind, payload_json, created_at, sent_at)
-			VALUES(?, ?, 'task.progress', ?, ?, ?)
-		`, env.AttemptID, env.Seq, string(env.Payload), now, now)
-		if err == nil {
-			_, _ = g.db.SQL.ExecContext(ctx, `UPDATE attempts SET last_seq = MAX(last_seq, ?) WHERE id=?`, env.Seq, env.AttemptID)
-			var msg map[string]any
-			if json.Unmarshal(env.Payload, &msg) == nil {
-				if line, ok := msg["message"].(string); ok && line != "" {
-					_, _ = g.db.SQL.ExecContext(ctx, `
-						INSERT OR IGNORE INTO attempt_logs(attempt_id, seq, level, message, created_at)
-						VALUES(?,?, 'info', ?, ?)
-					`, env.AttemptID, env.Seq, line, now)
-				}
-			}
-			_ = lc.send(protocol.Envelope{
-				V: 1, Type: protocol.TypeAck, MessageID: store.NewID("msg"),
-				AttemptID: env.AttemptID, Payload: mustRaw(protocol.AckPayload{AckSeq: env.Seq, MessageID: env.MessageID}),
-			})
-			g.broadcast("task.progress", map[string]any{"attemptId": env.AttemptID, "seq": env.Seq})
-		}
-
-	case protocol.TypeTaskResult:
-		var res protocol.TaskResultPayload
-		if err := json.Unmarshal(env.Payload, &res); err != nil {
+	case protocol.TypeTaskProgress, protocol.TypeTaskResult:
+		dup, err := g.commitTaskEvent(ctx, lc, env)
+		if err != nil {
 			return
 		}
-		dup := g.commitRemoteResult(ctx, lc.nodeID, env.AttemptID, env.Seq, res)
 		_ = lc.send(protocol.Envelope{
 			V: 1, Type: protocol.TypeAck, MessageID: store.NewID("msg"),
 			AttemptID: env.AttemptID, Payload: mustRaw(protocol.AckPayload{AckSeq: env.Seq, Duplicate: dup, MessageID: env.MessageID}),
@@ -488,55 +473,13 @@ func (g *Gateway) handleMessage(ctx context.Context, lc *liveConn, env protocol.
 		}
 		resolutions := make([]protocol.ReconcileResolution, 0, len(report.Items))
 		for _, item := range report.Items {
-			if item.State == "finished" && item.Result != nil {
-				g.commitRemoteResult(ctx, lc.nodeID, item.AttemptID, item.LastSeq, *item.Result)
-				resolutions = append(resolutions, protocol.ReconcileResolution{
-					AttemptID: item.AttemptID, Action: "acked", AckSeq: item.LastSeq,
-				})
-			} else {
-				// Re-attach running attempt if still active in DB
-				_, _ = g.db.SQL.ExecContext(ctx, `
-					UPDATE attempts SET state='running', lease_until=? WHERE id=? AND node_id=? AND state='unknown'
-				`, now+90_000, item.AttemptID, lc.nodeID)
-				resolutions = append(resolutions, protocol.ReconcileResolution{
-					AttemptID: item.AttemptID, Action: "continue", AckSeq: item.LastSeq,
-				})
-			}
+			resolutions = append(resolutions, g.reconcileItem(ctx, lc, item))
 		}
 		_ = lc.send(protocol.Envelope{
 			V: 1, Type: protocol.TypeReconcileResolve, MessageID: store.NewID("msg"),
 			NodeID: lc.nodeID, Payload: mustRaw(protocol.ReconcileResolvePayload{Resolutions: resolutions}),
 		})
 	}
-}
-
-func (g *Gateway) commitRemoteResult(ctx context.Context, nodeID, attemptID string, seq int, res protocol.TaskResultPayload) bool {
-	// Check if already recorded for idempotency
-	var exists int
-	if err := g.db.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM events WHERE attempt_id=? AND local_seq=?`, attemptID, seq).Scan(&exists); err == nil && exists > 0 {
-		return true
-	}
-	g.mu.RLock()
-	cb := g.onResult
-	g.mu.RUnlock()
-	if cb != nil {
-		_ = cb(ctx, nodeID, attemptID, seq, res)
-	} else {
-		now := store.NowMillis()
-		resBytes, _ := json.Marshal(res)
-		_ = g.db.WithTx(ctx, func(tx *sql.Tx) error {
-			_, _ = tx.ExecContext(ctx, `INSERT OR IGNORE INTO events(attempt_id, local_seq, kind, payload_json, created_at, sent_at) VALUES(?,?, 'task.result', ?, ?, ?)`,
-				attemptID, seq, string(resBytes), now, now)
-			state := "failed"
-			if res.Outcome == "succeeded" {
-				state = "succeeded"
-			}
-			_, _ = tx.ExecContext(ctx, `UPDATE attempts SET state=?, last_seq=?, result_json=? WHERE id=?`, state, seq, string(resBytes), attemptID)
-			return store.ReleaseRepoHoldsTx(ctx, tx, attemptID)
-		})
-	}
-	g.broadcast("task.result", map[string]any{"attemptId": attemptID, "outcome": res.Outcome, "snapshotId": res.SnapshotID})
-	return false
 }
 
 // DispatchOfferAndStart sends task.offer, waits for task.accept, then delivers task.start with ephemeral secrets.
@@ -548,8 +491,12 @@ func (g *Gateway) DispatchOfferAndStart(ctx context.Context, nodeID, attemptID s
 		return ErrNodeOffline
 	}
 
-	po := &pendingOffer{ch: make(chan protocol.Envelope, 1)}
+	po := &pendingOffer{nodeID: nodeID, epoch: epoch, ch: make(chan protocol.Envelope, 1)}
 	g.mu.Lock()
+	if _, exists := g.pendingOffers[attemptID]; exists {
+		g.mu.Unlock()
+		return store.ErrConflict
+	}
 	g.pendingOffers[attemptID] = po
 	g.mu.Unlock()
 	defer func() {

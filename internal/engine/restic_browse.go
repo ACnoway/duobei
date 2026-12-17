@@ -54,9 +54,8 @@ func ValidateSnapshotPath(raw string) (string, error) {
 
 // ListSnapshotEntries browses a fixed snapshot's file tree with pagination (read-only --no-lock supported).
 func (r *ResticEngine) ListSnapshotEntries(ctx context.Context, repoPath, password, cacheDir, snapshotID, subPath string, offset, limit int, readOnly bool) (*EntriesPage, error) {
-	sid := strings.TrimSpace(snapshotID)
-	if sid == "" || strings.EqualFold(sid, "latest") {
-		return nil, errors.New("explicit snapshotId is required")
+	if err := ValidateSnapshotID(snapshotID); err != nil {
+		return nil, err
 	}
 	cleanSub, err := ValidateSnapshotPath(subPath)
 	if err != nil {
@@ -76,7 +75,7 @@ func (r *ResticEngine) ListSnapshotEntries(ctx context.Context, repoPath, passwo
 	if readOnly {
 		args = append(args, "--no-lock")
 	}
-	args = append(args, "--cache-dir", cacheDir, "ls", "--json", sid)
+	args = append(args, "--cache-dir", cacheDir, "ls", "--json", "--", snapshotID)
 	if cleanSub != "/" {
 		args = append(args, cleanSub)
 	}
@@ -133,9 +132,8 @@ func (r *ResticEngine) ListSnapshotEntries(ctx context.Context, repoPath, passwo
 
 // StreamSnapshotFile streams a single file directly from an exact Restic snapshot to w via `restic dump`.
 func (r *ResticEngine) StreamSnapshotFile(ctx context.Context, repoPath, password, cacheDir, snapshotID, filePath string, readOnly bool, w io.Writer) error {
-	sid := strings.TrimSpace(snapshotID)
-	if sid == "" || strings.EqualFold(sid, "latest") {
-		return errors.New("explicit snapshotId is required")
+	if err := ValidateSnapshotID(snapshotID); err != nil {
+		return err
 	}
 	cleanPath, err := ValidateSnapshotPath(filePath)
 	if err != nil {
@@ -152,7 +150,7 @@ func (r *ResticEngine) StreamSnapshotFile(ctx context.Context, repoPath, passwor
 	if readOnly {
 		args = append(args, "--no-lock")
 	}
-	args = append(args, "--cache-dir", cacheDir, "dump", sid, cleanPath)
+	args = append(args, "--cache-dir", cacheDir, "dump", "--", snapshotID, cleanPath)
 
 	runCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()

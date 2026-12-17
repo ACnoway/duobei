@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"strings"
 	"time"
 
 	"github.com/ACnoway/duobei/internal/agent"
@@ -60,9 +59,9 @@ type ForgetResult struct {
 // CopySnapshot copies an exact snapshot ID from source repository to an independent target repository.
 // Never uses `latest`; identifies true target snapshot ID even when snapshot was previously copied.
 func (r *ResticEngine) CopySnapshot(ctx context.Context, spec CopySpec) (*CopyResult, error) {
-	sid := strings.TrimSpace(spec.SourceSnapshotID)
-	if sid == "" || strings.EqualFold(sid, "latest") {
-		return nil, errors.New("explicit sourceSnapshotId is required (latest is forbidden)")
+	sid := spec.SourceSnapshotID
+	if err := ValidateSnapshotID(sid); err != nil {
+		return nil, err
 	}
 	if err := os.MkdirAll(spec.CacheDir, 0o700); err != nil {
 		return nil, err
@@ -102,7 +101,7 @@ func (r *ResticEngine) CopySnapshot(ctx context.Context, spec CopySpec) (*CopyRe
 	if timeout <= 0 {
 		timeout = 30 * time.Minute
 	}
-	copyArgs := []string{"--cache-dir", spec.CacheDir, "copy", "--from-repo", spec.SrcRepoPath, sid}
+	copyArgs := []string{"--cache-dir", spec.CacheDir, "copy", "--from-repo", spec.SrcRepoPath, "--", sid}
 	stdout, stderr, code, runErr := r.runDualCaptured(ctx, spec.DstRepoPath, spec.DstPassword, spec.SrcRepoPath, spec.SrcPassword, copyArgs, timeout)
 	if runErr != nil || code != 0 {
 		class, msg := classifyResticError(code, stderr, stdout, spec.DstPassword)
@@ -158,8 +157,8 @@ func (r *ResticEngine) ForgetAndPrune(ctx context.Context, spec ForgetSpec) (*Fo
 		return nil, errors.New("at least one explicit snapshot ID is required for forget")
 	}
 	for _, id := range spec.SnapshotIDs {
-		if strings.TrimSpace(id) == "" || strings.EqualFold(strings.TrimSpace(id), "latest") {
-			return nil, errors.New("invalid snapshot ID in forget list")
+		if err := ValidateSnapshotID(id); err != nil {
+			return nil, err
 		}
 	}
 	if err := os.MkdirAll(spec.CacheDir, 0o700); err != nil {
@@ -171,7 +170,7 @@ func (r *ResticEngine) ForgetAndPrune(ctx context.Context, spec ForgetSpec) (*Fo
 	}
 
 	res := &ForgetResult{ForgottenIDs: append([]string(nil), spec.SnapshotIDs...)}
-	forgetArgs := append([]string{"--cache-dir", spec.CacheDir, "forget"}, spec.SnapshotIDs...)
+	forgetArgs := append([]string{"--cache-dir", spec.CacheDir, "forget", "--"}, spec.SnapshotIDs...)
 	stdout, stderr, code, runErr := r.runCaptured(ctx, spec.RepoPath, spec.Password, forgetArgs, timeout)
 	if runErr != nil || code != 0 {
 		_, msg := classifyResticError(code, stderr, stdout, spec.Password)

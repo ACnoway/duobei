@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -18,12 +19,12 @@ import (
 )
 
 type Progress struct {
-	Stage          string `json:"stage"`
+	Stage          string  `json:"stage"`
 	PercentDone    float64 `json:"percentDone,omitempty"`
-	ProcessedBytes int64  `json:"processedBytes,omitempty"`
-	TotalBytes     int64  `json:"totalBytes,omitempty"`
-	FilesDone      int64  `json:"filesDone,omitempty"`
-	Message        string `json:"message,omitempty"`
+	ProcessedBytes int64   `json:"processedBytes,omitempty"`
+	TotalBytes     int64   `json:"totalBytes,omitempty"`
+	FilesDone      int64   `json:"filesDone,omitempty"`
+	Message        string  `json:"message,omitempty"`
 }
 
 type ResticConfig struct {
@@ -42,6 +43,19 @@ type Snapshot struct {
 	Username string   `json:"username"`
 }
 
+var (
+	ErrInvalidSnapshotID = errors.New("snapshot ID must be 8 to 64 hexadecimal characters")
+	snapshotIDPattern    = regexp.MustCompile(`^[0-9a-fA-F]{8,64}$`)
+)
+
+// ValidateSnapshotID accepts only explicit Restic IDs or their hexadecimal prefixes.
+func ValidateSnapshotID(id string) error {
+	if !snapshotIDPattern.MatchString(id) {
+		return ErrInvalidSnapshotID
+	}
+	return nil
+}
+
 type BackupSpec struct {
 	RepoPath    string
 	Password    string
@@ -51,7 +65,6 @@ type BackupSpec struct {
 	Excludes    []string
 	Tags        []string
 	SQLitePaths []string
-	ExtraArgs   []string
 	Timeout     time.Duration
 }
 
@@ -118,7 +131,7 @@ func (r *ResticEngine) ProbeReadOnly(ctx context.Context, repoPath, password, ca
 		return nil, fmt.Errorf("prepare external cache dir: %w", err)
 	}
 
-	args := []string{"--no-lock", "--cache-dir", cacheDir, "cat", "config"}
+	args := []string{"--no-lock", "--cache-dir", cacheDir, "cat", "--", "config"}
 	stdout, stderr, code, runErr := r.runCaptured(ctx, repoPath, password, args, 30*time.Second)
 	if runErr != nil || code != 0 {
 		class, msg := classifyResticError(code, stderr, stdout, password)
@@ -238,7 +251,7 @@ func (r *ResticEngine) Backup(ctx context.Context, spec BackupSpec, emit func(Pr
 			args = append(args, "--exclude", ex)
 		}
 	}
-	args = append(args, spec.ExtraArgs...)
+	args = append(args, "--")
 	args = append(args, backupPaths...)
 
 	timeout := spec.Timeout
@@ -281,6 +294,7 @@ func (r *ResticEngine) Backup(ctx context.Context, spec BackupSpec, emit func(Pr
 		dataAdded      int64
 		totalBytes     int64
 		stderrBuf      bytes.Buffer
+		lastStderrLine string
 		lastErrorLine  string
 	)
 
@@ -293,7 +307,7 @@ func (r *ResticEngine) Backup(ctx context.Context, spec BackupSpec, emit func(Pr
 			line := Redact(scanner.Text(), []string{spec.Password})
 			stderrBuf.WriteString(line)
 			stderrBuf.WriteByte('\n')
-			lastErrorLine = line
+			lastStderrLine = line
 			if emit != nil {
 				emit(Progress{Stage: "backup_stderr", Message: line})
 			}
@@ -353,6 +367,10 @@ func (r *ResticEngine) Backup(ctx context.Context, spec BackupSpec, emit func(Pr
 	}
 
 	<-errReadDone
+	// Prefer the structured error; stderr is only read here after its writer finishes.
+	if lastErrorLine == "" {
+		lastErrorLine = lastStderrLine
+	}
 	waitErr := cmd.Wait()
 	close(doneCh)
 
@@ -424,8 +442,8 @@ func (r *ResticEngine) Backup(ctx context.Context, spec BackupSpec, emit func(Pr
 
 // Restore extracts a specific snapshot ID into an empty target directory. Uses --no-lock when readOnly is true.
 func (r *ResticEngine) Restore(ctx context.Context, spec RestoreSpec, emit func(Progress)) (*RestoreResult, error) {
-	if strings.TrimSpace(spec.SnapshotID) == "" || strings.EqualFold(strings.TrimSpace(spec.SnapshotID), "latest") {
-		return nil, errors.New("explicit snapshot ID is required (latest is forbidden)")
+	if err := ValidateSnapshotID(spec.SnapshotID); err != nil {
+		return nil, err
 	}
 	if err := agent.CheckEmptyDir(spec.TargetDir); err != nil {
 		return nil, err
@@ -441,7 +459,7 @@ func (r *ResticEngine) Restore(ctx context.Context, spec RestoreSpec, emit func(
 	if spec.ReadOnly {
 		args = append(args, "--no-lock")
 	}
-	args = append(args, "--cache-dir", spec.CacheDir, "restore", spec.SnapshotID, "--target", spec.TargetDir, "--json")
+	args = append(args, "--cache-dir", spec.CacheDir, "restore", "--target", spec.TargetDir, "--json", "--", spec.SnapshotID)
 
 	timeout := spec.Timeout
 	if timeout <= 0 {

@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -312,6 +313,9 @@ func (c *Client) connectOnce(ctx context.Context) error {
 		if err := ws.ReadJSON(&env); err != nil {
 			return err
 		}
+		if (env.Type == protocol.TypeTaskOffer || env.Type == protocol.TypeTaskStart) && !validAttemptID(env.AttemptID) {
+			return errors.New("invalid task attempt ID")
+		}
 		switch env.Type {
 		case protocol.TypeTaskOffer:
 			// Check local journal first: if attempt already accepted/finished, do not re-run!
@@ -326,7 +330,9 @@ func (c *Client) connectOnce(ctx context.Context) error {
 					continue
 				}
 			}
-			_ = c.writeJournal(journalEntry{AttemptID: env.AttemptID, Epoch: env.Epoch, State: "accepted"})
+			if err := c.writeJournal(journalEntry{AttemptID: env.AttemptID, Epoch: env.Epoch, State: "accepted"}); err != nil {
+				return err
+			}
 			_ = send(protocol.Envelope{
 				V: 1, Type: protocol.TypeTaskAccept, MessageID: "acc-" + env.AttemptID,
 				NodeID: id.DeviceID, Generation: ready.Generation, AttemptID: env.AttemptID, Epoch: env.Epoch,
@@ -379,7 +385,9 @@ func (c *Client) runTask(connCtx context.Context, nodeID string, gen int, attemp
 		c.mu.Unlock()
 	}()
 
-	_ = c.writeJournal(journalEntry{AttemptID: attemptID, Epoch: epoch, LastSeq: 0, State: "running"})
+	if err := c.writeJournal(journalEntry{AttemptID: attemptID, Epoch: epoch, LastSeq: 0, State: "running"}); err != nil {
+		return
+	}
 
 	// Lease renewal every 30s while task executes
 	leaseDone := make(chan struct{})
@@ -433,17 +441,62 @@ func (c *Client) journalDir() string {
 	return filepath.Join(c.Cfg.StateDir, "journal")
 }
 
-func (c *Client) writeJournal(e journalEntry) error {
+var attemptIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+func validAttemptID(id string) bool {
+	return attemptIDPattern.MatchString(id) && filepath.IsLocal(id+".json")
+}
+
+func (c *Client) journalPath(id string) (string, error) {
+	if !validAttemptID(id) {
+		return "", errors.New("invalid task attempt ID")
+	}
 	dir := c.journalDir()
+	p := filepath.Join(dir, id+".json")
+	if !IsWithin(p, dir) {
+		return "", ErrPathNotAllowed
+	}
+	for _, name := range []string{dir, p} {
+		info, err := os.Lstat(name)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if (name == dir && !info.IsDir()) || (name == p && !info.Mode().IsRegular()) {
+			return "", ErrPathNotAllowed
+		}
+	}
+	return p, nil
+}
+
+func (c *Client) writeJournal(e journalEntry) error {
+	p, err := c.journalPath(e.AttemptID)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(p)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	raw, _ := json.Marshal(e)
-	return os.WriteFile(filepath.Join(dir, e.AttemptID+".json"), raw, 0o600)
+	f, err := os.CreateTemp(dir, ".journal-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if err := errors.Join(json.NewEncoder(f).Encode(e), f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), p)
 }
 
 func (c *Client) readJournal(attemptID string) (*journalEntry, error) {
-	raw, err := os.ReadFile(filepath.Join(c.journalDir(), attemptID+".json"))
+	p, err := c.journalPath(attemptID)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(p)
 	if err != nil {
 		return nil, err
 	}
@@ -451,26 +504,30 @@ func (c *Client) readJournal(attemptID string) (*journalEntry, error) {
 	if err := json.Unmarshal(raw, &e); err != nil {
 		return nil, err
 	}
+	if e.AttemptID != attemptID {
+		return nil, errors.New("journal attempt ID mismatch")
+	}
 	return &e, nil
 }
 
 func (c *Client) deleteJournal(attemptID string) {
-	_ = os.Remove(filepath.Join(c.journalDir(), attemptID+".json"))
+	if p, err := c.journalPath(attemptID); err == nil {
+		_ = os.Remove(p)
+	}
 }
 
 func (c *Client) loadJournalItems() []protocol.ReconcileItem {
-	matches, err := filepath.Glob(filepath.Join(c.journalDir(), "*.json"))
+	matches, err := os.ReadDir(c.journalDir())
 	if err != nil {
 		return nil
 	}
 	items := make([]protocol.ReconcileItem, 0, len(matches))
 	for _, m := range matches {
-		raw, err := os.ReadFile(m)
-		if err != nil {
+		id, ok := strings.CutSuffix(m.Name(), ".json")
+		if !ok {
 			continue
 		}
-		var e journalEntry
-		if json.Unmarshal(raw, &e) == nil {
+		if e, err := c.readJournal(id); err == nil {
 			items = append(items, protocol.ReconcileItem{
 				AttemptID: e.AttemptID, Epoch: e.Epoch, LastSeq: e.LastSeq, State: e.State, Result: e.Result,
 			})

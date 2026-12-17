@@ -521,7 +521,10 @@ func (r *Runner) StartRestoreJob(ctx context.Context, actorID string, req Restor
 		req.RepoID = repoID
 		req.SnapshotID = locator
 	}
-	if req.RepoID == "" || req.SnapshotID == "" || req.TargetDir == "" {
+	if err := engine.ValidateSnapshotID(req.SnapshotID); err != nil {
+		return nil, err
+	}
+	if req.RepoID == "" || req.TargetDir == "" {
 		return nil, errors.New("repoId, snapshotId (or replicaId), and targetDir are required")
 	}
 

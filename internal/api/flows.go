@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ACnoway/duobei/internal/engine"
 	"github.com/ACnoway/duobei/internal/flow"
 	"github.com/ACnoway/duobei/internal/scheduler"
 	"github.com/ACnoway/duobei/internal/store"
@@ -412,6 +413,8 @@ func (s *Server) handleCreateRestore(w http.ResponseWriter, r *http.Request) {
 	job, err := s.runner.StartRestoreJob(r.Context(), sess.UserID, req, getReqID(r.Context()))
 	if err != nil {
 		switch {
+		case errors.Is(err, engine.ErrInvalidSnapshotID):
+			writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_SNAPSHOT_ID", "快照 ID 必须是 8 至 64 位十六进制字符", "snapshotId", "", false)
 		case errors.Is(err, vault.ErrVaultLocked):
 			writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "凭据库已锁定，无法执行恢复", "", "", false)
 		case errors.Is(err, store.ErrNotFound):

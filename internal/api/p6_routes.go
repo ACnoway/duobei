@@ -267,27 +267,32 @@ func (s *Server) handleDesktopReconcile(w http.ResponseWriter, r *http.Request) 
 	// Build server facts for each reported attempt from replicas & attempts tables
 	decisions := make([]agent.ReconcileDecision, 0, len(req.Journal))
 	for _, j := range req.Journal {
-		var repID string
-		repErr := s.db.SQL.QueryRowContext(r.Context(), `
-			SELECT id FROM replicas WHERE batch_id=? AND repo_id=? AND state <> 'incomplete' LIMIT 1
-		`, j.BatchID, j.RepoID).Scan(&repID)
-		if repErr == nil && repID != "" {
-			// Completed replica already exists -> NEVER duplicate; safe to release hold for this attempt!
-			_, _ = s.db.SQL.ExecContext(r.Context(), `DELETE FROM repo_holds WHERE attempt_id=?`, j.AttemptID)
+		// The journal is a hint, not proof of completion. Require the exact
+		// successful capture and its verified replica in the same statement.
+		var released string
+		err := s.db.SQL.QueryRowContext(r.Context(), `
+			DELETE FROM repo_holds WHERE attempt_id=? AND repo_id=? AND EXISTS (
+				SELECT 1 FROM attempts a
+				JOIN nodes n ON n.id=a.node_id AND n.revoked_at IS NULL
+				JOIN batches b ON b.capture_run=a.step_run_id AND b.complete=1
+				JOIN replicas r ON r.batch_id=b.id AND r.repo_id=repo_holds.repo_id
+				WHERE a.id=repo_holds.attempt_id AND a.state='succeeded' AND a.node_id=?
+				AND n.owner_id=? AND b.id=? AND r.state='verified'
+			) RETURNING attempt_id
+		`, j.AttemptID, j.RepoID, nodeID, sess.UserID, j.BatchID).Scan(&released)
+		if err == nil {
 			decisions = append(decisions, agent.ReconcileDecision{
 				AttemptID:           j.AttemptID,
 				BatchID:             j.BatchID,
 				Action:              agent.ReconcileSkipDuplicate,
 				ReleaseLock:         true,
 				DuplicateSuppressed: true,
-				Reason:              "服务端已存在已完成副本 " + repID + "，已抑制重复写入并安全释放锁",
+				Reason:              "服务端已核实该任务的副本，已抑制重复写入并释放对应锁",
 			})
 			continue
 		}
 
 		// Unconfirmed operation MUST NOT release repo_holds lock!
-		var holdCount int
-		_ = s.db.SQL.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM repo_holds WHERE attempt_id=?`, j.AttemptID).Scan(&holdCount)
 		decisions = append(decisions, agent.ReconcileDecision{
 			AttemptID:           j.AttemptID,
 			BatchID:             j.BatchID,
@@ -296,7 +301,6 @@ func (s *Server) handleDesktopReconcile(w http.ResponseWriter, r *http.Request) 
 			DuplicateSuppressed: false,
 			Reason:              "操作未获服务端确认，保持仓库冲突锁（不释放 repo_holds）直至完成核验",
 		})
-		_ = holdCount
 	}
 
 	now := store.NowMillis()

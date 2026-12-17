@@ -57,6 +57,8 @@ func NewService(db *store.DB, setupTokenFile string) *Service {
 
 // EnsureSetupToken generates a one-time setup token if no admin user exists yet.
 func (s *Service) EnsureSetupToken(ctx context.Context) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	initialized, err := s.IsInitialized(ctx)
 	if err != nil {
 		return "", false, err
@@ -65,19 +67,29 @@ func (s *Service) EnsureSetupToken(ctx context.Context) (string, bool, error) {
 		return "", false, nil
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.setupToken != "" {
 		return s.setupToken, true, nil
 	}
 
 	if s.setupTokenFile != "" {
-		if raw, err := os.ReadFile(s.setupTokenFile); err == nil {
-			tok := strings.TrimSpace(string(raw))
-			if len(tok) >= 16 {
-				s.setupToken = tok
-				return tok, true, nil
+		info, err := os.Lstat(s.setupTokenFile)
+		if err == nil {
+			if !info.Mode().IsRegular() {
+				return "", false, errors.New("setup token must be a regular file")
 			}
+			raw, err := os.ReadFile(s.setupTokenFile)
+			if err != nil {
+				return "", false, err
+			}
+			tok := strings.TrimSpace(string(raw))
+			if len(tok) < 16 {
+				return "", false, errors.New("invalid setup token file")
+			}
+			s.setupToken = tok
+			return tok, true, nil
+		}
+		if !os.IsNotExist(err) {
+			return "", false, err
 		}
 	}
 
@@ -87,8 +99,18 @@ func (s *Service) EnsureSetupToken(ctx context.Context) (string, bool, error) {
 	}
 	tok := hex.EncodeToString(buf)
 	if s.setupTokenFile != "" {
-		_ = os.MkdirAll(filepath.Dir(s.setupTokenFile), 0o700)
-		_ = os.WriteFile(s.setupTokenFile, []byte(tok+"\n"), 0o600)
+		if err := os.MkdirAll(filepath.Dir(s.setupTokenFile), 0o700); err != nil {
+			return "", false, err
+		}
+		f, err := os.OpenFile(s.setupTokenFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return "", false, err
+		}
+		_, writeErr := f.WriteString(tok + "\n")
+		if err := errors.Join(writeErr, f.Close()); err != nil {
+			_ = os.Remove(s.setupTokenFile)
+			return "", false, err
+		}
 	}
 	s.setupToken = tok
 	return tok, true, nil
@@ -113,10 +135,16 @@ func (s *Service) SetupAdmin(ctx context.Context, setupToken, login, password, r
 	}
 
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	expected := s.setupToken
-	s.mu.Unlock()
-
-	if expected != "" && subtle.ConstantTimeCompare([]byte(strings.TrimSpace(setupToken)), []byte(expected)) != 1 {
+	if expected == "" {
+		if initialized, err := s.IsInitialized(ctx); err != nil {
+			return nil, err
+		} else if initialized {
+			return nil, ErrAlreadyInitialized
+		}
+	}
+	if expected == "" || subtle.ConstantTimeCompare([]byte(strings.TrimSpace(setupToken)), []byte(expected)) != 1 {
 		_ = s.db.RecordAudit(ctx, "anonymous", "auth.setup", "system", "deny:invalid_setup_token", requestID)
 		return nil, ErrInvalidSetupToken
 	}
@@ -151,9 +179,7 @@ func (s *Service) SetupAdmin(ctx context.Context, setupToken, login, password, r
 	}
 
 	// Clean up setup token file once consumed.
-	s.mu.Lock()
 	s.setupToken = ""
-	s.mu.Unlock()
 	if s.setupTokenFile != "" {
 		_ = os.Remove(s.setupTokenFile)
 	}

@@ -543,7 +543,7 @@ export default function App() {
         <div className="card auth-card">
           <h2>多备一份 · 首次初始化</h2>
           <p style={{ color: 'var(--muted)', fontSize: 13 }}>
-            创建唯一管理员账户并初始化主凭据库。初始化令牌可在服务端启动日志或 <code>setup.token</code> 中查看。
+            创建唯一管理员账户并初始化主凭据库。请从服务端数据目录中的 <code>setup.token</code> 读取一次性令牌，启动日志仅提示文件位置。
           </p>
           {notice && <div className={`banner ${notice.type}`}>{notice.text}</div>}
           <form onSubmit={handleSetup}>

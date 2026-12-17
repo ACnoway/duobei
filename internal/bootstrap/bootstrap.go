@@ -80,9 +80,10 @@ func RunServer(ctx context.Context, cfg ServerConfig) error {
 
 	setupTokenFile := filepath.Join(cfg.DataDir, "setup.token")
 	authSvc := auth.NewService(db, setupTokenFile)
-	if tok, needed, err := authSvc.EnsureSetupToken(ctx); err == nil && needed {
+	if _, needed, err := authSvc.EnsureSetupToken(ctx); err != nil {
+		return fmt.Errorf("prepare setup token: %w", err)
+	} else if needed {
 		log.Printf("[duobei] first-run setup required; token written to %s", setupTokenFile)
-		log.Printf("[duobei] setup token: %s", tok)
 	}
 
 	binPath, _ := os.Executable()

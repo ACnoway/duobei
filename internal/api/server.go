@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -174,7 +175,8 @@ func (s *Server) registerRoutes() {
 func (s *Server) requireAuth(checkCSRF bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var rawToken string
-		if c, err := r.Cookie(sessionCookieName); err == nil {
+		c, cookieErr := r.Cookie(sessionCookieName)
+		if cookieErr == nil {
 			rawToken = c.Value
 		} else if authz := r.Header.Get("Authorization"); strings.HasPrefix(authz, "Bearer ") {
 			rawToken = strings.TrimPrefix(authz, "Bearer ")
@@ -184,9 +186,9 @@ func (s *Server) requireAuth(checkCSRF bool, next http.Handler) http.Handler {
 			writeErr(w, r, http.StatusUnauthorized, "UNAUTHENTICATED", "请先登录管理员账户", "", "", false)
 			return
 		}
-		if checkCSRF && r.Header.Get("Authorization") == "" {
+		if checkCSRF && cookieErr == nil {
 			csrf := r.Header.Get("X-CSRF-Token")
-			if csrf == "" || csrf != sess.CSRFToken {
+			if csrf == "" || subtle.ConstantTimeCompare([]byte(csrf), []byte(sess.CSRFToken)) != 1 {
 				writeErr(w, r, http.StatusForbidden, "CSRF_INVALID", "CSRF 令牌无效或缺失", "", "", false)
 				return
 			}

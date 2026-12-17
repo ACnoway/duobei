@@ -129,4 +129,4 @@ go test ./...
 ## CI 与自动化发版
 
 - **持续集成**（[.github/workflows/ci.yml](.github/workflows/ci.yml)）：每次推送 `master`/`main` 或发起 PR 时自动校验设计文档与参考模型、构建前端并运行 `go test -race ./...`。
-- **自动化发版**（[.github/workflows/release.yml](.github/workflows/release.yml)）：推送语义化版本标签（例如 `git tag v0.4.0 && git push origin v0.4.0`）或在 Actions 页面手动触发 `Release`，自动完成测试门禁、6 平台单二进制归档、`SHA256SUMS.txt`、多架构 Docker 镜像推送（GHCR，若配置 `DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN` 则同步推送 Docker Hub）、构建来源证明（Provenance Attestation）与 GitHub Release 发布。
+- **自动化发版**（[.github/workflows/release.yml](.github/workflows/release.yml)）：推送语义化版本标签（例如 `git tag v0.4.0 && git push origin v0.4.0`）或在 Actions 页面手动触发 `Release`，自动完成测试门禁、6 平台单二进制归档、`SHA256SUMS.txt`、多架构 Docker 镜像推送至 GHCR（`ghcr.io/acnoway/duobei`）、构建来源证明（Provenance Attestation）与 GitHub Release 发布。

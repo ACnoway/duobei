@@ -190,6 +190,10 @@ func (s *Server) handleUpdateFlow(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleTriggerFlowRun(w http.ResponseWriter, r *http.Request) {
 	sess := getSession(r.Context())
+	if paused, reason := s.SystemPauseState(r.Context()); paused {
+		writeErr(w, r, http.StatusLocked, "SYSTEM_PAUSED", "控制面处于灾备暂停模式，请先核验后显式恢复调度 ("+reason+")", "", "", false)
+		return
+	}
 	flowID := r.PathValue("id")
 	var req struct {
 		TriggerKey string `json:"triggerKey"`

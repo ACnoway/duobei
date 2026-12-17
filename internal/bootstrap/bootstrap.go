@@ -36,6 +36,7 @@ type ServerConfig struct {
 	WorkDir         string
 	EnableDocker    bool
 	EnableScripts   bool
+	Paused          bool
 }
 
 func RunServer(ctx context.Context, cfg ServerConfig) error {
@@ -104,6 +105,9 @@ func RunServer(ctx context.Context, cfg ServerConfig) error {
 	}
 
 	apiSrv := api.NewServer(db, authSvc, v, resticEng, runner, agentCfg, webFS)
+	if cfg.Paused {
+		apiSrv.SetPaused(ctx, true, "disaster_recovery_rebuild_mode")
+	}
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           apiSrv,

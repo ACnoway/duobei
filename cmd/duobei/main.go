@@ -33,6 +33,7 @@ func main() {
 		restores := fs.String("allowed-restores", envOr("DUOBEI_ALLOWED_RESTORES", "/var/lib/duobei/restores,/tmp"), "Comma-separated allowed restore target roots")
 		enableDocker := fs.Bool("enable-docker", envBool("DUOBEI_ENABLE_DOCKER"), "Allow Docker container stop/start in maintenance window")
 		enableScripts := fs.Bool("enable-scripts", envBool("DUOBEI_ENABLE_SCRIPTS"), "Explicitly enable custom scripts on local node (default off)")
+		paused := fs.Bool("paused", envBool("DUOBEI_PAUSED"), "Start in disaster-recovery paused mode (blocks new scheduled dispatches until resumed)")
 		_ = fs.Parse(os.Args[2:])
 
 		err := bootstrap.RunServer(ctx, bootstrap.ServerConfig{
@@ -46,6 +47,7 @@ func main() {
 			AllowedRestores: bootstrap.SplitCSV(*restores),
 			EnableDocker:    *enableDocker,
 			EnableScripts:   *enableScripts,
+			Paused:          *paused,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "server error: %v\n", err)

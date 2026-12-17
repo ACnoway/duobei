@@ -4,6 +4,7 @@ import {
   AuditItem,
   EndpointItem,
   FlowItem,
+  getCsrfToken,
   HookItem,
   JobItem,
   newIdempotencyKey,
@@ -89,12 +90,21 @@ export default function App() {
   // Run detail viewer
   const [runDetail, setRunDetail] = useState<any>(null);
 
-  // Restore form
+  // Restore form + P4 file tree browser
   const [restoreRepoId, setRestoreRepoId] = useState('');
   const [restoreSnaps, setRestoreSnaps] = useState<SnapshotReplica[]>([]);
   const [restoreSnapId, setRestoreSnapId] = useState('');
+  const [restoreReplicaId, setRestoreReplicaId] = useState('');
   const [restoreTargetDir, setRestoreTargetDir] = useState('');
   const [restoreJob, setRestoreJob] = useState<JobItem | null>(null);
+  const [treeEntries, setTreeEntries] = useState<Array<{ name: string; type: string; path: string; size?: number }>>([]);
+  const [treeSubPath, setTreeSubPath] = useState('/');
+  const [treeNextCursor, setTreeNextCursor] = useState(0);
+
+  // P4 Ops states (patrols, receivers, cleanup policies)
+  const [patrols, setPatrols] = useState<any[]>([]);
+  const [receivers, setReceivers] = useState<any[]>([]);
+  const [cleanupPolicies, setCleanupPolicies] = useState<any[]>([]);
 
   // Settings vault & webhook
   const [switchPass, setSwitchPass] = useState('');
@@ -110,7 +120,7 @@ export default function App() {
   }, []);
 
   const loadAllData = useCallback(async () => {
-    const [n, ep, r, f, hk, rn, au, nt, ov, sb] = await Promise.all([
+    const [n, ep, r, f, hk, rn, au, nt, ov, sb, ptl, rcv, clp] = await Promise.all([
       apiFetch<{ items: NodeItem[] }>('/nodes'),
       apiFetch<{ items: EndpointItem[] }>('/endpoints'),
       apiFetch<{ items: RepoItem[] }>('/repositories'),
@@ -121,6 +131,9 @@ export default function App() {
       apiFetch<{ items: any[] }>('/notifications'),
       apiFetch<{ destinations: any[] }>('/overview/summary'),
       apiFetch<{ items: any[] }>('/self-backups'),
+      apiFetch<{ items: any[] }>('/patrols'),
+      apiFetch<{ items: any[] }>('/receivers'),
+      apiFetch<{ items: any[] }>('/cleanup-policies'),
     ]);
     setNodes(n.items);
     setEndpoints(ep.items);
@@ -132,6 +145,9 @@ export default function App() {
     setNotifications(nt.items);
     setOverviewSummary(ov.destinations || []);
     setSelfBackups(sb.items || []);
+    setPatrols(ptl.items || []);
+    setReceivers(rcv.items || []);
+    setCleanupPolicies(clp.items || []);
     if (!hookNodeId && n.items.length > 0) setHookNodeId(n.items[0].id);
   }, [hookNodeId]);
 
@@ -412,12 +428,52 @@ export default function App() {
   const handleSelectRestoreRepo = async (repoId: string) => {
     setRestoreRepoId(repoId);
     setRestoreSnapId('');
+    setRestoreReplicaId('');
     setRestoreSnaps([]);
+    setTreeEntries([]);
     if (!repoId) return;
     try {
       const res = await apiFetch<{ items: SnapshotReplica[] }>(`/repositories/${repoId}/snapshots`);
       setRestoreSnaps(res.items);
-      if (res.items.length > 0) setRestoreSnapId(res.items[0].locator);
+      if (res.items.length > 0) {
+        setRestoreSnapId(res.items[0].locator);
+        setRestoreReplicaId(res.items[0].id);
+      }
+    } catch (err: any) {
+      flash('danger', err.message);
+    }
+  };
+
+  const loadReplicaTree = async (replicaId: string, subPath = '/', cursor = 0) => {
+    if (!replicaId) return;
+    try {
+      const res = await apiFetch<{ items: any[]; nextCursor: number }>(
+        `/replicas/${replicaId}/entries?path=${encodeURIComponent(subPath)}&cursor=${cursor}&limit=50`
+      );
+      setTreeSubPath(subPath);
+      setTreeEntries(res.items || []);
+      setTreeNextCursor(res.nextCursor || 0);
+    } catch (err: any) {
+      flash('danger', err.message);
+    }
+  };
+
+  const downloadSingleFile = async (replicaId: string, filePath: string) => {
+    try {
+      const res = await fetch('/api/v1/downloads', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': getCsrfToken() },
+        credentials: 'same-origin',
+        body: JSON.stringify({ replicaId, filePath }),
+      });
+      if (!res.ok) throw new Error(`下载失败 (HTTP ${res.status})`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filePath.split('/').pop() || 'file';
+      a.click();
+      URL.revokeObjectURL(url);
     } catch (err: any) {
       flash('danger', err.message);
     }
@@ -509,7 +565,7 @@ export default function App() {
       <aside className="sidebar">
         <div className="brand">
           <h1>多备一份</h1>
-          <span>Duobei {sys?.version.version} · v0.1</span>
+          <span>Duobei {sys?.version.version} · v0.2</span>
         </div>
         {([
           ['overview', '概览'],
@@ -535,6 +591,24 @@ export default function App() {
       </aside>
 
       <main className="main">
+        {sys?.paused && (
+          <div className="banner danger space-between">
+            <div>
+              <strong>控制面处于灾备暂停模式</strong>（原因：{sys.pauseReason || 'rebuild'}）。核验主密钥、历史与节点对账前禁止新调度派发。
+            </div>
+            <button
+              className="btn"
+              onClick={async () => {
+                await apiFetch('/system/resume', { method: 'POST' });
+                await loadSystem();
+                flash('ok', '已显式恢复控制面调度');
+              }}
+            >
+              核验完成 · 恢复调度
+            </button>
+          </div>
+        )}
+
         {sys?.vault.locked && (
           <div className="banner warn">
             <strong>凭据库处于锁定状态</strong>（模式：{sys.vault.mode}，原因：{sys.vault.reason || '待解锁'}）。锁定期间禁止派发任务。
@@ -1015,32 +1089,88 @@ export default function App() {
         )}
 
         {tab === 'restore' && (
-          <div className="card">
-            <h2>快照恢复（严格还原至独立空目录）</h2>
-            <form onSubmit={handleStartRestore}>
-              <label>选择源仓库</label>
-              <select value={restoreRepoId} onChange={(e) => handleSelectRestoreRepo(e.target.value)} required>
-                <option value="">-- 请选择仓库 --</option>
-                {repos.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
-              </select>
-              <label>选择明确快照版本</label>
-              <select value={restoreSnapId} onChange={(e) => setRestoreSnapId(e.target.value)} required>
-                <option value="">-- 请选择快照 --</option>
-                {restoreSnaps.map((s) => (
-                  <option key={s.id} value={s.locator}>{s.locator.slice(0, 12)} · {fmtTime(s.capturedAt)} ({s.provenance})</option>
-                ))}
-              </select>
-              <label>目标空目录路径</label>
-              <input value={restoreTargetDir} onChange={(e) => setRestoreTargetDir(e.target.value)} required placeholder="/var/lib/duobei/restores/site-v1" />
-              <button className="btn" type="submit">执行安全恢复</button>
-            </form>
-            {restoreJob && (
-              <div className="card" style={{ background: 'var(--surface-2)', marginTop: 14 }}>
-                <div>作业 ID：<code>{restoreJob.id}</code> · 状态：{stateBadge(restoreJob.state)}</div>
-                {restoreJob.error && <div className="banner danger" style={{ marginTop: 8 }}>{restoreJob.error.message}</div>}
+          <>
+            <div className="card">
+              <h2>快照恢复与在线文件树单文件下载（v0.2）</h2>
+              <form onSubmit={handleStartRestore}>
+                <label>选择源仓库</label>
+                <select value={restoreRepoId} onChange={(e) => handleSelectRestoreRepo(e.target.value)} required>
+                  <option value="">-- 请选择仓库 --</option>
+                  {repos.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+                </select>
+                <label>选择明确快照版本</label>
+                <select
+                  value={restoreReplicaId}
+                  onChange={(e) => {
+                    const sel = restoreSnaps.find((x) => x.id === e.target.value);
+                    setRestoreReplicaId(e.target.value);
+                    setRestoreSnapId(sel?.locator || '');
+                  }}
+                  required
+                >
+                  <option value="">-- 请选择快照 --</option>
+                  {restoreSnaps.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.locator.slice(0, 12)} · {fmtTime(s.capturedAt)} · {s.format} ({s.provenance})
+                    </option>
+                  ))}
+                </select>
+                <div className="row" style={{ marginBottom: 10 }}>
+                  <button
+                    className="btn secondary"
+                    type="button"
+                    disabled={!restoreReplicaId}
+                    onClick={() => loadReplicaTree(restoreReplicaId, '/', 0)}
+                  >
+                    懒加载浏览文件树
+                  </button>
+                </div>
+                <label>整份恢复目标空目录路径</label>
+                <input value={restoreTargetDir} onChange={(e) => setRestoreTargetDir(e.target.value)} required placeholder="/var/lib/duobei/restores/site-v1" />
+                <button className="btn" type="submit">执行空目录完整恢复</button>
+              </form>
+              {restoreJob && (
+                <div className="card" style={{ background: 'var(--surface-2)', marginTop: 14 }}>
+                  <div>作业 ID：<code>{restoreJob.id}</code> · 状态：{stateBadge(restoreJob.state)}</div>
+                  {restoreJob.error && <div className="banner danger" style={{ marginTop: 8 }}>{restoreJob.error.message}</div>}
+                </div>
+              )}
+            </div>
+
+            {treeEntries.length > 0 && (
+              <div className="card">
+                <div className="space-between" style={{ marginBottom: 10 }}>
+                  <h3 style={{ margin: 0 }}>快照文件树（路径：<code>{treeSubPath}</code>）</h3>
+                  {treeNextCursor > 0 && (
+                    <button className="btn secondary" onClick={() => loadReplicaTree(restoreReplicaId, treeSubPath, treeNextCursor)}>下一页</button>
+                  )}
+                </div>
+                <table>
+                  <thead><tr><th>类型</th><th>路径</th><th>大小</th><th>操作</th></tr></thead>
+                  <tbody>
+                    {treeEntries.map((en) => (
+                      <tr key={en.path}>
+                        <td><span className="badge">{en.type}</span></td>
+                        <td><code>{en.path}</code></td>
+                        <td>{en.size ?? '-'}</td>
+                        <td>
+                          {en.type === 'file' ? (
+                            <button className="btn secondary" style={{ padding: '3px 8px', fontSize: 12 }} onClick={() => downloadSingleFile(restoreReplicaId, en.path)}>
+                              流式下载
+                            </button>
+                          ) : (
+                            <button className="btn secondary" style={{ padding: '3px 8px', fontSize: 12 }} onClick={() => loadReplicaTree(restoreReplicaId, en.path, 0)}>
+                              进入目录
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             )}
-          </div>
+          </>
         )}
 
         {tab === 'settings' && (
@@ -1112,6 +1242,27 @@ export default function App() {
                   ))}
                 </ul>
               )}
+            </div>
+
+            <div className="card">
+              <h2>运维巡检、托管接收端与可选自动清理（默认关闭）</h2>
+              <div className="grid-3" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+                <div className="stat">
+                  <div className="label">托管接收端 (失挂保护)</div>
+                  <div className="value">{receivers.length}</div>
+                  <div className="label">挂载健康: {receivers.filter((x) => x.lastMountOk).length}/{receivers.length}</div>
+                </div>
+                <div className="stat">
+                  <div className="label">仓库巡检策略</div>
+                  <div className="value">{patrols.length}</div>
+                  <div className="label">健康: {patrols.filter((x) => x.lastState === 'healthy').length}</div>
+                </div>
+                <div className="stat">
+                  <div className="label">自动清理策略 (逐仓显式开启)</div>
+                  <div className="value">{cleanupPolicies.length}</div>
+                  <div className="label">已启用: {cleanupPolicies.filter((x) => x.enabled).length}</div>
+                </div>
+              </div>
             </div>
 
             <div className="card">

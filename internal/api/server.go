@@ -73,6 +73,7 @@ func NewServer(db *store.DB, authSvc *auth.Service, v *vault.Vault, restic *engi
 	s.registerRoutes()
 	s.registerP2Routes()
 	s.registerP3Routes()
+	s.registerP4Routes()
 	return s
 }
 
@@ -200,10 +201,13 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 	initialized, _ := s.auth.IsInitialized(r.Context())
 	schemaVer, _ := s.db.SchemaVersion(r.Context())
+	paused, pauseReason := s.SystemPauseState(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":       version.Current(),
 		"initialized":   initialized,
 		"schemaVersion": schemaVer,
+		"paused":        paused,
+		"pauseReason":   pauseReason,
 		"vault":         s.vault.Status(),
 		"features": map[string]bool{
 			"localNode":         true,
@@ -221,6 +225,11 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 			"recoveryKit":       true,
 			"manualMaintenance": true,
 			"selfBackup":        true,
+			"webFileTree":       true,
+			"singleFileDownload": true,
+			"managedReceivers":  true,
+			"patrolAlerts":      true,
+			"optInAutoClean":    true,
 			"restoreEmptyDir":   true,
 		},
 	})

@@ -11,6 +11,8 @@ export interface SystemInfo {
   version: { version: string; commit: string; goVersion: string; os: string; arch: string };
   initialized: boolean;
   schemaVersion: number;
+  paused?: boolean;
+  pauseReason?: string;
   vault: VaultStatus;
   features: Record<string, boolean>;
 }
@@ -153,6 +155,10 @@ let csrfToken = '';
 
 export function setCsrfToken(token: string) {
   csrfToken = token || '';
+}
+
+export function getCsrfToken(): string {
+  return csrfToken;
 }
 
 export function newIdempotencyKey(): string {

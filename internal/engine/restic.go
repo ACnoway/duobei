@@ -34,6 +34,7 @@ type ResticConfig struct {
 type Snapshot struct {
 	ID       string   `json:"id"`
 	ShortID  string   `json:"short_id"`
+	Original string   `json:"original,omitempty"`
 	Time     string   `json:"time"`
 	Hostname string   `json:"hostname"`
 	Paths    []string `json:"paths"`

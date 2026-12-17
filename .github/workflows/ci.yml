@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install restic and sqlite3
+        run: sudo apt-get update && sudo apt-get install -y restic sqlite3
+
+      - name: Validate design docs and reference schema
+        run: python3 docs/reference/check.py
+
+      - name: Setup Node.js and build frontend
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: cd web && npm install && npm run build
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Build single binary and run full test suite
+        run: |
+          go build -o bin/duobei ./cmd/duobei
+          ./bin/duobei version
+          go test -v -race ./...

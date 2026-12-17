@@ -87,7 +87,7 @@ func (s *Server) handleListFlows(w http.ResponseWriter, r *http.Request) {
 		store.Flow
 		Steps []store.FlowStep `json:"steps"`
 	}
-	items := []flowItem{}
+	var rawFlows []store.Flow
 	for rows.Next() {
 		var f store.Flow
 		var enabled int
@@ -95,6 +95,12 @@ func (s *Server) handleListFlows(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		f.Enabled = enabled == 1
+		rawFlows = append(rawFlows, f)
+	}
+	_ = rows.Close()
+
+	items := make([]flowItem, 0, len(rawFlows))
+	for _, f := range rawFlows {
 		steps, _ := s.loadFlowSteps(r.Context(), f.ID, f.ActiveRev)
 		items = append(items, flowItem{Flow: f, Steps: steps})
 	}
@@ -481,6 +487,7 @@ func (s *Server) loadFlowSteps(ctx context.Context, flowID string, rev int) ([]s
 		st.Requires = []string{}
 		steps = append(steps, st)
 	}
+	_ = rows.Close()
 	for i := range steps {
 		drows, err := s.db.SQL.QueryContext(ctx, `
 			SELECT requires_id FROM step_dependencies WHERE flow_id=? AND rev=? AND step_id=?

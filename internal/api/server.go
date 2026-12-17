@@ -45,6 +45,7 @@ type Server struct {
 	vault    *vault.Vault
 	restic   *engine.ResticEngine
 	runner   *scheduler.Runner
+	lockMgr  *scheduler.LockManager
 	gateway  *gateway.Gateway
 	broker   *EventBroker
 	agentCfg agent.Config
@@ -62,6 +63,7 @@ func NewServer(db *store.DB, authSvc *auth.Service, v *vault.Vault, restic *engi
 		vault:    v,
 		restic:   restic,
 		runner:   runner,
+		lockMgr:  scheduler.NewLockManager(),
 		gateway:  gw,
 		broker:   broker,
 		agentCfg: agentCfg,
@@ -70,6 +72,7 @@ func NewServer(db *store.DB, authSvc *auth.Service, v *vault.Vault, restic *engi
 	}
 	s.registerRoutes()
 	s.registerP2Routes()
+	s.registerP3Routes()
 	return s
 }
 
@@ -203,17 +206,22 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 		"schemaVersion": schemaVer,
 		"vault":         s.vault.Status(),
 		"features": map[string]bool{
-			"localNode":       true,
-			"remoteAgentWss":  true,
-			"repoImport":      true,
-			"sqliteOnline":    true,
-			"maintenanceMode": s.agentCfg.EnableDocker,
-			"flowForm":        true,
-			"flowCanvas":      true,
-			"branchSchedule":  true,
-			"hooks":           true,
-			"sseEvents":       true,
-			"restoreEmptyDir": true,
+			"localNode":         true,
+			"remoteAgentWss":    true,
+			"repoImport":        true,
+			"sqliteOnline":      true,
+			"maintenanceMode":   s.agentCfg.EnableDocker,
+			"flowForm":          true,
+			"flowCanvas":        true,
+			"branchSchedule":    true,
+			"hooks":             true,
+			"sseEvents":         true,
+			"multiTarget":       true,
+			"offlineArchive":    true,
+			"recoveryKit":       true,
+			"manualMaintenance": true,
+			"selfBackup":        true,
+			"restoreEmptyDir":   true,
 		},
 	})
 }

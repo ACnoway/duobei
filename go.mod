@@ -3,7 +3,9 @@ module github.com/ACnoway/duobei
 go 1.24.0
 
 require (
+	filippo.io/age v1.2.1
 	github.com/gorilla/websocket v1.5.3
+	github.com/klauspost/compress v1.17.11
 	golang.org/x/crypto v0.36.0
 	modernc.org/sqlite v1.36.1
 )

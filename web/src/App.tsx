@@ -58,6 +58,10 @@ export default function App() {
   const [runs, setRuns] = useState<RunItem[]>([]);
   const [audit, setAudit] = useState<AuditItem[]>([]);
   const [notifications, setNotifications] = useState<any[]>([]);
+  const [overviewSummary, setOverviewSummary] = useState<any[]>([]);
+  const [selfBackups, setSelfBackups] = useState<any[]>([]);
+  const [maintPreview, setMaintPreview] = useState<any>(null);
+  const [kitResult, setKitResult] = useState<{ id: string; downloadUrl: string; expiresAt: number } | null>(null);
 
   // Enrollment modal state
   const [enrollNameHint, setEnrollNameHint] = useState('vps-a');
@@ -106,7 +110,7 @@ export default function App() {
   }, []);
 
   const loadAllData = useCallback(async () => {
-    const [n, ep, r, f, hk, rn, au, nt] = await Promise.all([
+    const [n, ep, r, f, hk, rn, au, nt, ov, sb] = await Promise.all([
       apiFetch<{ items: NodeItem[] }>('/nodes'),
       apiFetch<{ items: EndpointItem[] }>('/endpoints'),
       apiFetch<{ items: RepoItem[] }>('/repositories'),
@@ -115,6 +119,8 @@ export default function App() {
       apiFetch<{ items: RunItem[] }>('/runs'),
       apiFetch<{ items: AuditItem[] }>('/audit?limit=30'),
       apiFetch<{ items: any[] }>('/notifications'),
+      apiFetch<{ destinations: any[] }>('/overview/summary'),
+      apiFetch<{ items: any[] }>('/self-backups'),
     ]);
     setNodes(n.items);
     setEndpoints(ep.items);
@@ -124,6 +130,8 @@ export default function App() {
     setRuns(rn.items);
     setAudit(au.items);
     setNotifications(nt.items);
+    setOverviewSummary(ov.destinations || []);
+    setSelfBackups(sb.items || []);
     if (!hookNodeId && n.items.length > 0) setHookNodeId(n.items[0].id);
   }, [hookNodeId]);
 
@@ -501,7 +509,7 @@ export default function App() {
       <aside className="sidebar">
         <div className="brand">
           <h1>多备一份</h1>
-          <span>Duobei {sys?.version.version} · P2</span>
+          <span>Duobei {sys?.version.version} · v0.1</span>
         </div>
         {([
           ['overview', '概览'],
@@ -583,6 +591,28 @@ export default function App() {
                 <div className="label">Schema v{sys?.schemaVersion}</div>
               </div>
             </div>
+
+            {overviewSummary.length > 0 && (
+              <div style={{ marginTop: 18 }}>
+                <h3>各目的地最新可恢复源数据时间（按源采集时点统计，旧批补传不虚增）</h3>
+                <table>
+                  <thead>
+                    <tr><th>目的地仓库</th><th>已验证副本</th><th>待验证副本</th><th>最新可恢复源时点</th><th>RPO 差距</th></tr>
+                  </thead>
+                  <tbody>
+                    {overviewSummary.map((d) => (
+                      <tr key={d.repoId}>
+                        <td><strong>{d.name}</strong> <code>{d.repoId}</code></td>
+                        <td><span className="badge ok">{d.verifiedReplicas}</span></td>
+                        <td><span className={`badge ${d.unverifiedReplicas > 0 ? 'warn' : ''}`}>{d.unverifiedReplicas}</span></td>
+                        <td>{d.latestRestorableCapturedAt ? fmtTime(d.latestRestorableCapturedAt) : '尚无可用版本'}</td>
+                        <td>{d.rpoGapSeconds >= 0 ? `${Math.round(d.rpoGapSeconds / 60)} 分钟` : '-'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         )}
 
@@ -688,6 +718,44 @@ export default function App() {
                   ))}
                 </tbody>
               </table>
+
+              {kitResult && (
+                <div className="banner ok" style={{ marginTop: 12 }}>
+                  <strong>Recovery Kit 就绪 ({kitResult.id})</strong>（有效期至 {fmtTime(kitResult.expiresAt)}，仅允许下载一次）：{' '}
+                  <a href={kitResult.downloadUrl} style={{ color: '#fff', textDecoration: 'underline' }}>点击立即下载 .duobei-kit.enc</a>
+                </div>
+              )}
+
+              {maintPreview && (
+                <div className="card" style={{ background: 'var(--surface-2)', marginTop: 12 }}>
+                  <div className="space-between">
+                    <strong>手动维护预览 ({maintPreview.planId}) · 摘要 <code>{maintPreview.digest.slice(0, 12)}</code></strong>
+                    <button
+                      className="btn danger"
+                      onClick={async () => {
+                        const adminPassword = window.prompt('执行手动 forget 需再次验证管理员密码：');
+                        if (!adminPassword) return;
+                        try {
+                          const res = await apiFetch('/maintenance/executions', {
+                            method: 'POST',
+                            body: { planId: maintPreview.planId, digest: maintPreview.digest, adminPassword, runPrune: false },
+                          });
+                          setMaintPreview(null);
+                          await loadAllData();
+                          flash('ok', `手动维护执行完成：${res.forgetResult?.forgetMessage}`);
+                        } catch (err: any) {
+                          flash('danger', err.message);
+                        }
+                      }}
+                    >
+                      二次认证并执行手动 Forget
+                    </button>
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 8 }}>
+                    预计移除：{maintPreview.payload.willForget.length} 个精确快照 · 受保护跳过：{maintPreview.payload.protected.length} 个（外部导入、未关闭窗口或缺少远端验证副本均受保护）
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="card">
@@ -742,6 +810,44 @@ export default function App() {
                         <div className="row">
                           <button className="btn secondary" onClick={() => loadRepoSnapshots(r.id, false)}>快照</button>
                           <button className="btn secondary" onClick={() => loadRepoSnapshots(r.id, true)}>刷新</button>
+                          <button
+                            className="btn secondary"
+                            onClick={async () => {
+                              const adminPassword = window.prompt('导出加密恢复包需再次验证管理员密码：');
+                              if (!adminPassword) return;
+                              const kitPassphrase = window.prompt('请输入独立恢复包加密口令（至少 8 位，请与恢复包分开保管）：');
+                              if (!kitPassphrase) return;
+                              try {
+                                const res = await apiFetch(`/repositories/${r.id}/kits`, {
+                                  method: 'POST',
+                                  body: { adminPassword, kitPassphrase },
+                                });
+                                setKitResult(res);
+                                flash('ok', '独立口令加密 Recovery Kit 已生成（限时单次下载）');
+                              } catch (err: any) {
+                                flash('danger', err.message);
+                              }
+                            }}
+                          >
+                            导出恢复包
+                          </button>
+                          <button
+                            className="btn secondary"
+                            onClick={async () => {
+                              try {
+                                const res = await apiFetch('/maintenance/previews', {
+                                  method: 'POST',
+                                  body: { repoId: r.id, includeImported: false, requireVerifiedRemote: 0 },
+                                });
+                                setMaintPreview(res);
+                                flash('ok', `维护预览已生成 (${res.planId})，v0.1 自动清理关闭，仅支持二次确认手动执行`);
+                              } catch (err: any) {
+                                flash('danger', err.message);
+                              }
+                            }}
+                          >
+                            维护预览
+                          </button>
                           <button className="btn danger" onClick={() => detachRepo(r)}>解绑</button>
                         </div>
                       </td>
@@ -749,6 +855,44 @@ export default function App() {
                   ))}
                 </tbody>
               </table>
+
+              {kitResult && (
+                <div className="banner ok" style={{ marginTop: 12 }}>
+                  <strong>Recovery Kit 就绪 ({kitResult.id})</strong>（有效期至 {fmtTime(kitResult.expiresAt)}，仅允许下载一次）：{' '}
+                  <a href={kitResult.downloadUrl} style={{ color: '#fff', textDecoration: 'underline' }}>点击立即下载 .duobei-kit.enc</a>
+                </div>
+              )}
+
+              {maintPreview && (
+                <div className="card" style={{ background: 'var(--surface-2)', marginTop: 12 }}>
+                  <div className="space-between">
+                    <strong>手动维护预览 ({maintPreview.planId}) · 摘要 <code>{maintPreview.digest.slice(0, 12)}</code></strong>
+                    <button
+                      className="btn danger"
+                      onClick={async () => {
+                        const adminPassword = window.prompt('执行手动 forget 需再次验证管理员密码：');
+                        if (!adminPassword) return;
+                        try {
+                          const res = await apiFetch('/maintenance/executions', {
+                            method: 'POST',
+                            body: { planId: maintPreview.planId, digest: maintPreview.digest, adminPassword, runPrune: false },
+                          });
+                          setMaintPreview(null);
+                          await loadAllData();
+                          flash('ok', `手动维护执行完成：${res.forgetResult?.forgetMessage}`);
+                        } catch (err: any) {
+                          flash('danger', err.message);
+                        }
+                      }}
+                    >
+                      二次认证并执行手动 Forget
+                    </button>
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 8 }}>
+                    预计移除：{maintPreview.payload.willForget.length} 个精确快照 · 受保护跳过：{maintPreview.payload.protected.length} 个（外部导入、未关闭窗口或缺少远端验证副本均受保护）
+                  </div>
+                </div>
+              )}
             </div>
 
             {selectedRepoId && (
@@ -915,7 +1059,19 @@ export default function App() {
                     flash('ok', '主密钥已轮换');
                   } catch (e: any) { flash('danger', e.message); }
                 }}>轮换主密钥</button>
+                <button className="btn secondary" onClick={async () => {
+                  try {
+                    const res = await apiFetch('/self-backups', { method: 'POST' });
+                    await loadAllData();
+                    flash('ok', `面板 SQLite 一致性自备已导出：${res.id} (SHA-256 ${res.sha256.slice(0, 12)})`);
+                  } catch (e: any) { flash('danger', e.message); }
+                }}>导出面板一致性自备</button>
               </div>
+              {selfBackups.length > 0 && (
+                <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 12 }}>
+                  最近面板自备：<code>{selfBackups[0].id}</code> ({selfBackups[0].bytes} bytes, Schema v{selfBackups[0].schemaVersion}, {fmtTime(selfBackups[0].createdAt)})
+                </div>
+              )}
               <div className="row">
                 <input type="password" style={{ maxWidth: 320, marginBottom: 0 }} placeholder="手动模式口令（至少 8 位）" value={switchPass} onChange={(e) => setSwitchPass(e.target.value)} />
                 <button className="btn secondary" onClick={async () => {
@@ -975,6 +1131,44 @@ export default function App() {
                   ))}
                 </tbody>
               </table>
+
+              {kitResult && (
+                <div className="banner ok" style={{ marginTop: 12 }}>
+                  <strong>Recovery Kit 就绪 ({kitResult.id})</strong>（有效期至 {fmtTime(kitResult.expiresAt)}，仅允许下载一次）：{' '}
+                  <a href={kitResult.downloadUrl} style={{ color: '#fff', textDecoration: 'underline' }}>点击立即下载 .duobei-kit.enc</a>
+                </div>
+              )}
+
+              {maintPreview && (
+                <div className="card" style={{ background: 'var(--surface-2)', marginTop: 12 }}>
+                  <div className="space-between">
+                    <strong>手动维护预览 ({maintPreview.planId}) · 摘要 <code>{maintPreview.digest.slice(0, 12)}</code></strong>
+                    <button
+                      className="btn danger"
+                      onClick={async () => {
+                        const adminPassword = window.prompt('执行手动 forget 需再次验证管理员密码：');
+                        if (!adminPassword) return;
+                        try {
+                          const res = await apiFetch('/maintenance/executions', {
+                            method: 'POST',
+                            body: { planId: maintPreview.planId, digest: maintPreview.digest, adminPassword, runPrune: false },
+                          });
+                          setMaintPreview(null);
+                          await loadAllData();
+                          flash('ok', `手动维护执行完成：${res.forgetResult?.forgetMessage}`);
+                        } catch (err: any) {
+                          flash('danger', err.message);
+                        }
+                      }}
+                    >
+                      二次认证并执行手动 Forget
+                    </button>
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 8 }}>
+                    预计移除：{maintPreview.payload.willForget.length} 个精确快照 · 受保护跳过：{maintPreview.payload.protected.length} 个（外部导入、未关闭窗口或缺少远端验证副本均受保护）
+                  </div>
+                </div>
+              )}
             </div>
           </>
         )}

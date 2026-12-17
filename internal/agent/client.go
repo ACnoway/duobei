@@ -284,6 +284,11 @@ func (c *Client) connectOnce(ctx context.Context) error {
 	}
 	connCtx, cancelConn := context.WithCancel(ctx)
 	defer cancelConn()
+	// Close WebSocket immediately on context cancellation so ReadJSON unblocks without waiting for read deadline.
+	go func() {
+		<-connCtx.Done()
+		_ = ws.Close()
+	}()
 	go func() {
 		t := time.NewTicker(hbInterval)
 		defer t.Stop()

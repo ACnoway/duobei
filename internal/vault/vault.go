@@ -644,6 +644,49 @@ func (v *Vault) DecryptCredential(ctx context.Context, id string) ([]byte, error
 	return plain, nil
 }
 
+// SealArbitrary encrypts an arbitrary payload (such as a hook script body) using envelope encryption bound to aadTag.
+func (v *Vault) SealArbitrary(aadTag string, plaintext []byte) (keyVer int, wrappedDEK, sealed []byte, err error) {
+	v.mu.RLock()
+	if !v.initialized || len(v.masterKey) != 32 {
+		v.mu.RUnlock()
+		return 0, nil, nil, ErrVaultLocked
+	}
+	mk := append([]byte(nil), v.masterKey...)
+	keyVer = v.activeKeyVersion
+	v.mu.RUnlock()
+
+	dek := make([]byte, 32)
+	if _, err = rand.Read(dek); err != nil {
+		return 0, nil, nil, err
+	}
+	wrappedDEK, err = sealWithAAD(mk, dek, []byte(fmt.Sprintf("duobei:blob-dek:%s:%d", aadTag, keyVer)))
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	sealed, err = sealWithAAD(dek, plaintext, []byte("duobei:blob-val:"+aadTag))
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	return keyVer, wrappedDEK, sealed, nil
+}
+
+// OpenArbitrary decrypts an arbitrary envelope-encrypted payload bound to aadTag.
+func (v *Vault) OpenArbitrary(aadTag string, keyVer int, wrappedDEK, sealed []byte) ([]byte, error) {
+	v.mu.RLock()
+	if !v.initialized || len(v.masterKey) != 32 {
+		v.mu.RUnlock()
+		return nil, ErrVaultLocked
+	}
+	mk := append([]byte(nil), v.masterKey...)
+	v.mu.RUnlock()
+
+	dek, err := openWithAAD(mk, wrappedDEK, []byte(fmt.Sprintf("duobei:blob-dek:%s:%d", aadTag, keyVer)))
+	if err != nil {
+		return nil, err
+	}
+	return openWithAAD(dek, sealed, []byte("duobei:blob-val:"+aadTag))
+}
+
 func dekAAD(id string, ver, keyVer int) []byte {
 	return []byte(fmt.Sprintf("duobei:dek:%s:%d:%d", id, ver, keyVer))
 }

@@ -132,8 +132,8 @@ func RunServer(ctx context.Context, cfg ServerConfig) error {
 	return nil
 }
 
-// RunAgent prints/verifies local agent device identity & capabilities (P1 local mode; P2 adds outbound WSS).
-func RunAgent(ctx context.Context, cfg agent.Config, probeOnly bool) error {
+// RunAgent prints/verifies local agent device identity & capabilities, optionally enrolls, and connects outbound via WSS.
+func RunAgent(ctx context.Context, cfg agent.Config, serverURL, enrollToken string, tlsOpts agent.TLSOptions, probeOnly bool) error {
 	if cfg.StateDir == "" {
 		cfg.StateDir = "./var/agent"
 	}
@@ -146,6 +146,14 @@ func RunAgent(ctx context.Context, cfg agent.Config, probeOnly bool) error {
 
 	hooks.RecoverPendingOnStartup(ctx, cfg.WorkDir)
 
+	if enrollToken != "" && serverURL != "" {
+		id, err := agent.Enroll(ctx, serverURL, enrollToken, cfg, tlsOpts)
+		if err != nil {
+			return fmt.Errorf("agent enroll: %w", err)
+		}
+		log.Printf("[duobei-agent] enrolled successfully as node %s", id.DeviceID)
+	}
+
 	id, err := agent.LoadOrCreateIdentity(cfg.StateDir)
 	if err != nil {
 		return fmt.Errorf("load agent identity: %w", err)
@@ -153,6 +161,7 @@ func RunAgent(ctx context.Context, cfg agent.Config, probeOnly bool) error {
 	caps := agent.ProbeCapabilities(ctx, cfg)
 	out, _ := json.MarshalIndent(map[string]any{
 		"version":      version.Current(),
+		"deviceId":     id.DeviceID,
 		"publicKey":    id.PubB64,
 		"capabilities": caps,
 	}, "", "  ")
@@ -162,13 +171,17 @@ func RunAgent(ctx context.Context, cfg agent.Config, probeOnly bool) error {
 		return nil
 	}
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	log.Printf("[duobei-agent] ready (stateDir=%s); waiting for signal", cfg.StateDir)
-	select {
-	case <-sigCh:
-	case <-ctx.Done():
+	runCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if serverURL != "" {
+		log.Printf("[duobei-agent] connecting outbound WSS to %s (deviceId=%s)", serverURL, id.DeviceID)
+		client := agent.NewClient(serverURL, cfg, tlsOpts, nil)
+		return client.Run(runCtx)
 	}
+
+	log.Printf("[duobei-agent] local standby ready (stateDir=%s); waiting for signal", cfg.StateDir)
+	<-runCtx.Done()
 	return nil
 }
 

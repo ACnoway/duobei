@@ -61,6 +61,11 @@ func main() {
 		restores := fs.String("allowed-restores", envOr("DUOBEI_ALLOWED_RESTORES", "/var/lib/duobei/restores,/tmp"), "Comma-separated allowed restore roots")
 		enableDocker := fs.Bool("enable-docker", envBool("DUOBEI_ENABLE_DOCKER"), "Enable Docker maintenance capability")
 		enableScripts := fs.Bool("enable-scripts", envBool("DUOBEI_ENABLE_SCRIPTS"), "Enable custom scripts capability")
+		serverURL := fs.String("server", envOr("DUOBEI_SERVER_URL", ""), "Control plane URL for outbound WSS connection (e.g. https://panel.example.com)")
+		enrollToken := fs.String("enroll-token", envOr("DUOBEI_ENROLL_TOKEN", ""), "One-time enrollment token for initial registration")
+		tlsCA := fs.String("tls-ca", envOr("DUOBEI_TLS_CA", ""), "Custom CA certificate PEM path")
+		tlsCert := fs.String("tls-cert", envOr("DUOBEI_TLS_CERT", ""), "Client mTLS certificate PEM path")
+		tlsKey := fs.String("tls-key", envOr("DUOBEI_TLS_KEY", ""), "Client mTLS private key PEM path")
 		probe := fs.Bool("probe", false, "Print identity, version, and capabilities JSON then exit")
 		_ = fs.Parse(os.Args[2:])
 
@@ -74,7 +79,7 @@ func main() {
 			EnableDocker:    *enableDocker,
 			EnableScripts:   *enableScripts,
 			BinaryPath:      binPath,
-		}, *probe)
+		}, *serverURL, *enrollToken, agent.TLSOptions{CAFile: *tlsCA, CertFile: *tlsCert, KeyFile: *tlsKey}, *probe)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "agent error: %v\n", err)
 			os.Exit(1)

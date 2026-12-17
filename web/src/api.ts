@@ -21,7 +21,9 @@ export interface NodeItem {
   generation: number;
   address?: string;
   seenAt?: number;
+  revokedAt?: number;
   isLocal: boolean;
+  online?: boolean;
   capabilities: {
     roles: string[];
     os: string;
@@ -35,6 +37,33 @@ export interface NodeItem {
     scriptsEnabled: boolean;
     watchdogReady: boolean;
   };
+}
+
+export interface EndpointItem {
+  id: string;
+  name: string;
+  kind: string;
+  nodeId?: string;
+  config: Record<string, any>;
+  probe?: {
+    reachable: boolean;
+    recommendedMode: string;
+    hopDiagnosis: string;
+    latencyMs: number;
+    safeError?: string;
+  };
+}
+
+export interface HookItem {
+  id: string;
+  name: string;
+  nodeId: string;
+  phase: 'pre' | 'post_success' | 'finally';
+  activeRev: number;
+  digest: string;
+  interpreter: string;
+  timeoutSeconds: number;
+  createdAt: number;
 }
 
 export interface RepoItem {

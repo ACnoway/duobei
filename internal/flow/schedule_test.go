@@ -1,0 +1,96 @@
+package flow_test
+
+import (
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/ACnoway/duobei/internal/flow"
+)
+
+func TestSevenDay28Vs1AndCrossMonthCatchup(t *testing.T) {
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+
+	// Generate 7 days * 4 snapshots/day = 28 complete batches (Dec 14..Dec 20, 2026)
+	startDay := time.Date(2026, 12, 14, 0, 0, 0, 0, loc)
+	var batches []flow.BatchCandidate
+	for d := 0; d < 7; d++ {
+		for h := 0; h < 24; h += 6 {
+			ts := startDay.AddDate(0, 0, d).Add(time.Duration(h) * time.Hour)
+			batches = append(batches, flow.BatchCandidate{
+				ID:         fmt.Sprintf("b_%d_%02d", d+1, h),
+				CapturedAt: ts.UTC().UnixMilli(),
+				Complete:   true,
+			})
+		}
+	}
+
+	// Daily branch: 01:00 every day, previous_day, select=all -> 7 triggers = 28 selected
+	dailyRule := flow.ScheduleSpec{
+		Trigger: "cron", Expr: "0 1 * * *", SelectionWindow: "previous_day", Select: "all",
+	}
+	dailyCursor := startDay
+	dailyCutoff := startDay.AddDate(0, 0, 7).Add(2 * time.Hour) // Dec 21 02:00
+	dailyWindows, err := flow.ExpandDueWindows(dailyRule, "Asia/Shanghai", dailyCursor, dailyCutoff, 32)
+	if err != nil {
+		t.Fatalf("ExpandDueWindows daily: %v", err)
+	}
+	dailySelected := 0
+	for _, w := range dailyWindows {
+		dec := flow.SelectBatches(w, "all", "Asia/Shanghai", batches)
+		dailySelected += len(dec.Selected)
+	}
+	if dailySelected != 28 {
+		t.Fatalf("expected daily branch to select 28 batches, got %d", dailySelected)
+	}
+
+	// Weekly branch: Monday 03:00 (Dec 21 is Monday), previous_seven_days, latest_in_window -> 1 selected, 27 skipped
+	weeklyRule := flow.ScheduleSpec{
+		Trigger: "cron", Expr: "0 3 * * 1", SelectionWindow: "previous_seven_days", Select: "latest_in_window",
+	}
+	weeklyWindows, err := flow.ExpandDueWindows(weeklyRule, "Asia/Shanghai", startDay.Add(4*time.Hour), startDay.AddDate(0, 0, 7).Add(4*time.Hour), 10)
+	if err != nil || len(weeklyWindows) != 1 {
+		t.Fatalf("expected 1 weekly window, got %d (err=%v)", len(weeklyWindows), err)
+	}
+	wDec := flow.SelectBatches(weeklyWindows[0], "latest_in_window", "Asia/Shanghai", batches)
+	if len(wDec.Selected) != 1 || len(wDec.Skipped) != 27 {
+		t.Fatalf("expected 1 selected and 27 skipped, got selected=%d skipped=%d", len(wDec.Selected), len(wDec.Skipped))
+	}
+
+	// Cross-month every-3-days calendar catchup (missed 2 rounds across Jan -> Feb, last_per_day -> 6 batches!)
+	janStart := time.Date(2026, 1, 29, 0, 0, 0, 0, loc)
+	var crossBatches []flow.BatchCandidate
+	for d := 0; d < 6; d++ {
+		for _, h := range []int{6, 18} {
+			ts := janStart.AddDate(0, 0, d).Add(time.Duration(h) * time.Hour)
+			crossBatches = append(crossBatches, flow.BatchCandidate{
+				ID:         fmt.Sprintf("cm_d%d_h%02d", d+1, h),
+				CapturedAt: ts.UTC().UnixMilli(),
+				Complete:   true,
+			})
+		}
+	}
+	calRule := flow.ScheduleSpec{
+		Trigger:         "calendar",
+		Seconds:         3 * 86400, // every 3 days continuously across month boundaries
+		Anchor:          "2026-02-01T02:00:00+08:00",
+		SelectionWindow: "previous_three_days",
+		Select:          "last_per_day",
+	}
+	calCursor := time.Date(2026, 1, 30, 0, 0, 0, 0, loc)
+	calCutoff := time.Date(2026, 2, 4, 3, 0, 0, 0, loc) // misses Feb 1 02:00 and Feb 4 02:00
+	calWins, err := flow.ExpandDueWindows(calRule, "Asia/Shanghai", calCursor, calCutoff, 10)
+	if err != nil || len(calWins) != 2 {
+		t.Fatalf("expected 2 missed cross-month windows, got %d (err=%v)", len(calWins), err)
+	}
+	merged := flow.EvaluateCatchup(calWins, "last_per_day", "merge", "Asia/Shanghai", crossBatches)
+	if len(merged) != 1 || len(merged[0].Selected) != 6 {
+		t.Fatalf("expected merged catchup with 6 daily-final batches, got groups=%d selected=%d", len(merged), len(merged[0].Selected))
+	}
+
+	// Next 5 triggers preview in DST timezone
+	dstList, err := flow.NextTriggers(dailyRule, "America/New_York", time.Date(2026, 3, 7, 0, 0, 0, 0, time.UTC), 5)
+	if err != nil || len(dstList) != 5 {
+		t.Fatalf("expected 5 DST previews, got %d err=%v", len(dstList), err)
+	}
+}

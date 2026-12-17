@@ -21,6 +21,7 @@ import (
 	"github.com/ACnoway/duobei/internal/agent"
 	"github.com/ACnoway/duobei/internal/auth"
 	"github.com/ACnoway/duobei/internal/engine"
+	"github.com/ACnoway/duobei/internal/gateway"
 	"github.com/ACnoway/duobei/internal/scheduler"
 	"github.com/ACnoway/duobei/internal/store"
 	"github.com/ACnoway/duobei/internal/vault"
@@ -44,24 +45,40 @@ type Server struct {
 	vault    *vault.Vault
 	restic   *engine.ResticEngine
 	runner   *scheduler.Runner
+	gateway  *gateway.Gateway
+	broker   *EventBroker
 	agentCfg agent.Config
 	webFS    fs.FS
 	mux      *http.ServeMux
 }
 
 func NewServer(db *store.DB, authSvc *auth.Service, v *vault.Vault, restic *engine.ResticEngine, runner *scheduler.Runner, agentCfg agent.Config, webFS fs.FS) *Server {
+	gw := gateway.New(db, "duobei-server")
+	broker := NewEventBroker()
+	gw.SetEventBroadcaster(broker.Publish)
 	s := &Server{
 		db:       db,
 		auth:     authSvc,
 		vault:    v,
 		restic:   restic,
 		runner:   runner,
+		gateway:  gw,
+		broker:   broker,
 		agentCfg: agentCfg,
 		webFS:    webFS,
 		mux:      http.NewServeMux(),
 	}
 	s.registerRoutes()
+	s.registerP2Routes()
 	return s
+}
+
+func (s *Server) Gateway() *gateway.Gateway {
+	return s.gateway
+}
+
+func (s *Server) Broker() *EventBroker {
+	return s.broker
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -187,10 +204,15 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 		"vault":         s.vault.Status(),
 		"features": map[string]bool{
 			"localNode":       true,
+			"remoteAgentWss":  true,
 			"repoImport":      true,
 			"sqliteOnline":    true,
 			"maintenanceMode": s.agentCfg.EnableDocker,
 			"flowForm":        true,
+			"flowCanvas":      true,
+			"branchSchedule":  true,
+			"hooks":           true,
+			"sseEvents":       true,
 			"restoreEmptyDir": true,
 		},
 	})
@@ -423,7 +445,11 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rows.Close()
-	items := []store.Node{}
+	type nodeView struct {
+		store.Node
+		Online bool `json:"online"`
+	}
+	items := []nodeView{}
 	for rows.Next() {
 		var n store.Node
 		var caps string
@@ -442,7 +468,8 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 			v := revoked.Int64
 			n.RevokedAt = &v
 		}
-		items = append(items, n)
+		online := n.IsLocal || s.gateway.IsOnline(n.ID)
+		items = append(items, nodeView{Node: n, Online: online})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }

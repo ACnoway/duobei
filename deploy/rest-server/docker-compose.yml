@@ -1,0 +1,18 @@
+# P2 2.03: Storage Node B - Append-only HTTPS rest-server template
+# Source VPS A writes only to its dedicated per-flow sub-repository with --append-only.
+# Maintenance operations run locally on B with separate maintenance credentials.
+services:
+  rest-server:
+    image: restic/rest-server:0.13.0
+    container_name: duobei-rest-server
+    restart: unless-stopped
+    ports:
+      - "8443:8000"
+    environment:
+      # --private-repos isolates each user into /data/<username>/
+      # --append-only blocks source A from deleting or tampering with historical snapshots
+      OPTIONS: "--prometheus --private-repos --append-only --tls --tls-cert /certs/server.crt --tls-key /certs/server.key"
+    volumes:
+      # Put .htpasswd inside /data/.htpasswd (e.g. htpasswd -B -c /srv/duobei-pool/.htpasswd flow_site_a)
+      - /srv/duobei-pool:/data
+      - ./certs:/certs:ro

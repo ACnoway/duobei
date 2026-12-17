@@ -32,10 +32,11 @@ func (s *Server) handlePreviewFlow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"valid":  true,
-		"order":  compiled.Order,
-		"digest": compiled.Digest,
-		"spec":   compiled.Spec,
+		"valid":            true,
+		"order":            compiled.Order,
+		"digest":           compiled.Digest,
+		"spec":             compiled.Spec,
+		"schedulePreviews": buildSchedulePreviews(compiled),
 	})
 }
 

@@ -1,0 +1,68 @@
+# 02　SQLite 模型、事务和演进
+
+[设计目录](README.md) · [可执行核心 DDL](reference/core.sql) · [调度规则](03-scheduler.md)
+
+## 实体和关系
+
+```mermaid
+erDiagram
+    ENDPOINTS ||--o{ REPOSITORIES : hosts
+    FLOWS ||--o{ FLOW_VERSIONS : publishes
+    FLOW_VERSIONS ||--|{ FLOW_STEPS : defines
+    FLOW_STEPS ||--o{ STEP_DEPENDENCIES : requires
+    FLOW_VERSIONS ||--o{ FLOW_RUNS : triggers
+    FLOW_RUNS ||--|{ STEP_RUNS : groups
+    STEP_RUNS ||--o{ ATTEMPTS : retries
+    STEP_RUNS ||--o{ STEP_INPUTS : fixes
+    STEP_RUNS o|--o| BATCHES : captures
+    BATCHES ||--o{ REPLICAS : stored
+    REPOSITORIES ||--o{ REPLICAS : contains
+    REPLICAS ||--o{ CHECKS : verifies
+    BATCHES ||--o{ DELIVERIES : selects
+    REPLICAS ||--o{ STEP_INPUTS : supplies
+```
+
+核心 DDL 面向空库验证。它覆盖主干约束，下面的配套表和业务校验由对应阶段迁移补全。示例使用短 ID，实际由 Server 生成不含路径信息的不透明 ID。内部时间为 UTC Unix 毫秒，接口用带时区的 RFC 3339，容量为字节。每条连接开启外键，写事务短小，工具运行和网络请求都在事务外。
+
+| 概念 | 主键与含义 | 必须避免的混淆 |
+| --- | --- | --- |
+| endpoint / repository | 端点是访问方式。仓库绑定具体物理位置，离线归档目录也有独立绑定 | 同一桶中可有多个仓库。导入别名解析成同一 physical_key。复制出的物理仓库可能具有相同 native_id |
+| flow / version / layout | 版本由 flow_id、rev 唯一确定。步骤 ID 跨版本稳定，位置按独立 layout_rev 更新 | 执行参数改变必须发新版本。移动画布不重新排期，已删除步骤的 ID 不复用 |
+| flow_run / step_run | 一次触发只包含本轮应运行的步骤。同一步骤一次触发对应一个 step_run | 未来一周的任务不占用当前运行。多个输入由 step_inputs 固定 |
+| batch / replica | batch 对应一次采集或导入。replica 对应该批在某一仓库的实际快照或归档清单 | 使用完整快照 ID 或签名清单路径，不能用展示用短 ID 或日期当唯一标识 |
+| delivery | 稳定分支、目标、批次唯一，rev 保存第一次决定交付时的版本 | 选版和交付分开。成功回执有唯一输出。多个尝试不增加副本计数 |
+| attempt / hold / event | 尝试关联设备、租约和单调序号。hold 记录正在操作的物理仓库 | 清理保护可跨周，执行读写锁只覆盖实际操作。未知结果的操作继续持锁 |
+
+### 例子
+
+A 的周一采集产生批次 b1，B 保存快照 sB1。C 的独立仓库记录 sC1，D 读取超时。周二已生成 b2。周三补传时，新 attempt 仍引用第一批 step_inputs 指向的 B 副本。D 校验成功后只写入 b1 对应的 D 副本。查看周二需要 b2 的实际位置，不能按 D 最后上传时间排序取最近一份。
+
+## 数据一致性
+
+| 事务 | 一起提交的写操作 | 提交前的检查 |
+| --- | --- | --- |
+| 发布 | 新版本、步骤、依赖、计划、活动版本指针、审计 | 对比当前版本与 If-Match。规范化后计算摘要。检查拓扑、输入类型、资源归属、路径与目的地变化 |
+| 时间触发 | 插入唯一 trigger_key、运行、选版结果、输入引用、下一触发时间和事件 | 在待执行窗口内重查活动版本。相同触发键已存在即返回已有运行 |
+| 派发 | 创建 attempt、占用所有仓库、写待发事件 | 单写事务检查读写冲突、节点配额、权限版本和设备代次。若任何一项不符则整体回滚 |
+| 结果 | 插入去重事件、更新 seq、保存副本和证据、交付状态、释放锁、生成后继事件 | 对比设备、attempt、epoch 与序号。结果不明不能释放，迟到事件只进入对账 |
+| 清理 | 先标记待清理集合与独占锁。工具结束后另一个事务记录实际结果 | 重新计算保护集合并比对预览摘要。中途崩溃需重新列举仓库，不根据调用已发出推断删除成功 |
+
+SQLite 唯一索引只能阻止两个写锁，读写互斥还要在同一个 `BEGIN IMMEDIATE` 事务内检查所有现有 holds。依赖外键阻止跨版本，任意长度的环由拓扑排序拒绝。副本链需要检查 parent_replica 与当前副本属于同一物理目的地且不成环。仓库 ID、密钥引用和不可变标签不原地改为另一目标。
+
+## 配套表与保留策略
+
+| 阶段 | 建议补充的表和关键字段 | 生命周期 |
+| --- | --- | --- |
+| P1 | sessions(token_hash, user_id, expires_at)、schema_migrations(version, checksum)、request_keys(actor, route, key, body_hash, result_ref) | 会话可撤销。幂等结果不含明文恢复包或口令。迁移记录永久保留 |
+| P1 | repository_aliases(endpoint, locator, repo_id)、credential_versions(id, version, sealed_value, key_version)、maintenance_plans(id, digest, expires_at, actor, state) | 解绑用软删除。旧解密材料保留至无引用且已有独立恢复资料 |
+| P2 | enrollments(token_hash, expires_at, used_at)、device_sessions(node, generation, connection_id)、hook_versions(id, rev, digest, sealed_body)、hook_runs(attempt, phase, state, exit_code) | 注册码单次消费。脚本日志只留脱敏摘要与受限日志引用 |
+| P2 | schedule_windows(step, rev, start, end, state)、protections(replica, reason, ref_id)、delivery_attempts(delivery_key, attempt_id, outcome) | 唯一窗口去重。保护随选版、恢复或补传事务变化，禁止按年龄清空 |
+| P3 | archive_parts(set_id, ordinal, bytes, sha256, remote_path, verified_at)、kit_exports(repo, key_ids, exported_at, actor)、notifications(dedupe_key, state, next_at) | 清单签名在仓库独立保存。分卷断点与同一 set_id 绑定。恢复包只存审计信息 |
+| P4+ | restore_jobs(batch, source, dest, state)、chain_members(chain, version, predecessor)、roles、resource_grants | 恢复临时文件有到期时间，保留依赖不能被日志清理误删。实际多用户界面另定版本 |
+
+## 迁移与回退
+
+1. 启动前校验迁移校验和、版本和空闲空间。只允许一个迁移者，先制作一致性数据库副本并记录对应主密钥版本。
+2. 先扩表、分批回填、检查行数和外键，再切换读写。破坏性删除列延后到已验证回退路径的版本。旧二进制遇到更高 schema 版本应停止写入。
+3. 失败时停止派发，恢复匹配的二进制和数据库副本，再对账外部仓库与 Agent。数据库回退无法撤销已完成的云端操作。
+4. 列表按 (时间, ID) 游标分页，日志按 attempt 分段，定期归档已确认的事件。对账未结束、仍在重试或有审计保留要求的数据先排除。

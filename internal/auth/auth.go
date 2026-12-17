@@ -1,0 +1,307 @@
+package auth
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/crypto/argon2"
+
+	"github.com/ACnoway/duobei/internal/store"
+)
+
+var (
+	ErrAlreadyInitialized = errors.New("admin already initialized")
+	ErrInvalidSetupToken  = errors.New("invalid setup token")
+	ErrInvalidCredentials = errors.New("invalid login or password")
+	ErrUnauthenticated    = errors.New("unauthenticated")
+	ErrForbidden          = errors.New("forbidden")
+)
+
+const SessionTTL = 24 * time.Hour
+
+type Session struct {
+	TokenHash  string
+	UserID     string
+	Login      string
+	CSRFToken  string
+	ExpiresAt  int64
+	LastAuthAt int64
+}
+
+type Service struct {
+	db             *store.DB
+	setupTokenFile string
+
+	mu         sync.RWMutex
+	setupToken string
+}
+
+func NewService(db *store.DB, setupTokenFile string) *Service {
+	return &Service{
+		db:             db,
+		setupTokenFile: setupTokenFile,
+	}
+}
+
+// EnsureSetupToken generates a one-time setup token if no admin user exists yet.
+func (s *Service) EnsureSetupToken(ctx context.Context) (string, bool, error) {
+	initialized, err := s.IsInitialized(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	if initialized {
+		return "", false, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.setupToken != "" {
+		return s.setupToken, true, nil
+	}
+
+	if s.setupTokenFile != "" {
+		if raw, err := os.ReadFile(s.setupTokenFile); err == nil {
+			tok := strings.TrimSpace(string(raw))
+			if len(tok) >= 16 {
+				s.setupToken = tok
+				return tok, true, nil
+			}
+		}
+	}
+
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return "", false, err
+	}
+	tok := hex.EncodeToString(buf)
+	if s.setupTokenFile != "" {
+		_ = os.MkdirAll(filepath.Dir(s.setupTokenFile), 0o700)
+		_ = os.WriteFile(s.setupTokenFile, []byte(tok+"\n"), 0o600)
+	}
+	s.setupToken = tok
+	return tok, true, nil
+}
+
+func (s *Service) IsInitialized(ctx context.Context) (bool, error) {
+	var count int
+	if err := s.db.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&count); err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// SetupAdmin creates the initial single administrator account. Fails with ErrAlreadyInitialized on repeat calls.
+func (s *Service) SetupAdmin(ctx context.Context, setupToken, login, password, requestID string) (*store.User, error) {
+	login = strings.TrimSpace(login)
+	if len(login) < 3 {
+		return nil, errors.New("login must be at least 3 characters")
+	}
+	if len(password) < 8 {
+		return nil, errors.New("password must be at least 8 characters")
+	}
+
+	s.mu.Lock()
+	expected := s.setupToken
+	s.mu.Unlock()
+
+	if expected != "" && subtle.ConstantTimeCompare([]byte(strings.TrimSpace(setupToken)), []byte(expected)) != 1 {
+		_ = s.db.RecordAudit(ctx, "anonymous", "auth.setup", "system", "deny:invalid_setup_token", requestID)
+		return nil, ErrInvalidSetupToken
+	}
+
+	hash, err := HashPassword(password)
+	if err != nil {
+		return nil, err
+	}
+	user := &store.User{
+		ID:           store.NewID("usr"),
+		Login:        login,
+		PasswordHash: hash,
+		Disabled:     false,
+		CreatedAt:    store.NowMillis(),
+	}
+
+	err = s.db.WithTx(ctx, func(tx *sql.Tx) error {
+		var count int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&count); err != nil {
+			return err
+		}
+		if count > 0 {
+			return ErrAlreadyInitialized
+		}
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO users(id, login, password_hash, disabled, created_at) VALUES(?,?,?,0,?)
+		`, user.ID, user.Login, user.PasswordHash, user.CreatedAt)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Clean up setup token file once consumed.
+	s.mu.Lock()
+	s.setupToken = ""
+	s.mu.Unlock()
+	if s.setupTokenFile != "" {
+		_ = os.Remove(s.setupTokenFile)
+	}
+	_ = s.db.RecordAudit(ctx, user.ID, "auth.setup", user.ID, "allow", requestID)
+	return user, nil
+}
+
+// Login verifies credentials and creates a new session. Returns raw session token + Session record.
+func (s *Service) Login(ctx context.Context, login, password, requestID string) (string, *Session, error) {
+	var u store.User
+	var disabled int
+	err := s.db.SQL.QueryRowContext(ctx, `
+		SELECT id, login, password_hash, disabled, created_at FROM users WHERE login=?
+	`, strings.TrimSpace(login)).Scan(&u.ID, &u.Login, &u.PasswordHash, &disabled, &u.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) || disabled != 0 {
+		_ = s.db.RecordAudit(ctx, "anonymous", "auth.login", login, "deny", requestID)
+		return "", nil, ErrInvalidCredentials
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	if !VerifyPassword(password, u.PasswordHash) {
+		_ = s.db.RecordAudit(ctx, u.ID, "auth.login", u.ID, "deny:bad_password", requestID)
+		return "", nil, ErrInvalidCredentials
+	}
+
+	rawToken, err := randomHex(32)
+	if err != nil {
+		return "", nil, err
+	}
+	csrfToken, err := randomHex(24)
+	if err != nil {
+		return "", nil, err
+	}
+	tokenHash := HashToken(rawToken)
+	now := store.NowMillis()
+	expires := now + SessionTTL.Milliseconds()
+
+	_, err = s.db.SQL.ExecContext(ctx, `
+		INSERT INTO sessions(token_hash, user_id, csrf_token, created_at, expires_at, last_auth_at)
+		VALUES(?,?,?,?,?,?)
+	`, tokenHash, u.ID, csrfToken, now, expires, now)
+	if err != nil {
+		return "", nil, err
+	}
+	_ = s.db.RecordAudit(ctx, u.ID, "auth.login", u.ID, "allow", requestID)
+	return rawToken, &Session{
+		TokenHash:  tokenHash,
+		UserID:     u.ID,
+		Login:      u.Login,
+		CSRFToken:  csrfToken,
+		ExpiresAt:  expires,
+		LastAuthAt: now,
+	}, nil
+}
+
+// Authenticate validates a raw session token.
+func (s *Service) Authenticate(ctx context.Context, rawToken string) (*Session, error) {
+	if rawToken == "" {
+		return nil, ErrUnauthenticated
+	}
+	hash := HashToken(rawToken)
+	var sess Session
+	var revoked sql.NullInt64
+	var disabled int
+	err := s.db.SQL.QueryRowContext(ctx, `
+		SELECT s.token_hash, s.user_id, u.login, s.csrf_token, s.expires_at, s.last_auth_at, s.revoked_at, u.disabled
+		FROM sessions s
+		JOIN users u ON u.id = s.user_id
+		WHERE s.token_hash = ?
+	`, hash).Scan(&sess.TokenHash, &sess.UserID, &sess.Login, &sess.CSRFToken, &sess.ExpiresAt, &sess.LastAuthAt, &revoked, &disabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrUnauthenticated
+	}
+	if err != nil {
+		return nil, err
+	}
+	if revoked.Valid || disabled != 0 || sess.ExpiresAt < store.NowMillis() {
+		return nil, ErrUnauthenticated
+	}
+	return &sess, nil
+}
+
+// Logout revokes the current session.
+func (s *Service) Logout(ctx context.Context, tokenHash, userID, requestID string) error {
+	_, err := s.db.SQL.ExecContext(ctx, `UPDATE sessions SET revoked_at=? WHERE token_hash=?`, store.NowMillis(), tokenHash)
+	_ = s.db.RecordAudit(ctx, userID, "auth.logout", userID, "allow", requestID)
+	return err
+}
+
+// AuthorizeResource verifies ownership (extensible to RBAC/resource_grants in future phases) and records denials.
+func (s *Service) AuthorizeResource(ctx context.Context, actorID, action, resourceID, ownerID, requestID string) error {
+	if actorID == "" || ownerID == "" || actorID != ownerID {
+		_ = s.db.RecordAudit(ctx, actorID, action, resourceID, "deny:unauthorized", requestID)
+		return ErrForbidden
+	}
+	return nil
+}
+
+func HashPassword(password string) (string, error) {
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
+	}
+	const (
+		t   = uint32(3)
+		mem = uint32(64 * 1024)
+		p   = uint8(4)
+	)
+	hash := argon2.IDKey([]byte(password), salt, t, mem, p, 32)
+	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
+		argon2.Version, mem, t, p,
+		base64.RawStdEncoding.EncodeToString(salt),
+		base64.RawStdEncoding.EncodeToString(hash),
+	), nil
+}
+
+func VerifyPassword(password, encoded string) bool {
+	parts := strings.Split(encoded, "$")
+	if len(parts) != 6 || parts[1] != "argon2id" {
+		return false
+	}
+	var mem, t uint32
+	var p uint8
+	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &mem, &t, &p); err != nil {
+		return false
+	}
+	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
+	if err != nil {
+		return false
+	}
+	expected, err := base64.RawStdEncoding.DecodeString(parts[5])
+	if err != nil {
+		return false
+	}
+	computed := argon2.IDKey([]byte(password), salt, t, mem, p, uint32(len(expected)))
+	return subtle.ConstantTimeCompare(computed, expected) == 1
+}
+
+func HashToken(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+func randomHex(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}

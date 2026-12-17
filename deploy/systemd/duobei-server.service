@@ -1,0 +1,26 @@
+[Unit]
+Description=Duobei Backup Control Plane Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=duobei
+Group=duobei
+EnvironmentFile=-/etc/duobei/server.env
+ExecStart=/usr/local/bin/duobei server \
+  --listen=${DUOBEI_LISTEN:-127.0.0.1:8090} \
+  --data-dir=/var/lib/duobei/server \
+  --key-file=/etc/duobei/master.key \
+  --agent-dir=/var/lib/duobei/agent \
+  --work-dir=/var/lib/duobei/agent/work \
+  --allowed-sources=${DUOBEI_ALLOWED_SOURCES:-/srv,/var/www} \
+  --allowed-repos=${DUOBEI_ALLOWED_REPOS:-/var/lib/duobei/repos} \
+  --allowed-restores=${DUOBEI_ALLOWED_RESTORES:-/var/lib/duobei/restores}
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

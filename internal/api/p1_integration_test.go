@@ -1,0 +1,314 @@
+package api_test
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/ACnoway/duobei/internal/agent"
+	"github.com/ACnoway/duobei/internal/api"
+	"github.com/ACnoway/duobei/internal/auth"
+	"github.com/ACnoway/duobei/internal/engine"
+	"github.com/ACnoway/duobei/internal/scheduler"
+	"github.com/ACnoway/duobei/internal/store"
+	"github.com/ACnoway/duobei/internal/vault"
+)
+
+func TestP1EndToEndBackupAndReadOnlyImport(t *testing.T) {
+	if _, err := exec.LookPath("restic"); err != nil {
+		t.Skip("restic not installed in this environment")
+	}
+
+	ctx := context.Background()
+	root := t.TempDir()
+	srcDir := filepath.Join(root, "sources", "site")
+	repoRoot := filepath.Join(root, "repos")
+	restoreRoot := filepath.Join(root, "restores")
+	workDir := filepath.Join(root, "work")
+	_ = os.MkdirAll(filepath.Join(srcDir, "uploads", "文档"), 0o755)
+	_ = os.MkdirAll(repoRoot, 0o755)
+	_ = os.MkdirAll(restoreRoot, 0o755)
+	_ = os.MkdirAll(workDir, 0o755)
+
+	// Prepare SQLite WAL DB + Chinese filename fixture
+	dbPath := filepath.Join(srcDir, "app.db")
+	siteDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open fixture sqlite: %v", err)
+	}
+	_, _ = siteDB.Exec(`PRAGMA journal_mode=WAL; CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes VALUES(1, 'hello-duobei-p1');`)
+	_ = os.WriteFile(filepath.Join(srcDir, "uploads", "文档", "说明.txt"), []byte("中文备份测试\n"), 0o644)
+
+	// Initialize external legacy Restic repo before starting panel
+	legacyRepo := filepath.Join(repoRoot, "legacy-repo")
+	_ = os.MkdirAll(legacyRepo, 0o755)
+	runRestic := func(args ...string) {
+		cmd := exec.Command("restic", args...)
+		cmd.Env = append(os.Environ(), "RESTIC_REPOSITORY="+legacyRepo, "RESTIC_PASSWORD=legacy-pass-123", "RESTIC_CACHE_DIR="+filepath.Join(workDir, "legacy-cache"))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("restic %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runRestic("init")
+	legacySrc := filepath.Join(root, "legacy-src")
+	_ = os.MkdirAll(legacySrc, 0o755)
+	_ = os.WriteFile(filepath.Join(legacySrc, "old.txt"), []byte("legacy-v1"), 0o644)
+	runRestic("backup", legacySrc)
+
+	// Boot panel dependencies
+	db, err := store.Open(ctx, filepath.Join(root, "server.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer db.Close()
+
+	v := vault.New(db, filepath.Join(root, "keys", "master.key"))
+	authSvc := auth.NewService(db, filepath.Join(root, "setup.token"))
+	setupTok, _, err := authSvc.EnsureSetupToken(ctx)
+	if err != nil {
+		t.Fatalf("EnsureSetupToken: %v", err)
+	}
+
+	agentCfg := agent.Config{
+		StateDir:        filepath.Join(root, "agent"),
+		WorkDir:         workDir,
+		AllowedSources:  []string{filepath.Join(root, "sources")},
+		AllowedRepos:    []string{repoRoot},
+		AllowedRestores: []string{restoreRoot},
+	}
+	resticEng := engine.NewResticEngine()
+	runner := scheduler.NewRunner(db, v, resticEng, agentCfg)
+	srv := api.NewServer(db, authSvc, v, resticEng, runner, agentCfg, nil)
+
+	var cookie *http.Cookie
+	var csrf string
+	doReq := func(method, path string, body any, headers map[string]string) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		req.Header.Set("Content-Type", "application/json")
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		if csrf != "" {
+			req.Header.Set("X-CSRF-Token", csrf)
+		}
+		for k, val := range headers {
+			req.Header.Set(k, val)
+		}
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// 1. Setup admin (and reject second setup)
+	rr := doReq("POST", "/api/v1/setup", map[string]any{
+		"setupToken": setupTok,
+		"login":      "admin",
+		"password":   "AdminPass123!",
+		"vaultMode":  "auto",
+	}, nil)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("setup failed: %d %s", rr.Code, rr.Body.String())
+	}
+	for _, c := range rr.Result().Cookies() {
+		if c.Name == "duobei_session" {
+			cookie = c
+		}
+	}
+	var setupResp map[string]any
+	_ = json.Unmarshal(rr.Body.Bytes(), &setupResp)
+	csrf, _ = setupResp["csrfToken"].(string)
+
+	rr2 := doReq("POST", "/api/v1/setup", map[string]any{"setupToken": setupTok, "login": "admin2", "password": "AdminPass123!"}, nil)
+	if rr2.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on second setup, got %d", rr2.Code)
+	}
+
+	// 2. Enable local node twice (must be idempotent)
+	rrNode1 := doReq("POST", "/api/v1/nodes/local", nil, nil)
+	if rrNode1.Code != http.StatusCreated {
+		t.Fatalf("enable local node failed: %d %s", rrNode1.Code, rrNode1.Body.String())
+	}
+	var node1 store.Node
+	_ = json.Unmarshal(rrNode1.Body.Bytes(), &node1)
+
+	rrNode2 := doReq("POST", "/api/v1/nodes/local", nil, nil)
+	if rrNode2.Code != http.StatusOK {
+		t.Fatalf("second enable local node failed: %d %s", rrNode2.Code, rrNode2.Body.String())
+	}
+	var node2 store.Node
+	_ = json.Unmarshal(rrNode2.Body.Bytes(), &node2)
+	if node1.ID != node2.ID {
+		t.Fatalf("expected idempotent node ID, got %s vs %s", node1.ID, node2.ID)
+	}
+
+	// 3. Import legacy repo strictly read-only
+	rrImp := doReq("POST", "/api/v1/repositories/imports", map[string]any{
+		"name":     "Legacy Repo",
+		"locator":  legacyRepo,
+		"password": "legacy-pass-123",
+	}, map[string]string{"Idempotency-Key": "imp-1"})
+	if rrImp.Code != http.StatusCreated {
+		t.Fatalf("import legacy repo failed: %d %s", rrImp.Code, rrImp.Body.String())
+	}
+	var impResp struct {
+		Repository        store.Repository `json:"repository"`
+		ImportedSnapshots int              `json:"importedSnapshots"`
+	}
+	_ = json.Unmarshal(rrImp.Body.Bytes(), &impResp)
+	if impResp.Repository.CanWrite || impResp.Repository.CanMaintain || impResp.ImportedSnapshots != 1 {
+		t.Fatalf("unexpected import result: %+v", impResp)
+	}
+
+	// 4. Create managed repo
+	managedRepoPath := filepath.Join(repoRoot, "managed-repo")
+	rrNew := doReq("POST", "/api/v1/repositories", map[string]any{
+		"name":     "Managed Repo",
+		"locator":  managedRepoPath,
+		"password": "managed-pass-123",
+	}, nil)
+	if rrNew.Code != http.StatusCreated {
+		t.Fatalf("create managed repo failed: %d %s", rrNew.Code, rrNew.Body.String())
+	}
+	var managedRepo store.Repository
+	_ = json.Unmarshal(rrNew.Body.Bytes(), &managedRepo)
+
+	// 5. Create flow with SQLite online capture & trigger manual run
+	rrFlow := doReq("POST", "/api/v1/flows", map[string]any{
+		"name": "Website Backup",
+		"steps": []map[string]any{
+			{
+				"id":       "capture",
+				"op":       "capture",
+				"runnerId": node1.ID,
+				"targetId": managedRepo.ID,
+				"config": map[string]any{
+					"paths":       []string{srcDir},
+					"sqlite":      []string{dbPath},
+					"consistency": "online",
+				},
+			},
+		},
+	}, nil)
+	if rrFlow.Code != http.StatusCreated {
+		t.Fatalf("create flow failed: %d %s", rrFlow.Code, rrFlow.Body.String())
+	}
+	var flowResp struct {
+		Flow store.Flow `json:"flow"`
+	}
+	_ = json.Unmarshal(rrFlow.Body.Bytes(), &flowResp)
+
+	rrRun := doReq("POST", "/api/v1/flows/"+flowResp.Flow.ID+"/runs", map[string]any{}, map[string]string{"Idempotency-Key": "run-1"})
+	if rrRun.Code != http.StatusAccepted {
+		t.Fatalf("trigger run failed: %d %s", rrRun.Code, rrRun.Body.String())
+	}
+	var runResp struct {
+		JobID string `json:"jobId"`
+		RunID string `json:"runId"`
+	}
+	_ = json.Unmarshal(rrRun.Body.Bytes(), &runResp)
+
+	// Wait for async backup job
+	waitJob := func(jobID string) store.Job {
+		deadline := time.Now().Add(30 * time.Second)
+		for time.Now().Before(deadline) {
+			rj := doReq("GET", "/api/v1/jobs/"+jobID, nil, nil)
+			var j store.Job
+			_ = json.Unmarshal(rj.Body.Bytes(), &j)
+			if j.State == "succeeded" || j.State == "failed" {
+				return j
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		t.Fatalf("job %s timed out", jobID)
+		return store.Job{}
+	}
+	job := waitJob(runResp.JobID)
+	if job.State != "succeeded" {
+		t.Fatalf("backup job failed: %+v err=%s", job.State, string(job.ErrorJSON))
+	}
+	_ = siteDB.Close()
+
+	// 6. List snapshots and restore to empty directory; also verify non-empty directory is rejected (409)
+	rrSnaps := doReq("GET", "/api/v1/repositories/"+managedRepo.ID+"/snapshots", nil, nil)
+	var snapList struct {
+		Items []store.Replica `json:"items"`
+	}
+	_ = json.Unmarshal(rrSnaps.Body.Bytes(), &snapList)
+	if len(snapList.Items) != 1 {
+		t.Fatalf("expected 1 snapshot replica, got %d", len(snapList.Items))
+	}
+
+	nonEmpty := filepath.Join(restoreRoot, "non-empty")
+	_ = os.MkdirAll(nonEmpty, 0o755)
+	_ = os.WriteFile(filepath.Join(nonEmpty, "keep.txt"), []byte("do-not-overwrite"), 0o644)
+	rrConflict := doReq("POST", "/api/v1/restores", map[string]any{
+		"repoId":     managedRepo.ID,
+		"snapshotId": snapList.Items[0].Locator,
+		"targetDir":  nonEmpty,
+	}, nil)
+	if rrConflict.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for non-empty restore dir, got %d %s", rrConflict.Code, rrConflict.Body.String())
+	}
+
+	emptyRestore := filepath.Join(restoreRoot, "restored-v1")
+	rrRest := doReq("POST", "/api/v1/restores", map[string]any{
+		"repoId":     managedRepo.ID,
+		"snapshotId": snapList.Items[0].Locator,
+		"targetDir":  emptyRestore,
+	}, nil)
+	if rrRest.Code != http.StatusAccepted {
+		t.Fatalf("start restore failed: %d %s", rrRest.Code, rrRest.Body.String())
+	}
+	var restResp struct {
+		JobID string `json:"jobId"`
+	}
+	_ = json.Unmarshal(rrRest.Body.Bytes(), &restResp)
+	rJob := waitJob(restResp.JobID)
+	if rJob.State != "succeeded" {
+		t.Fatalf("restore job failed: %s", string(rJob.ErrorJSON))
+	}
+
+	// Verify restored SQLite DB integrity & Chinese file
+	var foundDB, foundCN bool
+	_ = filepath.Walk(emptyRestore, func(p string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return nil
+		}
+		if filepath.Base(p) == "app.db" {
+			foundDB = true
+			rdb, err := sql.Open("sqlite", p+"?mode=ro")
+			if err != nil {
+				t.Fatalf("open restored db: %v", err)
+			}
+			defer rdb.Close()
+			var ok, body string
+			if err := rdb.QueryRow(`PRAGMA integrity_check`).Scan(&ok); err != nil || ok != "ok" {
+				t.Fatalf("restored sqlite integrity check failed: %s %v", ok, err)
+			}
+			if err := rdb.QueryRow(`SELECT body FROM notes WHERE id=1`).Scan(&body); err != nil || body != "hello-duobei-p1" {
+				t.Fatalf("restored sqlite content mismatch: %q %v", body, err)
+			}
+		}
+		if filepath.Base(p) == "说明.txt" {
+			foundCN = true
+		}
+		return nil
+	})
+	if !foundDB || !foundCN {
+		t.Fatalf("restored artifacts missing: foundDB=%v foundCN=%v", foundDB, foundCN)
+	}
+}

@@ -1,0 +1,23 @@
+[Unit]
+Description=Duobei Local/Node Backup Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=duobei-agent
+Group=duobei-agent
+EnvironmentFile=-/etc/duobei/agent.env
+ExecStart=/usr/local/bin/duobei agent \
+  --state-dir=/var/lib/duobei/agent \
+  --work-dir=/var/lib/duobei/agent/work \
+  --allowed-sources=${DUOBEI_ALLOWED_SOURCES:-/srv,/var/www} \
+  --allowed-repos=${DUOBEI_ALLOWED_REPOS:-/var/lib/duobei/repos} \
+  --allowed-restores=${DUOBEI_ALLOWED_RESTORES:-/var/lib/duobei/restores}
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

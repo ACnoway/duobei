@@ -1,0 +1,43 @@
+services:
+  duobei:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: duobei-server
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8090:8090"
+    environment:
+      DUOBEI_LISTEN: ":8090"
+      DUOBEI_DATA_DIR: "/var/lib/duobei/server"
+      # Master key loaded from Docker Secret (separated from SQLite volume)
+      DUOBEI_KEY_FILE: "/run/secrets/duobei_master_key"
+      DUOBEI_AGENT_DIR: "/var/lib/duobei/agent"
+      DUOBEI_WORK_DIR: "/var/lib/duobei/agent/work"
+      # Explicit container-visible path whitelists
+      DUOBEI_ALLOWED_SOURCES: "/mnt/sources"
+      DUOBEI_ALLOWED_REPOS: "/var/lib/duobei/repos"
+      DUOBEI_ALLOWED_RESTORES: "/var/lib/duobei/restores"
+      # Docker maintenance stop/start is disabled unless docker.sock is explicitly mounted
+      DUOBEI_ENABLE_DOCKER: "false"
+      DUOBEI_ENABLE_SCRIPTS: "false"
+    secrets:
+      - duobei_master_key
+    volumes:
+      - duobei_server_data:/var/lib/duobei/server
+      - duobei_agent_data:/var/lib/duobei/agent
+      - duobei_repos:/var/lib/duobei/repos
+      - duobei_restores:/var/lib/duobei/restores
+      # Explicitly mount host source directories read-only when only reading files:
+      # - /srv/my-site:/mnt/sources/my-site:ro
+
+secrets:
+  # Create a 64-char hex key before starting: openssl rand -hex 32 > ./master.key && chmod 600 ./master.key
+  duobei_master_key:
+    file: ./master.key
+
+volumes:
+  duobei_server_data:
+  duobei_agent_data:
+  duobei_repos:
+  duobei_restores:

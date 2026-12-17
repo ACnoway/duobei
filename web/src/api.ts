@@ -1,0 +1,166 @@
+export interface VaultStatus {
+  initialized: boolean;
+  mode: 'auto' | 'manual';
+  locked: boolean;
+  keyId?: string;
+  activeKeyVersion: number;
+  reason?: string;
+}
+
+export interface SystemInfo {
+  version: { version: string; commit: string; goVersion: string; os: string; arch: string };
+  initialized: boolean;
+  schemaVersion: number;
+  vault: VaultStatus;
+  features: Record<string, boolean>;
+}
+
+export interface NodeItem {
+  id: string;
+  name: string;
+  generation: number;
+  address?: string;
+  seenAt?: number;
+  isLocal: boolean;
+  capabilities: {
+    roles: string[];
+    os: string;
+    arch: string;
+    tools: Record<string, { available: boolean; version?: string; path?: string }>;
+    allowedSources: string[];
+    allowedRepos: string[];
+    allowedRestores: string[];
+    dockerEnabled: boolean;
+    dockerAvailable: boolean;
+    scriptsEnabled: boolean;
+    watchdogReady: boolean;
+  };
+}
+
+export interface RepoItem {
+  id: string;
+  endpointId: string;
+  name: string;
+  locator: string;
+  physicalKey: string;
+  nativeId?: string;
+  origin: 'managed' | 'imported';
+  canWrite: boolean;
+  canMaintain: boolean;
+  grantRev: number;
+  createdAt: number;
+}
+
+export interface SnapshotReplica {
+  id: string;
+  batchId: string;
+  repoId: string;
+  format: string;
+  locator: string;
+  state: string;
+  capturedAt: number;
+  complete: boolean;
+  provenance: string;
+  meta?: {
+    shortId?: string;
+    hostname?: string;
+    paths?: string[];
+    tags?: string[];
+    filesNew?: number;
+    dataAddedBytes?: number;
+  };
+}
+
+export interface FlowItem {
+  id: string;
+  name: string;
+  enabled: boolean;
+  activeRev: number;
+  steps: Array<{
+    id: string;
+    op: string;
+    runnerId: string;
+    targetId?: string;
+    config: {
+      paths?: string[];
+      excludes?: string[];
+      sqlite?: string[];
+      consistency?: string;
+    };
+  }>;
+}
+
+export interface RunItem {
+  id: string;
+  flowId: string;
+  flowName: string;
+  flowRev: number;
+  triggerKey: string;
+  state: string;
+  startedAt: number;
+  finishedAt?: number;
+}
+
+export interface JobItem {
+  id: string;
+  kind: string;
+  state: string;
+  refId?: string;
+  result?: any;
+  error?: { code?: string; message?: string };
+}
+
+export interface AuditItem {
+  seq: number;
+  actor: string;
+  action: string;
+  resource: string;
+  decision: string;
+  requestId: string;
+  at: number;
+}
+
+let csrfToken = '';
+
+export function setCsrfToken(token: string) {
+  csrfToken = token || '';
+}
+
+export function newIdempotencyKey(): string {
+  return 'idem_' + Math.random().toString(36).slice(2) + '_' + Date.now();
+}
+
+export async function apiFetch<T = any>(
+  path: string,
+  options: { method?: string; body?: any; idempotencyKey?: string } = {}
+): Promise<T> {
+  const method = options.method || 'GET';
+  const headers: Record<string, string> = {};
+  if (options.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (method !== 'GET' && method !== 'HEAD' && csrfToken) {
+    headers['X-CSRF-Token'] = csrfToken;
+  }
+  if (options.idempotencyKey) {
+    headers['Idempotency-Key'] = options.idempotencyKey;
+  }
+
+  const res = await fetch('/api/v1' + path, {
+    method,
+    headers,
+    credentials: 'same-origin',
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = data?.message || `HTTP ${res.status}`;
+    const err = new Error(msg) as Error & { code?: string; status?: number; field?: string };
+    err.code = data?.code;
+    err.status = res.status;
+    err.field = data?.field;
+    throw err;
+  }
+  return data as T;
+}

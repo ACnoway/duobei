@@ -1,0 +1,123 @@
+{
+  "schema": 1,
+  "name": "网站与附件",
+  "defaults": {
+    "timezone": "Asia/Shanghai",
+    "missed": "merge",
+    "retries": 3
+  },
+  "steps": [
+    {
+      "id": "capture",
+      "op": "capture",
+      "runnerId": "A",
+      "targetId": "repoB",
+      "requires": [],
+      "config": {
+        "paths": [
+          "/srv/site"
+        ],
+        "sqlite": [
+          "/srv/site/data/app.db"
+        ],
+        "consistency": "online"
+      },
+      "schedule": {
+        "trigger": "interval",
+        "seconds": 21600,
+        "anchor": "2026-12-14T00:00:00+08:00"
+      }
+    },
+    {
+      "id": "daily",
+      "op": "replicate",
+      "runnerId": "B",
+      "sourceId": "repoB",
+      "targetId": "repoC",
+      "requires": [
+        "capture"
+      ],
+      "config": {
+        "mode": "online",
+        "obligation": "every"
+      },
+      "schedule": {
+        "trigger": "cron",
+        "expr": "0 1 * * *",
+        "selectionWindow": "previous_day",
+        "select": "all"
+      }
+    },
+    {
+      "id": "weekly",
+      "op": "replicate",
+      "runnerId": "B",
+      "sourceId": "repoB",
+      "targetId": "repoD",
+      "requires": [
+        "capture"
+      ],
+      "config": {
+        "mode": "archive",
+        "format": "tar_zst_age",
+        "recipientRef": "key2",
+        "obligation": "selected"
+      },
+      "schedule": {
+        "trigger": "cron",
+        "expr": "0 3 * * 0",
+        "selectionWindow": "previous_seven_days",
+        "select": "latest_in_window"
+      }
+    },
+    {
+      "id": "verify_daily",
+      "op": "verify",
+      "runnerId": "B",
+      "sourceId": "repoC",
+      "requires": [
+        "daily"
+      ],
+      "config": {
+        "level": "readback"
+      },
+      "schedule": {
+        "trigger": "on_success"
+      }
+    },
+    {
+      "id": "verify_weekly",
+      "op": "verify",
+      "runnerId": "B",
+      "sourceId": "repoD",
+      "requires": [
+        "weekly"
+      ],
+      "config": {
+        "level": "readback"
+      },
+      "schedule": {
+        "trigger": "on_success"
+      }
+    },
+    {
+      "id": "review",
+      "op": "evict",
+      "runnerId": "B",
+      "sourceId": "repoB",
+      "requires": [
+        "verify_daily",
+        "verify_weekly"
+      ],
+      "config": {
+        "policy": "all_required",
+        "previewOnly": true
+      },
+      "schedule": {
+        "trigger": "cron",
+        "expr": "0 5 * * *",
+        "select": "all"
+      }
+    }
+  ]
+}

@@ -3,6 +3,7 @@ package archive
 import (
 	"archive/tar"
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -35,10 +36,10 @@ const (
 )
 
 var (
-	ErrPlaintextNotAllowed = errors.New("plaintext tar_zst format requires explicit opt-in")
-	ErrSignatureInvalid    = errors.New("archive manifest Ed25519 signature verification failed")
+	ErrPlaintextNotAllowed  = errors.New("plaintext tar_zst format requires explicit opt-in")
+	ErrSignatureInvalid     = errors.New("archive manifest Ed25519 signature verification failed")
 	ErrPartMissingOrCorrupt = errors.New("archive part is missing or failed SHA-256 verification")
-	ErrUnsafeArchivePath   = errors.New("archive contains unsafe path or symlink escape")
+	ErrUnsafeArchivePath    = errors.New("archive contains unsafe path or symlink escape")
 )
 
 type PartMeta struct {
@@ -263,47 +264,53 @@ func BuildSignedArchiveSet(ctx context.Context, resticEng *engine.ResticEngine, 
 	}, nil
 }
 
-// SyncPartsResumable copies ONLY missing or SHA-256-mismatched parts for the SAME setId to dstSetDir,
-// verifies every part on readback, and writes manifest.json + manifest.sig LAST as completion marker.
-func SyncPartsResumable(srcSetDir, dstSetDir string) (*SyncResult, error) {
+// SyncPartsResumable authenticates the source with an independently trusted key,
+// copies only missing or corrupt parts, then publishes the signed manifest last.
+func SyncPartsResumable(srcSetDir, dstSetDir string, trustedPubKey ed25519.PublicKey) (*SyncResult, error) {
+	src, err := os.OpenRoot(srcSetDir)
+	if err != nil {
+		return nil, err
+	}
+	defer src.Close()
+	var m Manifest
+	rawManifest, rawSig, err := readSignedManifest(src, trustedPubKey, &m)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateParts(m.Parts); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dstSetDir, 0o750); err != nil {
 		return nil, err
 	}
-	rawManifest, err := os.ReadFile(filepath.Join(srcSetDir, "manifest.json"))
+	dst, err := os.OpenRoot(dstSetDir)
 	if err != nil {
 		return nil, err
 	}
-	rawSig, err := os.ReadFile(filepath.Join(srcSetDir, "manifest.sig"))
-	if err != nil {
-		return nil, err
-	}
-	var m Manifest
-	if err := json.Unmarshal(rawManifest, &m); err != nil {
-		return nil, err
-	}
+	defer dst.Close()
 
 	res := &SyncResult{TotalParts: len(m.Parts)}
 	for _, p := range m.Parts {
-		dstPart := filepath.Join(dstSetDir, p.Name)
-		if ok, _ := verifyFileHash(dstPart, p.Bytes, p.SHA256); ok {
+		if ok, err := verifyFileHash(dst, p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		} else if ok {
 			res.SkippedParts++
 			continue
 		}
-		srcPart := filepath.Join(srcSetDir, p.Name)
-		if err := copyFile(srcPart, dstPart); err != nil {
+		if err := copyPart(src, dst, p); err != nil {
 			return nil, fmt.Errorf("upload part %s: %w", p.Name, err)
 		}
-		if ok, _ := verifyFileHash(dstPart, p.Bytes, p.SHA256); !ok {
+		if ok, _ := verifyFileHash(dst, p); !ok {
 			return nil, fmt.Errorf("%w: readback mismatch on %s", ErrPartMissingOrCorrupt, p.Name)
 		}
 		res.UploadedParts++
 	}
 
 	// Write manifest and signature LAST after all parts pass readback verification.
-	if err := os.WriteFile(filepath.Join(dstSetDir, "manifest.json"), rawManifest, 0o640); err != nil {
+	if err := replaceRegularFile(dst, "manifest.json", bytes.NewReader(rawManifest)); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(dstSetDir, "manifest.sig"), rawSig, 0o640); err != nil {
+	if err := replaceRegularFile(dst, "manifest.sig", bytes.NewReader(rawSig)); err != nil {
 		return nil, err
 	}
 	return res, nil
@@ -320,59 +327,27 @@ func VerifyAndRestoreArchive(ctx context.Context, resticEng *engine.ResticEngine
 		return nil, err
 	}
 
-	manifestPath := filepath.Join(spec.SetDir, "manifest.json")
-	sigPath := filepath.Join(spec.SetDir, "manifest.sig")
-
-	st, err := os.Stat(manifestPath)
-	if err != nil {
-		return nil, fmt.Errorf("manifest missing: %w", err)
-	}
-	if st.Size() > maxManifestBytes {
-		return nil, errors.New("manifest exceeds size limit")
-	}
-	manifestBytes, err := os.ReadFile(manifestPath)
+	set, err := os.OpenRoot(spec.SetDir)
 	if err != nil {
 		return nil, err
 	}
-	sigRaw, err := os.ReadFile(sigPath)
-	if err != nil {
-		return nil, fmt.Errorf("manifest signature missing: %w", err)
-	}
-	sigBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(sigRaw)))
-	if err != nil || len(sigBytes) != ed25519.SignatureSize {
-		return nil, ErrSignatureInvalid
-	}
-	if !ed25519.Verify(spec.TrustedPublicKey, manifestBytes, sigBytes) {
-		return nil, ErrSignatureInvalid
-	}
-
+	defer set.Close()
 	var m Manifest
-	if err := json.Unmarshal(manifestBytes, &m); err != nil {
-		return nil, fmt.Errorf("parse manifest: %w", err)
+	if _, _, err := readSignedManifest(set, spec.TrustedPublicKey, &m); err != nil {
+		return nil, err
 	}
-	if len(m.Parts) == 0 || len(m.Parts) > maxPartCount {
-		return nil, errors.New("invalid archive part count")
+	if err := validateParts(m.Parts); err != nil {
+		return nil, err
 	}
-
-	// Verify sequential ordinals, safe single-segment filenames, and exact byte size + SHA-256 for every part.
-	partPaths := make([]string, len(m.Parts))
-	for i, p := range m.Parts {
-		if p.Index != i+1 {
-			return nil, fmt.Errorf("%w: non-sequential part index %d (expected %d)", ErrPartMissingOrCorrupt, p.Index, i+1)
-		}
-		if p.Name == "" || strings.ContainsAny(p.Name, `/\`) || p.Name == "." || p.Name == ".." {
-			return nil, fmt.Errorf("%w: invalid part filename %q", ErrUnsafeArchivePath, p.Name)
-		}
-		full := filepath.Join(spec.SetDir, p.Name)
-		ok, err := verifyFileHash(full, p.Bytes, p.SHA256)
+	for _, p := range m.Parts {
+		ok, err := verifyFileHash(set, p)
 		if err != nil || !ok {
 			return nil, fmt.Errorf("%w: %s", ErrPartMissingOrCorrupt, p.Name)
 		}
-		partPaths[i] = full
 	}
 
 	// Open ordered multi-part reader
-	pr := &multiPartReader{paths: partPaths}
+	pr := &multiPartReader{root: set, parts: m.Parts}
 	defer pr.Close()
 
 	if err := os.MkdirAll(spec.TargetDir, 0o750); err != nil {
@@ -538,7 +513,8 @@ func (ps *partSplitter) Close() error {
 }
 
 type multiPartReader struct {
-	paths []string
+	root  *os.Root
+	parts []PartMeta
 	idx   int
 	cur   *os.File
 }
@@ -546,10 +522,10 @@ type multiPartReader struct {
 func (m *multiPartReader) Read(p []byte) (int, error) {
 	for {
 		if m.cur == nil {
-			if m.idx >= len(m.paths) {
+			if m.idx >= len(m.parts) {
 				return 0, io.EOF
 			}
-			f, err := os.Open(m.paths[m.idx])
+			f, err := openRegularFile(m.root, m.parts[m.idx].Name)
 			if err != nil {
 				return 0, err
 			}
@@ -637,34 +613,36 @@ func writeDeterministicTar(rootDir string, w io.Writer) error {
 
 func safeExtractTar(r io.Reader, targetDir string) error {
 	tr := tar.NewReader(bufio.NewReader(r))
-	canonTarget, err := agent.CanonicalPath(targetDir)
+	root, err := os.OpenRoot(targetDir)
 	if err != nil {
 		return err
 	}
+	defer root.Close()
+	type link struct{ name, target string }
+	var links []link
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
-			return nil
+			break
+		}
+		if errors.Is(err, tar.ErrInsecurePath) {
+			return fmt.Errorf("%w: %v", ErrUnsafeArchivePath, err)
 		}
 		if err != nil {
 			return err
 		}
+		if !filepath.IsLocal(hdr.Name) || strings.ContainsAny(hdr.Name, `\:`) {
+			return fmt.Errorf("%w: %s", ErrUnsafeArchivePath, hdr.Name)
+		}
 		name := filepath.Clean(filepath.FromSlash(hdr.Name))
-		if filepath.IsAbs(name) || strings.HasPrefix(name, "..") {
-			return fmt.Errorf("%w: %s", ErrUnsafeArchivePath, hdr.Name)
-		}
-		dest := filepath.Join(canonTarget, name)
-		if !agent.IsWithin(dest, canonTarget) {
-			return fmt.Errorf("%w: %s", ErrUnsafeArchivePath, hdr.Name)
-		}
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(dest, 0o750); err != nil {
+			if err := mkdirArchiveDir(root, name); err != nil {
 				return err
 			}
 		case tar.TypeReg, tar.TypeRegA:
-			if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
+			if err := mkdirArchiveDir(root, filepath.Dir(name)); err != nil {
 				return err
 			}
 			// Strip execute bits by default per docs/05-engines.md safety rule
@@ -672,7 +650,10 @@ func safeExtractTar(r io.Reader, targetDir string) error {
 			if mode == 0 {
 				mode = 0o640
 			}
-			f, err := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+			f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+			if errors.Is(err, os.ErrExist) {
+				return fmt.Errorf("%w: conflicting entry %s", ErrUnsafeArchivePath, name)
+			}
 			if err != nil {
 				return err
 			}
@@ -685,53 +666,120 @@ func safeExtractTar(r io.Reader, targetDir string) error {
 				return closeErr
 			}
 		case tar.TypeSymlink:
-			linkTarget := hdr.Linkname
-			if filepath.IsAbs(linkTarget) {
-				return fmt.Errorf("%w: absolute symlink %s -> %s", ErrUnsafeArchivePath, hdr.Name, linkTarget)
-			}
-			resolved := filepath.Clean(filepath.Join(filepath.Dir(dest), linkTarget))
-			if !agent.IsWithin(resolved, canonTarget) {
-				return fmt.Errorf("%w: symlink escape %s -> %s", ErrUnsafeArchivePath, hdr.Name, linkTarget)
-			}
-			if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
+			if err := mkdirArchiveDir(root, filepath.Dir(name)); err != nil {
 				return err
 			}
-			_ = os.Remove(dest)
-			_ = os.Symlink(linkTarget, dest)
+			links = append(links, link{name, filepath.FromSlash(hdr.Linkname)})
 		default:
 			// Reject special devices (char/block/fifo)
 			return fmt.Errorf("%w: unsupported tar entry type %d (%s)", ErrUnsafeArchivePath, hdr.Typeflag, hdr.Name)
 		}
 	}
+	// Resolve every target against the link-free tree, including forward references.
+	// A link cannot replace an existing entry or serve as another entry's parent.
+	for _, l := range links {
+		if _, err := root.Lstat(l.name); !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: conflicting symlink %s", ErrUnsafeArchivePath, l.name)
+		}
+		if err := checkArchiveLink(root, l.name, l.target); err != nil {
+			return err
+		}
+	}
+	for _, l := range links {
+		if err := createArchiveLink(root, l.target, l.name); err != nil {
+			return fmt.Errorf("create symlink %s: %w", l.name, err)
+		}
+	}
+	return nil
 }
 
-func verifyFileHash(path string, expectedBytes int64, expectedSHA string) (bool, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return false, err
+// Go 1.24 has Root.Mkdir but not Root.MkdirAll. Never descend through a link.
+func mkdirArchiveDir(root *os.Root, dir string) error {
+	cur := "."
+	for _, part := range strings.Split(dir, string(os.PathSeparator)) {
+		cur = filepath.Join(cur, part)
+		st, err := root.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			if err := root.Mkdir(cur, 0o750); err != nil {
+				return err
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: invalid directory %s", ErrUnsafeArchivePath, cur)
+		}
 	}
-	if info.Size() != expectedBytes {
-		return false, nil
+	return nil
+}
+
+func checkArchiveLink(root *os.Root, name, target string) error {
+	if target == "" || strings.HasPrefix(filepath.ToSlash(target), "/") || strings.ContainsAny(filepath.ToSlash(target), `\:`) {
+		return fmt.Errorf("%w: invalid symlink %s -> %s", ErrUnsafeArchivePath, name, target)
 	}
-	f, err := os.Open(path)
+	// Do not clean away a potentially linked component before checking it.
+	cur := filepath.Dir(name)
+	parts := strings.Split(target, string(os.PathSeparator))
+	for i, part := range parts {
+		cur = filepath.Join(cur, part)
+		if !filepath.IsLocal(cur) {
+			return fmt.Errorf("%w: symlink escape %s -> %s", ErrUnsafeArchivePath, name, target)
+		}
+		st, err := root.Lstat(cur)
+		if err != nil || st.Mode()&os.ModeSymlink != 0 || (!st.IsDir() && (i != len(parts)-1 || !st.Mode().IsRegular())) {
+			return fmt.Errorf("%w: invalid symlink target %s -> %s", ErrUnsafeArchivePath, name, target)
+		}
+	}
+	return nil
+}
+
+func verifyFileHash(root *os.Root, part PartMeta) (bool, error) {
+	f, err := openRegularFile(root, part.Name)
 	if err != nil {
 		return false, err
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	if info.Size() != part.Bytes {
+		return false, nil
+	}
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return false, err
 	}
-	return hex.EncodeToString(h.Sum(nil)) == expectedSHA, nil
+	return hex.EncodeToString(h.Sum(nil)) == part.SHA256, nil
 }
 
-func copyFile(src, dst string) error {
-	in, err := os.Open(src)
+func copyPart(src, dst *os.Root, p PartMeta) error {
+	in, err := openRegularFile(src, p.Name)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
+	if st, err := in.Stat(); err != nil || st.Size() != p.Bytes {
+		return ErrPartMissingOrCorrupt
+	}
+	return replaceRegularFile(dst, p.Name, io.LimitReader(in, p.Bytes))
+}
+
+// Unlink before creating exclusively: never truncate through a symlink or hard link.
+func replaceRegularFile(dst *os.Root, name string, in io.Reader) error {
+	if st, err := dst.Lstat(name); err == nil {
+		if !st.Mode().IsRegular() {
+			return fmt.Errorf("%w: invalid destination %s", ErrUnsafeArchivePath, name)
+		}
+		if err := dst.Remove(name); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	out, err := dst.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
 	if err != nil {
 		return err
 	}

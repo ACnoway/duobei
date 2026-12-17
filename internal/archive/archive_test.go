@@ -94,7 +94,7 @@ func TestThreeOfflineArchiveFormatsTamperRepairAndFallbackRules(t *testing.T) {
 
 		// Sync to remote dir, delete part-000001 to simulate missing part, verify restore rejects, then repair only missing part!
 		remoteDir := filepath.Join(root, "remote-"+tc.name)
-		if _, err := archive.SyncPartsResumable(setDir, remoteDir); err != nil {
+		if _, err := archive.SyncPartsResumable(setDir, remoteDir, pub); err != nil {
 			t.Fatalf("initial sync %s: %v", tc.name, err)
 		}
 		_ = os.Remove(filepath.Join(remoteDir, "part-000001"))
@@ -106,7 +106,7 @@ func TestThreeOfflineArchiveFormatsTamperRepairAndFallbackRules(t *testing.T) {
 		}
 
 		// Resumable repair uploads ONLY the 1 missing part
-		rep, err := archive.SyncPartsResumable(setDir, remoteDir)
+		rep, err := archive.SyncPartsResumable(setDir, remoteDir, pub)
 		if err != nil || rep.UploadedParts != 1 {
 			t.Fatalf("%s repair expected 1 uploaded part, got %+v err=%v", tc.name, rep, err)
 		}

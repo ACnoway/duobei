@@ -41,7 +41,7 @@ type ServerConfig struct {
 
 func RunServer(ctx context.Context, cfg ServerConfig) error {
 	if cfg.ListenAddr == "" {
-		cfg.ListenAddr = ":8090"
+		cfg.ListenAddr = "127.0.0.1:8090"
 	}
 	if cfg.DataDir == "" {
 		cfg.DataDir = "./var/server"

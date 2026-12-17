@@ -23,24 +23,25 @@ func CanonicalPath(p string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	abs = filepath.Clean(abs)
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return filepath.Clean(resolved), nil
-	}
-	// Resolve longest existing ancestor for not-yet-created targets.
+	// Strip only genuinely absent components. An existing dangling link must
+	// never be treated as the name of a future directory.
 	var tail []string
 	cur := abs
 	for {
+		_, err := os.Lstat(cur)
+		if err == nil {
+			resolved, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				return "", err
+			}
+			return filepath.Join(append([]string{resolved}, tail...)...), nil
+		}
 		parent := filepath.Dir(cur)
-		if parent == cur {
-			return abs, nil
+		if !os.IsNotExist(err) || parent == cur {
+			return "", err
 		}
 		tail = append([]string{filepath.Base(cur)}, tail...)
 		cur = parent
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			parts := append([]string{resolved}, tail...)
-			return filepath.Clean(filepath.Join(parts...)), nil
-		}
 	}
 }
 
@@ -84,9 +85,11 @@ func CheckNoOverlap(sourcePaths []string, protectedPaths []string) error {
 		if strings.TrimSpace(p) == "" {
 			continue
 		}
-		if cp, err := CanonicalPath(p); err == nil {
-			canonProtected = append(canonProtected, cp)
+		cp, err := CanonicalPath(p)
+		if err != nil {
+			return err
 		}
+		canonProtected = append(canonProtected, cp)
 	}
 	for _, src := range sourcePaths {
 		canonSrc, err := CanonicalPath(src)
@@ -104,7 +107,11 @@ func CheckNoOverlap(sourcePaths []string, protectedPaths []string) error {
 
 // CheckEmptyDir verifies that target either does not exist yet or is an empty directory.
 func CheckEmptyDir(target string) error {
-	info, err := os.Stat(target)
+	target, err := CanonicalPath(target)
+	if err != nil {
+		return err
+	}
+	info, err := os.Lstat(target)
 	if os.IsNotExist(err) {
 		return nil
 	}

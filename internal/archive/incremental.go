@@ -744,43 +744,30 @@ func loadAllChainManifests(chainDir string, pubKey ed25519.PublicKey) ([]*loaded
 }
 
 func verifyAndLoadChainManifest(verDir string, trustedPubKey ed25519.PublicKey) (*ChainManifest, error) {
-	mBytes, err := os.ReadFile(filepath.Join(verDir, "manifest.json"))
+	root, err := os.OpenRoot(verDir)
 	if err != nil {
 		return nil, err
 	}
-	if len(mBytes) > maxManifestBytes {
-		return nil, errors.New("chain manifest exceeds size limit")
-	}
-	sigB64, err := os.ReadFile(filepath.Join(verDir, "manifest.sig"))
-	if err != nil {
-		return nil, err
-	}
-	sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(sigB64)))
-	if err != nil || !ed25519.Verify(trustedPubKey, mBytes, sig) {
-		return nil, ErrSignatureInvalid
-	}
+	defer root.Close()
 	var m ChainManifest
-	if err := json.Unmarshal(mBytes, &m); err != nil {
+	if _, _, err := readSignedManifest(root, trustedPubKey, &m); err != nil {
+		return nil, err
+	}
+	if err := validateParts(m.Parts); err != nil {
 		return nil, err
 	}
 	return &m, nil
 }
 
 func verifyChainParts(verDir string, parts []PartMeta) []string {
+	root, err := os.OpenRoot(verDir)
+	if err != nil {
+		return []string{err.Error()}
+	}
+	defer root.Close()
 	var bad []string
-	for i, p := range parts {
-		if p.Index != i+1 || strings.ContainsAny(p.Name, `/\`) || p.Name == "" {
-			bad = append(bad, p.Name)
-			continue
-		}
-		fullPath := filepath.Join(verDir, p.Name)
-		st, err := os.Stat(fullPath)
-		if err != nil || st.Size() != p.Bytes {
-			bad = append(bad, p.Name)
-			continue
-		}
-		got, err := fileSHA256(fullPath)
-		if err != nil || got != p.SHA256 {
+	for _, p := range parts {
+		if ok, _ := verifyFileHash(root, p); !ok {
 			bad = append(bad, p.Name)
 		}
 	}
@@ -857,23 +844,14 @@ func writeSelectedTar(root string, relPaths []string, w io.Writer) error {
 }
 
 func extractChainParts(verDir string, m ChainManifest, targetDir, agePrivateKey string) error {
-	// Concatenate verified parts sequentially via io.MultiReader
-	readers := make([]io.Reader, 0, len(m.Parts))
-	files := make([]*os.File, 0, len(m.Parts))
-	defer func() {
-		for _, f := range files {
-			_ = f.Close()
-		}
-	}()
-	for _, p := range m.Parts {
-		f, err := os.Open(filepath.Join(verDir, p.Name))
-		if err != nil {
-			return err
-		}
-		files = append(files, f)
-		readers = append(readers, f)
+	root, err := os.OpenRoot(verDir)
+	if err != nil {
+		return err
 	}
-	var stream io.Reader = io.MultiReader(readers...)
+	defer root.Close()
+	pr := &multiPartReader{root: root, parts: m.Parts}
+	defer pr.Close()
+	var stream io.Reader = pr
 	if m.Format == FormatTarZstAge {
 		id, err := age.ParseX25519Identity(strings.TrimSpace(agePrivateKey))
 		if err != nil {

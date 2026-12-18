@@ -13,7 +13,7 @@
 ## 核心特性与开发范围
 
 ### 1. 控制面、身份安全与凭据库
-- **单二进制多入口**：`duobei server`（控制面 + 内嵌控制台）、`duobei agent`（主动出站 WSS 节点）、`duobei watchdog`（脱离进程组的独立停服复服看护）、`duobei version`。
+- **单二进制多入口**：`duobei server`（控制面 + 内嵌控制台）、`duobei agent`（主动出站 WSS 节点）、`duobei watchdog`（脱离进程组的独立停服复服看护）、`duobei kit decrypt`（离线解密恢复包）、`duobei version`。
 - **SQLite 版本化迁移（Schema v7）**：严格开启 `PRAGMA foreign_keys=ON` 与 WAL 模式，升级前自动执行 `VACUUM INTO` 备份、SHA-256 校验和核验与高版本数据库拒开保护。
 - **主密钥分离凭据库**：一次性 `setup.token` 单管理员初始化、Argon2id 会话 + CSRF 校验；每条密钥采用独立随机 DEK 的 **AES-256-GCM 信封加密（绑定 AAD）**，支持独立受限密钥文件 / Docker Secret 自动解锁、手动口令解锁与主密钥轮换。
 - **灾备暂停重建**：支持 `duobei server --paused` 从控制面一致性自备（`sbk_*.sqlite`）安全重建，核验密钥、历史与在线 Agent 对账后再恢复调度。
@@ -38,7 +38,7 @@
 ### 4. 日常运维、桌面 Agent 与可选加密中继
 - **网页恢复与托管接收端**：按批次选源、文件树分页浏览、授权单文件流式下载、离线归档空间预估与安全解包；受控接收端支持凭据轮换与失挂哨兵保护。
 - **仓库巡检、多通道告警与可选自动清理**：支持结构检查与数据回读巡检、Webhook / Telegram / Email 去重告警与恢复通知；**自动清理默认关闭**，需逐仓逐任务显式开启，且受暂停状态、撤权、活跃恢复、过期校验、外部导入与增量链前序依赖多重阻断保护。
-- **独立口令加密 Recovery Kit**：按目的地导出限时单次下载的 `.duobei-kit.enc`，仅凭单个异地目的地与恢复包即可完全脱离面板独立恢复业务。
+- **独立口令加密 Recovery Kit**：按目的地导出限时单次下载的 `.duobei-kit.enc`，用 `duobei kit decrypt --help` 查看离线解密方法。提前保存二进制、独立口令与相应的外部解密密钥，参见[独立恢复手册](docs/RECOVERY_GUIDE.md)。恢复包只含访问资料和索引，不含业务数据。
 - **跨平台桌面 Agent（Linux / Windows / macOS）**：统一平台抽象与差异矩阵，支持 Windows 中文与 `\\?\` 超长路径映射、macOS 目录撤权诊断、休眠/唤醒与换网后先对账再恢复（拒绝复用旧租约继续写，已完成副本不重复，未确认操作不释锁）。
 - **中继协议原型**：已有控制面 TCP 诊断、短期会话、配额、加密帧和吊销测试，尚不提供节点间数据转发。
 

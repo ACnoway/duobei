@@ -27,7 +27,18 @@ import (
 	"github.com/ACnoway/duobei/internal/vault"
 )
 
-const kitHeaderMagic = "DUOBEI-KIT-V1"
+const (
+	kitHeaderMagic = "DUOBEI-KIT-V1"
+	kitAlgorithm   = "AES-256-GCM"
+	kitKDF         = "argon2id"
+	kitTime        = 3
+	kitMemory      = 64 * 1024
+	kitThreads     = 4
+	maxBundleBytes = 64 << 20
+
+	// MaxEnvelopeBytes includes base64 and JSON framing. Check before decoding.
+	MaxEnvelopeBytes = 32 << 20
+)
 
 type EncryptedKitEnvelope struct {
 	Magic      string `json:"magic"`
@@ -83,8 +94,8 @@ func ExportRepositoryKit(ctx context.Context, db *store.DB, v *vault.Vault, repo
 		FROM repositories r
 		JOIN endpoints e ON e.id = r.endpoint_id
 		LEFT JOIN credentials c ON c.id = r.secret_ref
-		WHERE r.id=?
-	`, repoID).Scan(&repoName, &locator, &origin, &nativeID, &secretRef, &epKind, &epCfg, &ownerID, &credVersion)
+		WHERE r.id=? AND e.owner_id=? AND (r.secret_ref IS NULL OR c.owner_id=e.owner_id)
+	`, repoID, actor).Scan(&repoName, &locator, &origin, &nativeID, &secretRef, &epKind, &epCfg, &ownerID, &credVersion)
 	if err != nil {
 		return nil, fmt.Errorf("load repository for kit export: %w", err)
 	}
@@ -103,15 +114,20 @@ func ExportRepositoryKit(ctx context.Context, db *store.DB, v *vault.Vault, repo
 	// Collect signing public keys belonging to this owner (so offline archives can be signature-verified!)
 	signingKeys := []map[string]string{}
 	skRows, err := db.SQL.QueryContext(ctx, `SELECT id, public_key_b64 FROM signing_keys WHERE owner_id=?`, ownerID)
-	if err == nil {
-		for skRows.Next() {
-			var sid, pub string
-			if skRows.Scan(&sid, &pub) == nil {
-				signingKeys = append(signingKeys, map[string]string{"signerId": sid, "publicKeyBase64": pub})
-				keyIDs = append(keyIDs, sid)
-			}
+	if err != nil {
+		return nil, err
+	}
+	for skRows.Next() {
+		var sid, pub string
+		if err := skRows.Scan(&sid, &pub); err != nil {
+			skRows.Close()
+			return nil, err
 		}
-		_ = skRows.Close()
+		signingKeys = append(signingKeys, map[string]string{"signerId": sid, "publicKeyBase64": pub})
+		keyIDs = append(keyIDs, sid)
+	}
+	if err := errors.Join(skRows.Close(), skRows.Err()); err != nil {
+		return nil, err
 	}
 
 	// Collect all batches/replicas stored in this single destination
@@ -132,36 +148,40 @@ func ExportRepositoryKit(ctx context.Context, db *store.DB, v *vault.Vault, repo
 		WHERE r.repo_id=? AND r.state <> 'forgotten'
 		ORDER BY b.captured_at DESC
 	`, repoID)
-	if err == nil {
-		for rRows.Next() {
-			var rplID, batID, format, loc, state, metaStr string
-			var capAt int64
-			if rRows.Scan(&rplID, &batID, &capAt, &format, &loc, &state, &metaStr) == nil {
-				var meta any
-				_ = json.Unmarshal([]byte(metaStr), &meta)
-				index = append(index, batchIndexEntry{
-					BatchID:    batID,
-					ReplicaID:  rplID,
-					CapturedAt: time.UnixMilli(capAt).UTC().Format(time.RFC3339),
-					Format:     format,
-					Locator:    loc,
-					State:      state,
-					Meta:       meta,
-				})
-			}
+	if err != nil {
+		return nil, err
+	}
+	for rRows.Next() {
+		var entry batchIndexEntry
+		var capAt int64
+		var metaStr string
+		if err := rRows.Scan(&entry.ReplicaID, &entry.BatchID, &capAt, &entry.Format, &entry.Locator, &entry.State, &metaStr); err != nil {
+			rRows.Close()
+			return nil, err
 		}
-		_ = rRows.Close()
+		if err := json.Unmarshal([]byte(metaStr), &entry.Meta); err != nil {
+			rRows.Close()
+			return nil, fmt.Errorf("read replica metadata: %w", err)
+		}
+		entry.CapturedAt = time.UnixMilli(capAt).UTC().Format(time.RFC3339)
+		index = append(index, entry)
+	}
+	if err := errors.Join(rRows.Close(), rRows.Err()); err != nil {
+		return nil, err
 	}
 
-	endpointDoc, _ := json.MarshalIndent(map[string]any{
-		"repoId":      repoID,
-		"repoName":    repoName,
-		"nativeId":    nativeID.String,
-		"origin":      origin,
-		"endpoint":    map[string]any{"kind": epKind, "config": json.RawMessage(epCfg)},
-		"locator":     locator,
-		"exportedAt":  time.Now().UTC().Format(time.RFC3339),
+	endpointDoc, err := json.MarshalIndent(map[string]any{
+		"repoId":     repoID,
+		"repoName":   repoName,
+		"nativeId":   nativeID.String,
+		"origin":     origin,
+		"endpoint":   map[string]any{"kind": epKind, "config": json.RawMessage(epCfg)},
+		"locator":    locator,
+		"exportedAt": time.Now().UTC().Format(time.RFC3339),
 	}, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("encode recovery endpoint: %w", err)
+	}
 	credsDoc, _ := json.MarshalIndent(map[string]any{
 		"resticRepository": locator,
 		"resticPassword":   repoPassword,
@@ -176,8 +196,8 @@ This Recovery Kit allows complete restoration WITHOUT the Duobei panel, source V
 Keep the Kit passphrase and any external age private key separate from this file.
 
 ## 1. Online Restic Repository Restore
-export RESTIC_REPOSITORY="%s"
-export RESTIC_PASSWORD="<see repo_credentials.json>"
+Read resticRepository and resticPassword from repo_credentials.json.
+Set RESTIC_REPOSITORY and use a private RESTIC_PASSWORD_FILE. Do not paste credentials into commands.
 restic snapshots
 restic check --read-data
 restic restore <EXACT_SNAPSHOT_ID_FROM_batches_index.json> --target /path/to/empty-restore-dir
@@ -188,21 +208,22 @@ restic restore <EXACT_SNAPSHOT_ID_FROM_batches_index.json> --target /path/to/emp
 3. Reassemble in order:
    - tar_zst:     cat part-* | zstd -d | tar -xf - -C /path/to/empty-restore-dir
    - tar_zst_age: cat part-* | age -d -i /path/to/age-identity.txt | zstd -d | tar -xf - -C /path/to/empty-restore-dir
-   - restic_tar:  cat part-* | tar -xf - -C /tmp/restored-repo && RESTIC_REPOSITORY=/tmp/restored-repo restic check --read-data && restic restore <targetSnapshotId> --target /path/to/empty-restore-dir
-`, repoName, repoID, locator)
+   - restic_tar: extract into a new private directory, set RESTIC_REPOSITORY to that directory and RESTIC_PASSWORD_FILE to the separate target password file, then check and restore the targetSnapshotId.
+`, repoName, repoID)
 
 	bundleFiles := map[string][]byte{
-		"README_RECOVERY.md":          []byte(manual),
-		"endpoint.json":               endpointDoc,
-		"repo_credentials.json":       credsDoc,
+		"README_RECOVERY.md":           []byte(manual),
+		"endpoint.json":                endpointDoc,
+		"repo_credentials.json":        credsDoc,
 		"manifest_verify_pubkeys.json": pubKeysDoc,
-		"batches_index.json":          indexDoc,
+		"batches_index.json":           indexDoc,
 	}
 
 	tarGzBytes, err := packTarGz(bundleFiles)
 	if err != nil {
 		return nil, err
 	}
+	defer clear(tarGzBytes)
 	encryptedBytes, err := EncryptKitBytes(tarGzBytes, kitPassphrase)
 	if err != nil {
 		return nil, err
@@ -249,12 +270,11 @@ func EncryptKitBytes(plaintext []byte, passphrase string) ([]byte, error) {
 	if _, err := rand.Read(salt); err != nil {
 		return nil, err
 	}
-	const (
-		t   = uint32(3)
-		mem = uint32(64 * 1024)
-		p   = uint8(4)
-	)
-	key := argon2.IDKey([]byte(passphrase), salt, t, mem, p, 32)
+	if len(plaintext) > MaxEnvelopeBytes {
+		return nil, errors.New("recovery kit too large")
+	}
+	key := argon2.IDKey([]byte(passphrase), salt, kitTime, kitMemory, kitThreads, 32)
+	defer clear(key)
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -270,42 +290,72 @@ func EncryptKitBytes(plaintext []byte, passphrase string) ([]byte, error) {
 	ct := gcm.Seal(nil, nonce, plaintext, []byte(kitHeaderMagic))
 	env := EncryptedKitEnvelope{
 		Magic:      kitHeaderMagic,
-		Algorithm:  "AES-256-GCM",
-		KDF:        "argon2id",
-		Time:       t,
-		Memory:     mem,
-		Threads:    p,
+		Algorithm:  kitAlgorithm,
+		KDF:        kitKDF,
+		Time:       kitTime,
+		Memory:     kitMemory,
+		Threads:    kitThreads,
 		SaltB64:    base64.RawStdEncoding.EncodeToString(salt),
 		NonceB64:   base64.RawStdEncoding.EncodeToString(nonce),
 		CipherB64:  base64.StdEncoding.EncodeToString(ct),
 		ExportedAt: time.Now().UTC().Format(time.RFC3339),
 	}
-	return json.MarshalIndent(env, "", "  ")
+	raw, err := json.MarshalIndent(env, "", "  ")
+	if len(raw) > MaxEnvelopeBytes {
+		return nil, errors.New("recovery kit too large")
+	}
+	return raw, err
 }
 
 // DecryptRecoveryKit decrypts a standalone .duobei-kit.enc file using only the independent passphrase
 // and returns all embedded recovery files (zero panel dependency!).
 func DecryptRecoveryKit(encBytes []byte, passphrase string) (map[string][]byte, error) {
+	return decryptRecoveryKit(encBytes, []byte(passphrase))
+}
+
+// DecryptArchive emits a new gzip-compressed tar containing only validated
+// recovery documents. Never pass through stored tar attributes or trailing data.
+func DecryptArchive(encBytes, passphrase []byte) ([]byte, error) {
+	files, err := decryptRecoveryKit(encBytes, passphrase)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		for _, data := range files {
+			clear(data)
+		}
+	}()
+	return packTarGz(files)
+}
+
+func decryptRecoveryKit(encBytes, passphrase []byte) (map[string][]byte, error) {
+	if len(encBytes) > MaxEnvelopeBytes || len(passphrase) == 0 {
+		return nil, errors.New("invalid recovery kit size or missing passphrase")
+	}
 	var env EncryptedKitEnvelope
 	if err := json.Unmarshal(encBytes, &env); err != nil {
-		return nil, fmt.Errorf("parse kit envelope: %w", err)
+		return nil, errors.New("malformed recovery kit envelope")
 	}
-	if env.Magic != kitHeaderMagic {
+	// V1 has a single parameter profile. Never use untrusted cost settings
+	// to size an Argon2 allocation or supply a malformed nonce to GCM.Open.
+	if env.Magic != kitHeaderMagic || env.Algorithm != kitAlgorithm || env.KDF != kitKDF ||
+		env.Time != kitTime || env.Memory != kitMemory || env.Threads != kitThreads {
 		return nil, errors.New("unrecognized recovery kit format")
 	}
-	salt, err := base64.RawStdEncoding.DecodeString(env.SaltB64)
-	if err != nil {
-		return nil, err
+	salt, err := base64.RawStdEncoding.Strict().DecodeString(env.SaltB64)
+	if err != nil || len(salt) != 16 {
+		return nil, errors.New("invalid kit salt")
 	}
-	nonce, err := base64.RawStdEncoding.DecodeString(env.NonceB64)
-	if err != nil {
-		return nil, err
+	nonce, err := base64.RawStdEncoding.Strict().DecodeString(env.NonceB64)
+	if err != nil || len(nonce) != 12 {
+		return nil, errors.New("invalid kit nonce")
 	}
-	ct, err := base64.StdEncoding.DecodeString(env.CipherB64)
-	if err != nil {
-		return nil, err
+	ct, err := base64.StdEncoding.Strict().DecodeString(env.CipherB64)
+	if err != nil || len(ct) <= 16 {
+		return nil, errors.New("invalid kit ciphertext")
 	}
-	key := argon2.IDKey([]byte(passphrase), salt, env.Time, env.Memory, env.Threads, 32)
+	key := argon2.IDKey(passphrase, salt, kitTime, kitMemory, kitThreads, 32)
+	defer clear(key)
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -318,6 +368,7 @@ func DecryptRecoveryKit(encBytes []byte, passphrase string) (map[string][]byte, 
 	if err != nil {
 		return nil, errors.New("invalid recovery kit passphrase or corrupted kit")
 	}
+	defer clear(plain)
 	return unpackTarGz(plain)
 }
 
@@ -378,7 +429,12 @@ func packTarGz(files map[string][]byte) ([]byte, error) {
 	var buf bytes.Buffer
 	gw := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gw)
+	remaining := maxBundleBytes - 1024 // two tar end blocks
 	for name, content := range files {
+		remaining -= 512 + (len(content)+511)/512*512
+		if remaining < 0 {
+			return nil, errors.New("recovery kit documents exceed size limit")
+		}
 		hdr := &tar.Header{
 			Name:    name,
 			Mode:    0o600,
@@ -407,7 +463,9 @@ func unpackTarGz(data []byte) (map[string][]byte, error) {
 		return nil, err
 	}
 	defer gr.Close()
-	tr := tar.NewReader(gr)
+	// Bound all uncompressed bytes, including tar metadata and padding.
+	limited := &io.LimitedReader{R: gr, N: maxBundleBytes + 1}
+	tr := tar.NewReader(limited)
 	out := make(map[string][]byte)
 	for {
 		hdr, err := tr.Next()
@@ -417,11 +475,23 @@ func unpackTarGz(data []byte) (map[string][]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		b, err := io.ReadAll(io.LimitReader(tr, 16<<20))
-		if err != nil {
-			return nil, err
+		switch hdr.Name {
+		case "README_RECOVERY.md", "endpoint.json", "repo_credentials.json", "manifest_verify_pubkeys.json", "batches_index.json":
+		default:
+			return nil, errors.New("unexpected recovery kit file")
+		}
+		if _, exists := out[hdr.Name]; exists || hdr.Typeflag != tar.TypeReg || hdr.Size < 0 || hdr.Size >= limited.N {
+			return nil, errors.New("invalid recovery kit entry")
+		}
+		b := make([]byte, hdr.Size)
+		if _, err := io.ReadFull(tr, b); err != nil {
+			return nil, errors.New("truncated recovery kit entry")
 		}
 		out[hdr.Name] = b
+	}
+	// The tar end marker can precede gzip's CRC and the true end of input.
+	if n, err := io.Copy(io.Discard, limited); err != nil || n != 0 || limited.N == 0 || len(out) == 0 {
+		return nil, errors.New("invalid or oversized recovery kit archive")
 	}
 	return out, nil
 }

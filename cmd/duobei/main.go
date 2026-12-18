@@ -90,6 +90,9 @@ func main() {
 			os.Exit(1)
 		}
 
+	case "kit":
+		os.Exit(runKit(os.Args[2:], os.Stdin, os.Stderr))
+
 	case "watchdog":
 		fs := flag.NewFlagSet("watchdog", flag.ExitOnError)
 		statePath := fs.String("state", "", "Path to recovery state JSON file")
@@ -119,6 +122,7 @@ func usage() {
 Usage:
   duobei server   [flags]   Start control plane & embedded web console
   duobei agent    [flags]   Start or probe local agent node
+  duobei kit decrypt [flags] Decrypt an offline Recovery Kit to a private tar.gz
   duobei watchdog --state   Internal detached maintenance recovery watchdog
   duobei version            Show build & runtime version info`)
 }

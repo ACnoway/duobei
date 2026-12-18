@@ -1,0 +1,17 @@
+# Build context allowlist: no runtime state, local configuration or prebuilt UI.
+**
+!go.mod
+!go.sum
+!LICENSE
+!cmd/**/*.go
+!internal/**/*.go
+!internal/store/migrations/*.sql
+!web/package.json
+!web/package-lock.json
+!web/tsconfig.json
+!web/vite.config.ts
+!web/index.html
+!web/embed.go
+!web/src/**/*.ts
+!web/src/**/*.tsx
+!web/src/**/*.css

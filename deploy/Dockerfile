@@ -1,20 +1,20 @@
 # Stage 1: Build React console on native build platform
-FROM --platform=$BUILDPLATFORM node:20-slim AS web-builder
+FROM --platform=$BUILDPLATFORM node:24-slim AS web-builder
 WORKDIR /src/web
-COPY web/package.json web/package-lock.json* ./
-RUN npm ci || npm install
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
 COPY web/ ./
 RUN npm run build
 
 # Stage 2: Cross-compile zero-CGO Go binary with embedded web assets & version metadata
-FROM --platform=$BUILDPLATFORM golang:1.24-bookworm AS go-builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-trixie AS go-builder
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 ARG VERSION=dev
 ARG COMMIT=dev
 ARG BUILD_TIME=unknown
 WORKDIR /src
-COPY go.mod go.sum* ./
+COPY go.mod go.sum ./
 RUN go mod download
 COPY . ./
 COPY --from=web-builder /src/web/dist ./web/dist

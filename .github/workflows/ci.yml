@@ -5,6 +5,9 @@ on:
     branches: [master, main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -20,13 +23,15 @@ jobs:
       - name: Setup Node.js and build frontend
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
-      - run: cd web && npm install && npm run build
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: cd web && npm ci && npm run build
 
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version-file: go.mod
 
       - name: Build single binary and run full test suite
         run: |

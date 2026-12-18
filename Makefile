@@ -7,10 +7,13 @@ LDFLAGS := -s -w -X github.com/ACnoway/duobei/internal/version.Version=$(VERSION
 
 .PHONY: all build web backend test check-docs clean
 
-all: web backend
+all: build
+
+build: web
+	$(MAKE) backend
 
 web:
-	cd web && npm install && npm run build
+	cd web && npm ci && npm run build
 
 backend:
 	go build -ldflags "$(LDFLAGS)" -o bin/duobei ./cmd/duobei

@@ -9,7 +9,7 @@
 
 # Frontend
 web/node_modules/
-web/dist/
+web/dist/*
 !web/dist/.gitkeep
 
 # Local runtime state & secrets
@@ -19,6 +19,10 @@ web/dist/
 *.db-wal
 *.db-shm
 *.key
+*.key.next
+*.key.retiring
+*.duobei-kit.enc
+setup.token
 .env
 .env.local
 

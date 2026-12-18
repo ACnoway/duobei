@@ -85,7 +85,7 @@ cd duobei_<version>_linux_amd64
 
 ### 方式三：从源码构建
 
-要求：Go 1.24+、Node.js 20+、`restic`、`sqlite3`。
+要求：Go 1.27.5 或更高版本、Node.js 24 LTS（兼容 20.19 和 22.12 以上版本）、npm、`restic`、`sqlite3`。`make all` 使用 `npm ci` 按锁文件安装依赖。干净检出时可直接运行 Go 测试，但只编译后端不会生成控制台资源。
 
 ```bash
 # 1. 构建前端控制台并编译单二进制

@@ -41,6 +41,7 @@ type ErrorResponse struct {
 }
 
 type Server struct {
+	authBudget authBudget
 	db       *store.DB
 	auth     *auth.Service
 	vault    *vault.Vault
@@ -250,6 +251,7 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var req struct {
 		SetupToken      string `json:"setupToken"`
 		Login           string `json:"login"`
@@ -269,6 +271,10 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_VAULT_MODE", "密钥库模式必须为 auto 或 manual", "vaultMode", "", false)
 		return
 	}
+	if !s.authBudget.acquire(w, r) {
+		return
+	}
+	defer s.authBudget.release()
 	initialize := func(ctx context.Context, insertAdmin func(*sql.Tx) error) error {
 		return s.vault.InitWith(ctx, req.VaultMode, req.VaultPassphrase, insertAdmin)
 	}
@@ -305,6 +311,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var req struct {
 		Login    string `json:"login"`
 		Password string `json:"password"`
@@ -313,6 +320,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", "", false)
 		return
 	}
+	if !s.authBudget.acquire(w, r) {
+		return
+	}
+	defer s.authBudget.release()
 	rawToken, sess, err := s.auth.Login(r.Context(), req.Login, req.Password, getReqID(r.Context()))
 	if err != nil {
 		writeErr(w, r, http.StatusUnauthorized, "INVALID_CREDENTIALS", "用户名或密码错误", "", "", false)
@@ -350,12 +361,20 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleVaultUnlock(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	sess := getSession(r.Context())
 	var req struct {
 		Passphrase string `json:"passphrase"`
 		MasterKey  string `json:"masterKey"`
 	}
-	_ = decodeJSON(r, &req)
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", "解锁请求格式错误", "", "", false)
+		return
+	}
+	if !s.authBudget.acquire(w, r) {
+		return
+	}
+	defer s.authBudget.release()
 	if err := s.vault.Unlock(r.Context(), req.Passphrase, req.MasterKey); err != nil {
 		_ = s.db.RecordAudit(r.Context(), sess.UserID, "vault.unlock", "vault", "deny:invalid_key", getReqID(r.Context()))
 		writeErr(w, r, http.StatusForbidden, "VAULT_UNLOCK_FAILED", "主密钥或口令无效，凭据库仍处于锁定状态", "", "", false)
@@ -382,6 +401,10 @@ func (s *Server) handleVaultMode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", "", false)
 		return
 	}
+	if !s.authBudget.acquire(w, r) {
+		return
+	}
+	defer s.authBudget.release()
 	if err := s.vault.SwitchMode(r.Context(), req.Mode, req.Passphrase); err != nil {
 		code := http.StatusUnprocessableEntity
 		if errors.Is(err, vault.ErrVaultLocked) {
@@ -399,7 +422,14 @@ func (s *Server) handleVaultRotate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Passphrase string `json:"passphrase"`
 	}
-	_ = decodeJSON(r, &req)
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", "轮换请求格式错误", "", "", false)
+		return
+	}
+	if !s.authBudget.acquire(w, r) {
+		return
+	}
+	defer s.authBudget.release()
 	if err := s.vault.RotateMasterKey(r.Context(), req.Passphrase); err != nil {
 		code := http.StatusUnprocessableEntity
 		if errors.Is(err, vault.ErrVaultLocked) {

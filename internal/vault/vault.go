@@ -629,9 +629,12 @@ func wrapWithPassphrase(mk []byte, passphrase string) (KDFParams, []byte, error)
 }
 
 func unwrapWithPassphrase(wrapped []byte, passphrase string, params KDFParams) ([]byte, error) {
+	if params.Algorithm != "argon2id" || params.Time != 3 || params.Memory != 64*1024 || params.Threads != 4 {
+		return nil, ErrInvalidMasterKey
+	}
 	salt, err := base64.RawStdEncoding.DecodeString(params.SaltB64)
-	if err != nil {
-		return nil, err
+	if err != nil || len(salt) != 16 {
+		return nil, ErrInvalidMasterKey
 	}
 	kek := argon2.IDKey([]byte(passphrase), salt, params.Time, params.Memory, params.Threads, 32)
 	return openWithAAD(kek, wrapped, []byte("duobei:master-wrap"))

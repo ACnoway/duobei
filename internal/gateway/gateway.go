@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -22,11 +23,17 @@ import (
 )
 
 var (
-	ErrNodeOffline     = errors.New("target node is offline")
-	ErrNodeRevoked     = errors.New("device is revoked")
-	ErrReplayDetected  = errors.New("replay authentication rejected")
-	ErrInvalidProof    = errors.New("invalid device signature proof")
-	ErrEnrollInvalid   = errors.New("invalid or expired enrollment token")
+	ErrNodeOffline    = errors.New("target node is offline")
+	ErrNodeRevoked    = errors.New("device is revoked")
+	ErrReplayDetected = errors.New("replay authentication rejected")
+	ErrInvalidProof   = errors.New("invalid device signature proof")
+	ErrEnrollInvalid  = errors.New("invalid or expired enrollment token")
+)
+
+const (
+	maxHandshakeBytes = 128 << 10 // enrollment request or a single hello/proof
+	maxControlBytes   = 4 << 20   // allow larger authenticated reconciliation reports
+	challengeTTL      = 30 * time.Second
 )
 
 type ResultCallback func(ctx context.Context, nodeID, attemptID string, seq int, res protocol.TaskResultPayload) error
@@ -68,12 +75,12 @@ type Gateway struct {
 	serverID string
 	upgrader websocket.Upgrader
 
-	mu             sync.RWMutex
-	conns          map[string]*liveConn      // nodeID -> active conn
-	usedNonces     map[string]int64          // nonce -> expiry ms
-	pendingOffers  map[string]*pendingOffer  // attemptID -> accept/reject waiter
-	onResult       ResultCallback
-	onEvent        EventBroadcaster
+	mu            sync.RWMutex
+	conns         map[string]*liveConn // nodeID -> active conn
+	nonces        nonceWindow
+	pendingOffers map[string]*pendingOffer // attemptID -> accept/reject waiter
+	onResult      ResultCallback
+	onEvent       EventBroadcaster
 }
 
 func New(db *store.DB, serverID string) *Gateway {
@@ -88,7 +95,6 @@ func New(db *store.DB, serverID string) *Gateway {
 			CheckOrigin:      func(r *http.Request) bool { return true },
 		},
 		conns:         make(map[string]*liveConn),
-		usedNonces:    make(map[string]int64),
 		pendingOffers: make(map[string]*pendingOffer),
 	}
 }
@@ -159,8 +165,17 @@ func (g *Gateway) HandleEnroll(w http.ResponseWriter, r *http.Request) {
 		ProofB64     string          `json:"proof"`
 		Capabilities json.RawMessage `json:"capabilities"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeGWError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+	// Read through EOF: decoding just the first JSON value would miss oversized
+	// trailing data, including on chunked requests without a Content-Length.
+	r.Body = http.MaxBytesReader(w, r.Body, maxHandshakeBytes)
+	body, err := io.ReadAll(r.Body)
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		writeGWError(w, http.StatusRequestEntityTooLarge, "ENROLL_TOO_LARGE", "设备注册请求过大")
+		return
+	}
+	if err != nil || json.Unmarshal(body, &req) != nil {
+		writeGWError(w, http.StatusBadRequest, "INVALID_JSON", "设备注册请求格式错误")
 		return
 	}
 	pub, err := base64.StdEncoding.DecodeString(req.PublicKeyB64)
@@ -270,6 +285,8 @@ func (g *Gateway) HandleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer ws.Close()
+	ws.SetReadLimit(maxHandshakeBytes)
+	_ = ws.SetWriteDeadline(time.Now().Add(30 * time.Second))
 
 	// 1. Read hello
 	_ = ws.SetReadDeadline(time.Now().Add(15 * time.Second))
@@ -300,10 +317,12 @@ func (g *Gateway) HandleConnect(w http.ResponseWriter, r *http.Request) {
 
 	// 2. Issue challenge
 	nonceBytes := make([]byte, 24)
-	_, _ = rand.Read(nonceBytes)
+	if _, err := rand.Read(nonceBytes); err != nil {
+		return
+	}
 	nonce := hex.EncodeToString(nonceBytes)
 	connID := store.NewID("con")
-	expiresAt := store.NowMillis() + 30_000
+	expiresAt := store.NowMillis() + challengeTTL.Milliseconds()
 
 	challenge := protocol.ChallengePayload{
 		ServerID:     g.serverID,
@@ -333,15 +352,16 @@ func (g *Gateway) HandleConnect(w http.ResponseWriter, r *http.Request) {
 		_ = ws.WriteJSON(protocol.Envelope{V: 1, Type: protocol.TypeError, Payload: mustRaw(map[string]string{"code": "CHALLENGE_EXPIRED"})})
 		return
 	}
-	if !g.consumeNonce(nonce, expiresAt) {
-		_ = ws.WriteJSON(protocol.Envelope{V: 1, Type: protocol.TypeError, Payload: mustRaw(map[string]string{"code": "REPLAY_DETECTED"})})
-		return
-	}
 	if !protocol.VerifyChallenge(ed25519.PublicKey(pubKey), g.serverID, hello.NodeID, connID, nonce, expiresAt, proof.SignatureB64) {
 		_ = g.db.RecordAudit(r.Context(), hello.NodeID, "agent.connect", hello.NodeID, "deny:bad_signature", connID)
 		_ = ws.WriteJSON(protocol.Envelope{V: 1, Type: protocol.TypeError, Payload: mustRaw(map[string]string{"code": "INVALID_SIGNATURE"})})
 		return
 	}
+	if !g.nonces.consume(nonce, expiresAt) {
+		_ = ws.WriteJSON(protocol.Envelope{V: 1, Type: protocol.TypeError, Payload: mustRaw(map[string]string{"code": "REPLAY_DETECTED"})})
+		return
+	}
+	ws.SetReadLimit(maxControlBytes)
 
 	// 4. Register active session
 	now := store.NowMillis()
@@ -399,7 +419,7 @@ func (g *Gateway) HandleConnect(w http.ResponseWriter, r *http.Request) {
 
 	g.broadcast("node.online", map[string]any{"nodeId": hello.NodeID, "connectionId": connID})
 
-	// 5. Message loop (45s heartbeat deadline)
+	// 5. Message loop (60s read deadline)
 	for {
 		_ = ws.SetReadDeadline(time.Now().Add(60 * time.Second))
 		var env protocol.Envelope
@@ -420,6 +440,12 @@ func (g *Gateway) handleMessage(ctx context.Context, lc *liveConn, env protocol.
 	case protocol.TypeHeartbeat:
 		_, _ = g.db.SQL.ExecContext(ctx, `UPDATE nodes SET seen_at=? WHERE id=?`, now, lc.nodeID)
 		_, _ = g.db.SQL.ExecContext(ctx, `UPDATE device_sessions SET last_heartbeat_at=? WHERE connection_id=?`, now, lc.connID)
+		// A v1 heartbeat response refreshes the Agent's read deadline even
+		// during long idle periods. It never acknowledges a task or a lease.
+		if err := lc.send(protocol.Envelope{V: protocol.ProtocolVersion, Type: protocol.TypeHeartbeat,
+			NodeID: lc.nodeID, Generation: lc.generation, MessageID: store.NewID("msg")}); err != nil {
+			_ = lc.ws.Close()
+		}
 
 	case protocol.TypeTaskAccept, protocol.TypeTaskReject:
 		g.mu.RLock()
@@ -584,22 +610,6 @@ func (g *Gateway) OnlineNodeIDs() []string {
 		out = append(out, id)
 	}
 	return out
-}
-
-func (g *Gateway) consumeNonce(nonce string, expiresAt int64) bool {
-	now := store.NowMillis()
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	for k, exp := range g.usedNonces {
-		if now > exp {
-			delete(g.usedNonces, k)
-		}
-	}
-	if _, used := g.usedNonces[nonce]; used {
-		return false
-	}
-	g.usedNonces[nonce] = expiresAt + 60_000
-	return true
 }
 
 func mustRaw(v any) json.RawMessage {

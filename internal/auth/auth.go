@@ -199,6 +199,10 @@ func (s *Service) SetupAdminWith(ctx context.Context, setupToken, login, passwor
 	return user, nil
 }
 
+// Unknown and disabled accounts spend the same Argon2id budget as a wrong
+// password. The dummy digest is never accepted as a credential.
+const dummyHash = "$argon2id$v=19$m=65536,t=3,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
 // Login verifies credentials and creates a new session. Returns raw session token + Session record.
 func (s *Service) Login(ctx context.Context, login, password, requestID string) (string, *Session, error) {
 	var u store.User
@@ -206,15 +210,15 @@ func (s *Service) Login(ctx context.Context, login, password, requestID string) 
 	err := s.db.SQL.QueryRowContext(ctx, `
 		SELECT id, login, password_hash, disabled, created_at FROM users WHERE login=?
 	`, strings.TrimSpace(login)).Scan(&u.ID, &u.Login, &u.PasswordHash, &disabled, &u.CreatedAt)
-	if errors.Is(err, sql.ErrNoRows) || disabled != 0 {
-		_ = s.db.RecordAudit(ctx, "anonymous", "auth.login", login, "deny", requestID)
-		return "", nil, ErrInvalidCredentials
-	}
-	if err != nil {
+	missing := errors.Is(err, sql.ErrNoRows)
+	if err != nil && !missing {
 		return "", nil, err
 	}
-	if !VerifyPassword(password, u.PasswordHash) {
-		_ = s.db.RecordAudit(ctx, u.ID, "auth.login", u.ID, "deny:bad_password", requestID)
+	if missing || disabled != 0 {
+		u.PasswordHash = dummyHash
+	}
+	if !VerifyPassword(password, u.PasswordHash) || missing || disabled != 0 {
+		_ = s.db.RecordAudit(ctx, "anonymous", "auth.login", "system", "deny:invalid_credentials", requestID)
 		return "", nil, ErrInvalidCredentials
 	}
 
@@ -311,20 +315,20 @@ func HashPassword(password string) (string, error) {
 
 func VerifyPassword(password, encoded string) bool {
 	parts := strings.Split(encoded, "$")
-	if len(parts) != 6 || parts[1] != "argon2id" {
+	if len(parts) != 6 || parts[1] != "argon2id" || parts[2] != "v=19" {
 		return false
 	}
 	var mem, t uint32
 	var p uint8
-	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &mem, &t, &p); err != nil {
+	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &mem, &t, &p); err != nil || mem != 64*1024 || t != 3 || p != 4 {
 		return false
 	}
 	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
-	if err != nil {
+	if err != nil || len(salt) != 16 {
 		return false
 	}
 	expected, err := base64.RawStdEncoding.DecodeString(parts[5])
-	if err != nil {
+	if err != nil || len(expected) != 32 {
 		return false
 	}
 	computed := argon2.IDKey([]byte(password), salt, t, mem, p, uint32(len(expected)))

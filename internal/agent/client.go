@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math/rand"
 	"net/http"
@@ -113,9 +114,16 @@ func Enroll(ctx context.Context, serverURL, token string, cfg Config, tlsOpts TL
 		Message string `json:"message"`
 		Code    string `json:"code"`
 	}
-	_ = json.NewDecoder(resp.Body).Decode(&out)
+	const maxEnrollResponse = 128 << 10
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxEnrollResponse+1))
+	if err != nil || len(raw) > maxEnrollResponse || json.Unmarshal(raw, &out) != nil {
+		return nil, errors.New("invalid enrollment response")
+	}
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("enrollment failed (%d %s): %s", resp.StatusCode, out.Code, out.Message)
+	}
+	if out.NodeID == "" {
+		return nil, errors.New("missing node ID in enrollment response")
 	}
 	id.DeviceID = out.NodeID
 	if err := saveIdentity(cfg.StateDir, id); err != nil {
@@ -153,30 +161,37 @@ func NewClient(serverURL string, cfg Config, tlsOpts TLSOptions, executor TaskEx
 	}
 }
 
+type reconnectBackoff struct{ base time.Duration }
+
+func (b *reconnectBackoff) ready() { b.base = time.Second }
+
+func (b *reconnectBackoff) next() time.Duration {
+	base := max(b.base, time.Second)
+	jitter := time.Duration(rand.Int63n(int64(base/2 + 1)))
+	b.base = min(base*2, 60*time.Second)
+	return min(base+jitter, 60*time.Second)
+}
+
 // Run maintains a persistent outbound WSS connection with jittered exponential backoff (1s–60s).
 func (c *Client) Run(ctx context.Context) error {
-	backoff := time.Second
+	var backoff reconnectBackoff
 	for {
-		err := c.connectOnce(ctx)
+		err := c.connectOnce(ctx, backoff.ready)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		log.Printf("[duobei-agent] disconnected (%v); reconnecting in %s", err, backoff)
-		jitter := time.Duration(rand.Int63n(int64(backoff/2 + 1)))
+		delay := backoff.next()
+		log.Printf("[duobei-agent] disconnected (%v); reconnecting in %s", err, delay)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(backoff + jitter):
-		}
-		backoff *= 2
-		if backoff > 60*time.Second {
-			backoff = 60 * time.Second
+		case <-time.After(delay):
 		}
 	}
 }
 
-// ConnectOnce connects, authenticates via Ed25519 challenge-response, reconciles unacked journal entries, and serves messages until disconnect.
-func (c *Client) connectOnce(ctx context.Context) error {
+// connectOnce reports readiness synchronously, before serving control messages.
+func (c *Client) connectOnce(ctx context.Context, onReady func()) error {
 	id, err := LoadOrCreateIdentity(c.Cfg.StateDir)
 	if err != nil {
 		return err
@@ -201,6 +216,7 @@ func (c *Client) connectOnce(ctx context.Context) error {
 		return err
 	}
 	defer ws.Close()
+	ws.SetReadLimit(128 << 10)
 
 	var writeMu sync.Mutex
 	send := func(env protocol.Envelope) error {
@@ -267,7 +283,11 @@ func (c *Client) connectOnce(ctx context.Context) error {
 		return fmt.Errorf("auth failed (%s): %s", readyEnv.Type, string(readyEnv.Payload))
 	}
 	var ready protocol.ReadyPayload
-	_ = json.Unmarshal(readyEnv.Payload, &ready)
+	if err := json.Unmarshal(readyEnv.Payload, &ready); err != nil || ready.NodeID != id.DeviceID || ready.ConnectionID != ch.ConnectionID || ready.Generation <= 0 {
+		return errors.New("invalid ready message")
+	}
+	ws.SetReadLimit(4 << 20)
+	onReady()
 
 	// 5. Reconcile any unacknowledged local journal entries right after connecting
 	if items := c.loadJournalItems(); len(items) > 0 {

@@ -103,6 +103,28 @@ func TestPlanOwnerCompareAndSwap(t *testing.T) {
 	}
 	f.assertNoHolds(t)
 }
+func TestArchiveEvidenceRequiresReadback(t *testing.T) {
+	f := newFixture(t)
+	f.exec(t, `INSERT INTO repositories(id,endpoint_id,locator,physical_key,origin) VALUES('remote','ep','/other','local:other','managed')`)
+	f.exec(t, `INSERT INTO batches(id,captured_at,complete,provenance) VALUES('b',1,1,'captured')`)
+	f.exec(t, `INSERT INTO replicas(id,batch_id,repo_id,format,locator,state,meta_json) VALUES
+		('src','b','r','restic','deadbeef','verified','{}'),
+		('dst','b','remote','tar_zst','/other/example','verified','{"setId":"set"}')`)
+	f.exec(t, `INSERT INTO checks(id,replica_id,kind,passed,checked_at,evidence_json) VALUES('c','dst','archive_readback',1,1,'{"setId":"set","sigVerified":true}')`)
+	check := func(eligible bool) {
+		t.Helper()
+		items, err := evaluate(t.Context(), f.db, "owner", PreviewRequest{RepoID: "r", RequireVerifiedRemote: 1}, 0, 0, false)
+		if err != nil || len(items) != 1 || (items[0].reason == "") != eligible {
+			t.Fatalf("expected eligibility %v: %+v %v", eligible, items, err)
+		}
+	}
+	check(false)
+	f.exec(t, `UPDATE checks SET evidence_json=json_set(evidence_json,'$.readbackVersion',1,'$.manifestSha256',lower(hex(zeroblob(32))))`)
+	check(true)
+	f.exec(t, `UPDATE checks SET evidence_json=json_set(evidence_json,'$.setId','different')`)
+	check(false)
+}
+
 func TestGuardFailureBlocksCleanup(t *testing.T) {
 	for _, table := range []string{"protections", "deliveries", "checks", "chain_members"} {
 		t.Run(table, func(t *testing.T) {

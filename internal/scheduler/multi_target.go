@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/ACnoway/duobei/internal/agent"
 	"github.com/ACnoway/duobei/internal/archive"
 	"github.com/ACnoway/duobei/internal/engine"
 	"github.com/ACnoway/duobei/internal/store"
@@ -287,7 +288,7 @@ type ReplicateArchiveSpec struct {
 	TargetRepoPassword string
 	MaxPartBytes       int64
 	WorkDir            string
-	SkipReadback       bool // simulates writable-but-unverified destination
+	SkipReadback       bool // write only; never publish verification evidence
 }
 
 // ReplicateBatchArchive exports a pinned source batch into a signed multi-part offline archive set
@@ -296,22 +297,29 @@ func ReplicateBatchArchive(ctx context.Context, db *store.DB, v *vault.Vault, re
 	if !v.IsUnlocked() {
 		return nil, vault.ErrVaultLocked
 	}
+	if spec.BatchID == "." || !filepath.IsLocal(spec.BatchID) || filepath.Base(spec.BatchID) != spec.BatchID {
+		return nil, archive.ErrUnsafeArchivePath
+	}
 	var srcSnapID, srcLocator, srcSecretRef string
 	var capturedAtMs int64
 	err := db.SQL.QueryRowContext(ctx, `
 		SELECT rpl.locator, rep.locator, rep.secret_ref, b.captured_at
 		FROM replicas rpl
 		JOIN repositories rep ON rep.id = rpl.repo_id
+		JOIN endpoints e ON e.id=rep.endpoint_id AND e.owner_id=?
 		JOIN batches b ON b.id = rpl.batch_id
-		WHERE rpl.batch_id=? AND rpl.repo_id=? AND rpl.state <> 'incomplete' LIMIT 1
-	`, spec.BatchID, spec.SourceRepoID).Scan(&srcSnapID, &srcLocator, &srcSecretRef, &capturedAtMs)
+		WHERE rpl.batch_id=? AND rpl.repo_id=? AND rep.detached_at IS NULL
+		AND rpl.format='restic' AND rpl.state NOT IN ('incomplete','forgotten') LIMIT 1
+	`, spec.OwnerID, spec.BatchID, spec.SourceRepoID).Scan(&srcSnapID, &srcLocator, &srcSecretRef, &capturedAtMs)
 	if err != nil {
 		return nil, fmt.Errorf("resolve source snapshot for archive: %w", err)
 	}
 
 	var dstLocator string
 	var dstCanWrite int
-	err = db.SQL.QueryRowContext(ctx, `SELECT locator, can_write FROM repositories WHERE id=? AND detached_at IS NULL`, spec.TargetRepoID).Scan(&dstLocator, &dstCanWrite)
+	err = db.SQL.QueryRowContext(ctx, `SELECT r.locator, r.can_write FROM repositories r
+		JOIN endpoints e ON e.id=r.endpoint_id WHERE r.id=? AND r.detached_at IS NULL AND e.owner_id=?`,
+		spec.TargetRepoID, spec.OwnerID).Scan(&dstLocator, &dstCanWrite)
 	if err != nil {
 		return nil, fmt.Errorf("load archive target repo: %w", err)
 	}
@@ -330,7 +338,10 @@ func ReplicateBatchArchive(ctx context.Context, db *store.DB, v *vault.Vault, re
 
 	setID := store.NewID("set")
 	setDir := filepath.Join(dstLocator, "archives", spec.BatchID, setID)
-	buildRes, err := archive.BuildSignedArchiveSet(ctx, restic, archive.BuildSpec{
+	if resolved, err := agent.CanonicalPath(setDir); err != nil || resolved != setDir {
+		return nil, archive.ErrUnsafeArchivePath
+	}
+	build := archive.BuildSpec{
 		SetID:              setID,
 		BatchID:            spec.BatchID,
 		CapturedAt:         time.UnixMilli(capturedAtMs).UTC(),
@@ -347,23 +358,72 @@ func ReplicateBatchArchive(ctx context.Context, db *store.DB, v *vault.Vault, re
 		TargetRepoPassword: spec.TargetRepoPassword,
 		SignerID:           signerID,
 		SigningPrivKey:     privKey,
-	})
+	}
+	buildRes, err := archive.BuildSignedArchiveSet(ctx, restic, build)
 	if err != nil {
 		return nil, err
 	}
+	return recordArchiveReplica(ctx, db, spec, build, buildRes)
+}
 
-	now := store.NowMillis()
-	state := "verified"
-	var verifiedAt sql.NullInt64
-	if spec.SkipReadback {
-		state = "unverified"
-	} else {
-		verifiedAt = sql.NullInt64{Int64: now, Valid: true}
+// Verify final storage before starting the transaction. A failed readback or
+// evidence write must not publish the set, replica or delivery as verified.
+func recordArchiveReplica(ctx context.Context, db *store.DB, spec ReplicateArchiveSpec, build archive.BuildSpec, buildRes *archive.BuildResult) (*ReplicateResult, error) {
+	setID, setDir, srcSnapID, signerID := build.SetID, build.OutputSetDir, build.SourceSnapshotID, build.SignerID
+	m := buildRes.Manifest
+	if m.SetID != setID || m.BatchID != spec.BatchID || m.SourceSnapshotID != srcSnapID || m.Format != spec.Format ||
+		m.CapturedAt != build.CapturedAt.UTC().Format(time.RFC3339) || m.SignerID != signerID || m.RecipientID != spec.RecipientID {
+		return nil, errors.New("archive identity does not match replication request")
 	}
+	var pubB64 string
+	if err := db.SQL.QueryRowContext(ctx, `SELECT public_key_b64 FROM signing_keys WHERE id=? AND owner_id=?`, signerID, spec.OwnerID).Scan(&pubB64); err != nil {
+		return nil, fmt.Errorf("resolve trusted archive signer: %w", err)
+	}
+	state := "unverified"
+	var evidence []byte
+	var verifiedAt sql.NullInt64
+	if !spec.SkipReadback {
+		key, err := base64.StdEncoding.DecodeString(pubB64)
+		if err != nil {
+			return nil, archive.ErrSignatureInvalid
+		}
+		readback, err := archive.VerifyArchiveReadback(ctx, setDir, key, buildRes)
+		if err != nil {
+			return nil, fmt.Errorf("archive readback failed: %w", err)
+		}
+		evidence, err = json.Marshal(readback)
+		if err != nil {
+			return nil, err
+		}
+		state = "verified"
+		verifiedAt = sql.NullInt64{Int64: store.NowMillis(), Valid: true}
+	}
+	now := store.NowMillis()
 
 	replicaID := store.NewID("rpl")
-	err = db.WithTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `
+	err := db.WithTx(ctx, func(tx *sql.Tx) error {
+		// Recheck the owner, destination and pinned signer after a long read.
+		var locator string
+		if err := tx.QueryRowContext(ctx, `SELECT r.locator FROM repositories r JOIN endpoints e ON e.id=r.endpoint_id
+			JOIN signing_keys sk ON sk.owner_id=e.owner_id AND sk.id=? AND sk.public_key_b64=?
+			WHERE r.id=? AND e.owner_id=? AND r.can_write=1 AND r.detached_at IS NULL`,
+			signerID, pubB64, spec.TargetRepoID, spec.OwnerID).Scan(&locator); err != nil {
+			return err
+		}
+		if setDir != filepath.Join(locator, "archives", spec.BatchID, setID) {
+			return archive.ErrUnsafeArchivePath
+		}
+		insert := func(query string, args ...any) error {
+			res, err := tx.ExecContext(ctx, query, args...)
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil || n != 1 {
+				return errors.New("archive record not persisted")
+			}
+			return nil
+		}
+		if err := insert(`
 			INSERT INTO archive_sets(id, batch_id, repo_id, format, source_snapshot_id, target_snapshot_id, signer_id, recipient_id, manifest_path, sig_path, state, total_bytes, part_count, created_at, verified_at)
 			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		`, setID, spec.BatchID, spec.TargetRepoID, spec.Format, srcSnapID, buildRes.Manifest.TargetSnapshotID,
@@ -371,14 +431,14 @@ func ReplicateBatchArchive(ctx context.Context, db *store.DB, v *vault.Vault, re
 			return err
 		}
 		for _, p := range buildRes.Manifest.Parts {
-			if _, err := tx.ExecContext(ctx, `
+			if err := insert(`
 				INSERT INTO archive_parts(set_id, ordinal, name, bytes, sha256, remote_path, verified_at)
 				VALUES(?,?,?,?,?,?,?)
 			`, setID, p.Index, p.Name, p.Bytes, p.SHA256, filepath.Join(setDir, p.Name), verifiedAt); err != nil {
 				return err
 			}
 		}
-		meta, _ := json.Marshal(map[string]any{
+		meta, err := json.Marshal(map[string]any{
 			"setId":            setID,
 			"format":           spec.Format,
 			"parts":            len(buildRes.Manifest.Parts),
@@ -387,21 +447,25 @@ func ReplicateBatchArchive(ctx context.Context, db *store.DB, v *vault.Vault, re
 			"targetSnapshotId": buildRes.Manifest.TargetSnapshotID,
 			"manifestPath":     buildRes.ManifestPath,
 		})
-		if _, err := tx.ExecContext(ctx, `
+		if err != nil {
+			return err
+		}
+		if err := insert(`
 			INSERT INTO replicas(id, batch_id, repo_id, format, locator, state, meta_json)
 			VALUES(?,?,?,?,?,?,?)
 		`, replicaID, spec.BatchID, spec.TargetRepoID, spec.Format, setDir, state, string(meta)); err != nil {
 			return err
 		}
-		if !spec.SkipReadback {
-			evid, _ := json.Marshal(map[string]any{"setId": setID, "parts": len(buildRes.Manifest.Parts), "sigVerified": true})
-			_, _ = tx.ExecContext(ctx, `
+		if verifiedAt.Valid {
+			if err := insert(`
 				INSERT INTO checks(id, replica_id, kind, passed, checked_at, evidence_json)
 				VALUES(?,?, 'archive_readback', 1, ?, ?)
-			`, store.NewID("chk"), replicaID, now, string(evid))
+			`, store.NewID("chk"), replicaID, verifiedAt.Int64, string(evidence)); err != nil {
+				return err
+			}
 		}
 		if spec.FlowID != "" && spec.StepID != "" {
-			_, _ = tx.ExecContext(ctx, `
+			return insert(`
 				INSERT INTO deliveries(flow_id, rev, step_id, target_id, batch_id, state, output_id, required)
 				VALUES(?,?,?,?,?,?,?,1)
 				ON CONFLICT(flow_id, step_id, target_id, batch_id) DO UPDATE SET state=excluded.state, output_id=excluded.output_id

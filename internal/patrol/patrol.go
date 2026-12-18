@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/smtp"
@@ -30,7 +31,7 @@ type PatrolResult struct {
 
 // RunPatrol executes a repository health check (structural or full read-data) and checks evidence freshness,
 // emitting deduplicated firing or recovery alerts across configured Webhook/Telegram/Email channels.
-func RunPatrol(ctx context.Context, db *store.DB, v *vault.Vault, restic *engine.ResticEngine, workDir, policyID string) (*PatrolResult, error) {
+func RunPatrol(ctx context.Context, db *store.DB, v *vault.Vault, restic *engine.ResticEngine, workDir, policyID, actor string) (*PatrolResult, error) {
 	if !v.IsUnlocked() {
 		return nil, vault.ErrVaultLocked
 	}
@@ -44,8 +45,13 @@ func RunPatrol(ctx context.Context, db *store.DB, v *vault.Vault, restic *engine
 		SELECT p.owner_id, p.repo_id, p.kind, p.max_evidence_age_hours, r.locator, r.secret_ref
 		FROM patrol_policies p
 		JOIN repositories r ON r.id = p.repo_id
-		WHERE p.id = ? AND r.detached_at IS NULL
-	`, policyID).Scan(&ownerID, &repoID, &kind, &maxAgeHours, &locator, &secretRef)
+		JOIN endpoints e ON e.id=r.endpoint_id AND e.owner_id=p.owner_id
+		JOIN credentials c ON c.id=r.secret_ref AND c.owner_id=p.owner_id AND c.revoked_at IS NULL
+		WHERE p.id = ? AND p.owner_id=? AND r.detached_at IS NULL
+	`, policyID, actor).Scan(&ownerID, &repoID, &kind, &maxAgeHours, &locator, &secretRef)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
 	if err != nil {
 		return nil, fmt.Errorf("load patrol policy: %w", err)
 	}
@@ -95,7 +101,7 @@ func RunPatrol(ctx context.Context, db *store.DB, v *vault.Vault, restic *engine
 		evidenceExpired = false
 	}
 
-	_, _ = db.SQL.ExecContext(ctx, `UPDATE patrol_policies SET last_run_at=?, last_state=? WHERE id=?`, now, state, policyID)
+	_, _ = db.SQL.ExecContext(ctx, `UPDATE patrol_policies SET last_run_at=?, last_state=? WHERE id=? AND owner_id=?`, now, state, policyID, actor)
 
 	// Record check evidence against latest replica of this repository (if any)
 	var latestReplicaID string

@@ -465,6 +465,9 @@ func (s *Server) handleCreateReceiver(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", "", false)
 		return
 	}
+	if req.NodeID != nil && !s.requireOwnedNode(w, r, *req.NodeID, true) {
+		return
+	}
 	dir, err := s.localPath(r.Context(), req.DataDir, s.agentCfg.AllowedRepos)
 	if err != nil || agent.CheckEmptyDir(dir) != nil {
 		denyLocalPath(w, r, "dataDir")
@@ -490,7 +493,8 @@ func (s *Server) handleCreateReceiver(w http.ResponseWriter, r *http.Request) {
 func (s *Server) validReceiverPath(r *http.Request) bool {
 	id := r.PathValue("id")
 	var dir, sentinel string
-	err := s.db.SQL.QueryRowContext(r.Context(), `SELECT data_dir, sentinel_file FROM managed_receivers WHERE id=? AND owner_id=?`, id, getSession(r.Context()).UserID).Scan(&dir, &sentinel)
+	err := s.db.SQL.QueryRowContext(r.Context(), `SELECT data_dir, sentinel_file FROM managed_receivers m WHERE id=? AND owner_id=?
+		AND (node_id IS NULL OR EXISTS (SELECT 1 FROM nodes n WHERE n.id=m.node_id AND n.owner_id=m.owner_id AND n.is_local=1 AND n.revoked_at IS NULL))`, id, getSession(r.Context()).UserID).Scan(&dir, &sentinel)
 	if err != nil || sentinel != filepath.Join(dir, ".duobei-mount-sentinel") {
 		return false
 	}
@@ -575,6 +579,10 @@ func (s *Server) handleCreatePatrol(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", "", false)
 		return
 	}
+	if _, ownerID, err := s.loadRepoWithOwner(r.Context(), req.RepoID); err != nil || ownerID != sess.UserID {
+		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "仓库不存在", "repoId", "", false)
+		return
+	}
 	if req.Kind == "" {
 		req.Kind = "structural"
 	}
@@ -598,7 +606,11 @@ func (s *Server) handleCreatePatrol(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRunPatrol(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	res, err := patrol.RunPatrol(r.Context(), s.db, s.vault, s.restic, s.agentCfg.WorkDir, id)
+	res, err := patrol.RunPatrol(r.Context(), s.db, s.vault, s.restic, s.agentCfg.WorkDir, id, getSession(r.Context()).UserID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "巡检策略或仓库不可用", "", "", false)
+		return
+	}
 	if err != nil {
 		writeErr(w, r, http.StatusUnprocessableEntity, "PATROL_FAILED", err.Error(), "", "", true)
 		return

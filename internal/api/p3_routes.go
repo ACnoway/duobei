@@ -45,11 +45,15 @@ func (s *Server) verifyReAuth(r *http.Request, adminPassword string) bool {
 	return auth.VerifyPassword(adminPassword, hash)
 }
 
+// Imported batches have no flow: derive their visibility from owned repositories.
+const ownedBatches = `SELECT b.id, b.flow_id, b.captured_at, b.complete, b.provenance
+	FROM batches b WHERE (b.flow_id IS NULL OR EXISTS (SELECT 1 FROM flows f WHERE f.id=b.flow_id AND f.owner_id=?))
+	AND EXISTS (SELECT 1 FROM replicas p JOIN repositories r ON r.id=p.repo_id
+		JOIN endpoints e ON e.id=r.endpoint_id WHERE p.batch_id=b.id AND e.owner_id=?)`
+
 func (s *Server) handleListBatches(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.db.SQL.QueryContext(r.Context(), `
-		SELECT id, flow_id, captured_at, complete, provenance
-		FROM batches ORDER BY captured_at DESC, id DESC LIMIT 100
-	`)
+	actor := getSession(r.Context()).UserID
+	rows, err := s.db.SQL.QueryContext(r.Context(), ownedBatches+` ORDER BY b.captured_at DESC, b.id DESC LIMIT 100`, actor, actor)
 	if err != nil {
 		writeErr(w, r, http.StatusInternalServerError, "DB_ERROR", err.Error(), "", "", false)
 		return
@@ -77,8 +81,9 @@ func (s *Server) handleGetBatchReplicas(w http.ResponseWriter, r *http.Request) 
 	var b store.Batch
 	var flw sql.NullString
 	var comp int
-	err := s.db.SQL.QueryRowContext(r.Context(), `SELECT id, flow_id, captured_at, complete, provenance FROM batches WHERE id=?`, batchID).Scan(&b.ID, &flw, &b.CapturedAt, &comp, &b.Provenance)
-	if errors.Is(err, sql.ErrNoRows) {
+	actor := getSession(r.Context()).UserID
+	err := s.db.SQL.QueryRowContext(r.Context(), ownedBatches+` AND b.id=?`, actor, actor, batchID).Scan(&b.ID, &flw, &b.CapturedAt, &comp, &b.Provenance)
+	if err != nil {
 		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "批次不存在", "", "", false)
 		return
 	}
@@ -92,8 +97,9 @@ func (s *Server) handleGetBatchReplicas(w http.ResponseWriter, r *http.Request) 
 		SELECT r.id, r.repo_id, rep.name, r.format, r.locator, r.state, r.meta_json
 		FROM replicas r
 		JOIN repositories rep ON rep.id = r.repo_id
-		WHERE r.batch_id = ?
-	`, batchID)
+		JOIN endpoints e ON e.id=rep.endpoint_id
+		WHERE r.batch_id = ? AND e.owner_id=?
+	`, batchID, actor)
 	if err != nil {
 		writeErr(w, r, http.StatusInternalServerError, "DB_ERROR", err.Error(), "", "", false)
 		return
@@ -164,6 +170,29 @@ func (s *Server) handleReplicateBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.RunnerNodeID != "" && !s.requireOwnedNode(w, r, req.RunnerNodeID, true) {
+		return
+	}
+	// Validate both sides and any bound step before the scheduler reads credentials.
+	var authorized int
+	if err := s.db.SQL.QueryRowContext(r.Context(), `
+		SELECT 1 FROM batches b JOIN replicas p ON p.batch_id=b.id
+		JOIN repositories src ON src.id=p.repo_id AND src.detached_at IS NULL
+		JOIN repositories dst ON dst.id=? AND dst.detached_at IS NULL
+		JOIN endpoints a ON a.id=src.endpoint_id JOIN endpoints z ON z.id=dst.endpoint_id AND z.owner_id=a.owner_id
+		JOIN credentials c ON c.id=src.secret_ref AND c.owner_id=a.owner_id
+		WHERE a.owner_id=? AND b.id=? AND src.id=? AND p.format='restic' AND p.state NOT IN ('incomplete','forgotten')
+		AND (dst.secret_ref IS NULL OR EXISTS (SELECT 1 FROM credentials d WHERE d.id=dst.secret_ref AND d.owner_id=a.owner_id))
+		AND (b.flow_id IS NULL OR EXISTS (SELECT 1 FROM flows f WHERE f.id=b.flow_id AND f.owner_id=a.owner_id))
+		AND ((?='' AND ?='') OR EXISTS (
+			SELECT 1 FROM flow_steps s JOIN flows f ON f.id=s.flow_id JOIN nodes n ON n.id=s.runner_id
+			WHERE f.owner_id=a.owner_id AND s.flow_id=? AND s.rev=? AND s.step_id=?
+			AND s.source_id=src.id AND s.target_id=dst.id AND n.owner_id=a.owner_id AND n.revoked_at IS NULL
+			AND n.is_local=1 AND (?='' OR n.id=?)))`, req.TargetRepoID, sess.UserID, req.BatchID, req.SourceRepoID,
+		req.FlowID, req.StepID, req.FlowID, req.FlowRev, req.StepID, req.RunnerNodeID, req.RunnerNodeID).Scan(&authorized); err != nil {
+		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "复制所需的批次、仓库或步骤不可用", "", "", false)
+		return
+	}
 	var res *scheduler.ReplicateResult
 	var err error
 	if req.Mode == "archive" {
@@ -231,6 +260,10 @@ func (s *Server) handleExportKit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", "", false)
 		return
 	}
+	if !s.authBudget.acquire(w, r) {
+		return
+	}
+	defer s.authBudget.release()
 	if !s.verifyReAuth(r, req.AdminPassword) {
 		_ = s.db.RecordAudit(r.Context(), sess.UserID, "kit.export", repoID, "deny:reauth_failed", getReqID(r.Context()))
 		writeErr(w, r, http.StatusForbidden, "REAUTH_REQUIRED", "导出恢复包需要重新验证管理员登录密码", "adminPassword", "", false)
@@ -313,8 +346,8 @@ func (s *Server) handleCreateSelfBackup(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleListSelfBackups(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.db.SQL.QueryContext(r.Context(), `
 		SELECT id, file_path, sha256, bytes, schema_version, vault_key_version, created_at
-		FROM self_backups ORDER BY created_at DESC LIMIT 30
-	`)
+		FROM self_backups WHERE actor=? ORDER BY created_at DESC LIMIT 30
+	`, getSession(r.Context()).UserID)
 	if err != nil {
 		writeErr(w, r, http.StatusInternalServerError, "DB_ERROR", err.Error(), "", "", false)
 		return
@@ -367,7 +400,12 @@ func (s *Server) handleMaintenanceExecute(w http.ResponseWriter, r *http.Request
 		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", "", false)
 		return
 	}
-	if !s.verifyReAuth(r, req.AdminPassword) {
+	if !s.authBudget.acquire(w, r) {
+		return
+	}
+	verified := s.verifyReAuth(r, req.AdminPassword)
+	s.authBudget.release()
+	if !verified {
 		_ = s.db.RecordAudit(r.Context(), sess.UserID, "maintenance.execute", req.PlanID, "deny:reauth_failed", getReqID(r.Context()))
 		writeErr(w, r, http.StatusForbidden, "REAUTH_REQUIRED", "执行手动维护需要重新验证管理员登录密码", "adminPassword", "", false)
 		return

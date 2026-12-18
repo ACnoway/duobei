@@ -106,6 +106,11 @@ func evaluate(ctx context.Context, db *store.DB, actor string, req PreviewReques
 		  JOIN endpoints ep ON ep.id=dest.endpoint_id AND ep.owner_id=?
 		  JOIN checks c ON c.replica_id=remote.id AND c.passed=1 AND c.checked_at>=?
 		  WHERE remote.batch_id=r.batch_id AND dest.physical_key<>src.physical_key AND remote.state='verified'
+		  AND (remote.format='restic' OR (c.kind='archive_readback'
+		    AND json_extract(c.evidence_json,'$.readbackVersion')=1
+		    AND json_extract(c.evidence_json,'$.sigVerified')=1
+		    AND length(json_extract(c.evidence_json,'$.manifestSha256'))=64
+		    AND json_extract(c.evidence_json,'$.setId')=json_extract(remote.meta_json,'$.setId')))
 		  AND NOT EXISTS(SELECT 1 FROM maintenance_holds h WHERE h.repo_id=dest.id)
 		  AND NOT EXISTS(SELECT 1 FROM checks newer WHERE newer.replica_id=remote.id AND newer.passed=0 AND newer.checked_at>=c.checked_at))
 		FROM replicas r JOIN batches b ON b.id=r.batch_id JOIN repositories src ON src.id=r.repo_id

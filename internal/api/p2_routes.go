@@ -135,6 +135,21 @@ type hookCreateRequest struct {
 	Body           string   `json:"body"`
 }
 
+// Never trust a node reference supplied by a client or a pre-upgrade record.
+func (s *Server) requireOwnedNode(w http.ResponseWriter, r *http.Request, id string, localOnly bool) bool {
+	var local bool
+	err := s.db.SQL.QueryRowContext(r.Context(), `SELECT is_local FROM nodes WHERE id=? AND owner_id=? AND revoked_at IS NULL`, id, getSession(r.Context()).UserID).Scan(&local)
+	if err != nil {
+		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "节点不存在或已吊销", "nodeId", "", false)
+		return false
+	}
+	if localOnly && !local {
+		writeErr(w, r, http.StatusNotImplemented, "REMOTE_EXECUTION_UNAVAILABLE", "远端执行尚未接通，禁止回退到控制面本机", "nodeId", "", false)
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleListHooks(w http.ResponseWriter, r *http.Request) {
 	sess := getSession(r.Context())
 	rows, err := s.db.SQL.QueryContext(r.Context(), `
@@ -180,6 +195,9 @@ func (s *Server) handleCreateHook(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(req.Name) == "" || strings.TrimSpace(req.NodeID) == "" || strings.TrimSpace(req.Body) == "" {
 		writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_HOOK", "名称、执行节点与脚本正文不能为空", "", "", false)
+		return
+	}
+	if !s.requireOwnedNode(w, r, req.NodeID, false) {
 		return
 	}
 	if req.Phase == "" {
@@ -235,10 +253,10 @@ func (s *Server) handleAddHookVersion(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", "", false)
 		return
 	}
-	var ownerID string
+	var ownerID, nodeID string
 	var curRev int
-	err := s.db.SQL.QueryRowContext(r.Context(), `SELECT owner_id, active_rev FROM hooks WHERE id=?`, hookID).Scan(&ownerID, &curRev)
-	if errors.Is(err, sql.ErrNoRows) {
+	err := s.db.SQL.QueryRowContext(r.Context(), `SELECT owner_id, node_id, active_rev FROM hooks WHERE id=?`, hookID).Scan(&ownerID, &nodeID, &curRev)
+	if err != nil {
 		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "脚本不存在", "", "", false)
 		return
 	}
@@ -247,6 +265,9 @@ func (s *Server) handleAddHookVersion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.requireOwnedNode(w, r, nodeID, false) {
+		return
+	}
 	newRev := curRev + 1
 	if req.Interpreter == "" {
 		req.Interpreter = "/bin/sh"
@@ -299,12 +320,15 @@ func (s *Server) handleRunHook(w http.ResponseWriter, r *http.Request) {
 		JOIN hook_versions v ON v.hook_id = h.id AND v.rev = h.active_rev
 		WHERE h.id = ?
 	`, hookID).Scan(&ownerID, &nodeID, &phase, &rev, &interp, &argsJSON, &workdir, &timeout, &runAs)
-	if errors.Is(err, sql.ErrNoRows) {
+	if err != nil {
 		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "脚本不存在", "", "", false)
 		return
 	}
 	if err := s.auth.AuthorizeResource(r.Context(), sess.UserID, "hook.run", hookID, ownerID, getReqID(r.Context())); err != nil {
 		writeErr(w, r, http.StatusForbidden, "FORBIDDEN", "无权运行该脚本", "", "", false)
+		return
+	}
+	if !s.requireOwnedNode(w, r, nodeID, true) {
 		return
 	}
 	var bodyBytes []byte
@@ -485,7 +509,7 @@ func (s *Server) handleRetryStepRun(w http.ResponseWriter, r *http.Request) {
 	stepRunID := r.PathValue("id")
 	var flowID string
 	var rev int
-	if err := s.db.SQL.QueryRowContext(r.Context(), `SELECT flow_id, rev FROM step_runs WHERE id=?`, stepRunID).Scan(&flowID, &rev); err != nil {
+	if err := s.db.SQL.QueryRowContext(r.Context(), `SELECT sr.flow_id, sr.rev FROM step_runs sr JOIN flows f ON f.id=sr.flow_id WHERE sr.id=? AND f.owner_id=?`, stepRunID, sess.UserID).Scan(&flowID, &rev); err != nil {
 		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "步骤运行记录不存在", "", "", false)
 		return
 	}

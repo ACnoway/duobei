@@ -7,6 +7,7 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
 	"encoding/binary"
@@ -129,7 +130,9 @@ func OpenSession(ctx context.Context, db *store.DB, ownerID, routeID string, ttl
 		SELECT id, owner_id, name, source_node_id, target_node_id, target_addr, enabled,
 		       only_on_direct_failure, quota_bytes, used_bytes, max_session_ttl_sec,
 		       last_direct_probe_ok, last_direct_probe_at, last_direct_error, created_at
-		FROM relay_routes WHERE id=? AND owner_id=?
+		FROM relay_routes r WHERE id=? AND owner_id=?
+		AND EXISTS (SELECT 1 FROM nodes n WHERE n.id=r.source_node_id AND n.owner_id=r.owner_id)
+		AND EXISTS (SELECT 1 FROM nodes n WHERE n.id=r.target_node_id AND n.owner_id=r.owner_id)
 	`, routeID, ownerID).Scan(
 		&r.ID, &r.OwnerID, &r.Name, &r.SourceNodeID, &r.TargetNodeID, &r.TargetAddr, &en,
 		&onlyFail, &r.QuotaBytes, &r.UsedBytes, &r.MaxSessionTTLSec,
@@ -162,8 +165,8 @@ func OpenSession(ctx context.Context, db *store.DB, ownerID, routeID string, ttl
 		okInt = 1
 	}
 	_, _ = db.SQL.ExecContext(ctx, `
-		UPDATE relay_routes SET last_direct_probe_ok=?, last_direct_probe_at=?, last_direct_error=? WHERE id=?
-	`, okInt, diag.ProbedAt, diag.Error, r.ID)
+		UPDATE relay_routes SET last_direct_probe_ok=?, last_direct_probe_at=?, last_direct_error=? WHERE id=? AND owner_id=?
+	`, okInt, diag.ProbedAt, diag.Error, r.ID, ownerID)
 
 	if r.OnlyOnDirectFailure && diag.Reachable {
 		return nil, &diag, ErrDirectPathHealthy
@@ -221,7 +224,7 @@ func OpenSession(ctx context.Context, db *store.DB, ownerID, routeID string, ttl
 
 // ForwardFrame accounts and forwards an opaque E2EE ciphertext frame through an active relay session.
 // The gateway NEVER decrypts payload or holds repository credentials, and NEVER stores it as a replica.
-func ForwardFrame(ctx context.Context, db *store.DB, sessionID, sessionToken string, seq int, ciphertextB64 string) (*ForwardResult, error) {
+func ForwardFrame(ctx context.Context, db *store.DB, ownerID, sessionID, sessionToken string, seq int, ciphertextB64 string) (*ForwardResult, error) {
 	cipherBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(ciphertextB64))
 	if err != nil || len(cipherBytes) == 0 {
 		return nil, errors.New("ciphertext must be non-empty base64")
@@ -240,9 +243,11 @@ func ForwardFrame(ctx context.Context, db *store.DB, sessionID, sessionToken str
 		       s.quota_bytes, s.bytes_transferred, s.expires_at,
 		       r.quota_bytes, r.used_bytes, r.enabled
 		FROM relay_sessions s
-		JOIN relay_routes r ON r.id = s.route_id
-		WHERE s.id = ?
-	`, sessionID).Scan(
+		JOIN relay_routes r ON r.id=s.route_id AND r.owner_id=s.owner_id AND r.source_node_id=s.source_node_id AND r.target_node_id=s.target_node_id
+		JOIN nodes a ON a.id=s.source_node_id AND a.owner_id=s.owner_id
+		JOIN nodes b ON b.id=s.target_node_id AND b.owner_id=s.owner_id
+		WHERE s.id=? AND s.owner_id=?
+	`, sessionID, ownerID).Scan(
 		&routeID, &srcID, &dstID, &tokHash, &state,
 		&sessQuota, &sessUsed, &expiresAt,
 		&routeQuota, &routeUsed, &routeEnabled,
@@ -253,37 +258,47 @@ func ForwardFrame(ctx context.Context, db *store.DB, sessionID, sessionToken str
 	if err != nil {
 		return nil, err
 	}
-	if auth.HashToken(sessionToken) != tokHash {
+	if subtle.ConstantTimeCompare([]byte(auth.HashToken(sessionToken)), []byte(tokHash)) != 1 {
 		return nil, ErrRelayTokenInvalid
 	}
 	if state != "active" || routeEnabled == 0 {
 		return nil, ErrRelaySessionClosed
 	}
 	if now > expiresAt {
-		_, _ = db.SQL.ExecContext(ctx, `UPDATE relay_sessions SET state='expired', closed_at=? WHERE id=?`, now, sessionID)
+		_, _ = db.SQL.ExecContext(ctx, `UPDATE relay_sessions SET state='expired', closed_at=? WHERE id=? AND owner_id=? AND state='active'`, now, sessionID, ownerID)
 		return nil, ErrRelaySessionClosed
 	}
 	if revoked, err := isAnyNodeRevoked(ctx, db, srcID, dstID); err != nil {
 		return nil, err
 	} else if revoked {
-		_, _ = db.SQL.ExecContext(ctx, `UPDATE relay_sessions SET state='revoked', closed_at=? WHERE id=?`, now, sessionID)
+		_, _ = db.SQL.ExecContext(ctx, `UPDATE relay_sessions SET state='revoked', closed_at=? WHERE id=? AND owner_id=? AND state='active'`, now, sessionID, ownerID)
 		return nil, ErrRelayDeviceRevoked
 	}
 
 	// Enforce hard traffic quota BEFORE forwarding bytes
-	if sessUsed+frameLen > sessQuota || routeUsed+frameLen > routeQuota {
-		_, _ = db.SQL.ExecContext(ctx, `UPDATE relay_sessions SET state='quota_exceeded', closed_at=? WHERE id=?`, now, sessionID)
+	if frameLen > sessQuota-sessUsed || frameLen > routeQuota-routeUsed {
+		_, _ = db.SQL.ExecContext(ctx, `UPDATE relay_sessions SET state='quota_exceeded', closed_at=? WHERE id=? AND owner_id=? AND state='active'`, now, sessionID, ownerID)
 		return nil, ErrRelayQuotaExceeded
 	}
 
 	newSessUsed := sessUsed + frameLen
 	newRouteUsed := routeUsed + frameLen
 	if err := db.WithTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `UPDATE relay_sessions SET bytes_transferred=? WHERE id=?`, newSessUsed, sessionID); err != nil {
+		res, err := tx.ExecContext(ctx, `UPDATE relay_sessions SET bytes_transferred=? WHERE id=? AND owner_id=? AND state='active' AND bytes_transferred=? AND expires_at>?`, newSessUsed, sessionID, ownerID, sessUsed, store.NowMillis())
+		if err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE relay_routes SET used_bytes=? WHERE id=?`, newRouteUsed, routeID)
-		return err
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return ErrRelaySessionClosed
+		}
+		res, err = tx.ExecContext(ctx, `UPDATE relay_routes SET used_bytes=? WHERE id=? AND owner_id=? AND enabled=1 AND used_bytes=? AND quota_bytes>=?`, newRouteUsed, routeID, ownerID, routeUsed, newRouteUsed)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return ErrRelaySessionClosed
+		}
+		return nil
 	}); err != nil {
 		return nil, err
 	}
@@ -305,14 +320,21 @@ func ForwardFrame(ctx context.Context, db *store.DB, sessionID, sessionToken str
 
 // CloseSession transitions an active session to 'completed' or 'interrupted'.
 // On interruption, only this hop needs retry — upstream completed replicas remain untouched.
-func CloseSession(ctx context.Context, db *store.DB, sessionID, targetState string) error {
+func CloseSession(ctx context.Context, db *store.DB, ownerID, sessionID, targetState string) error {
 	if targetState != "completed" && targetState != "interrupted" && targetState != "revoked" {
 		return fmt.Errorf("invalid close state %q", targetState)
 	}
-	_, err := db.SQL.ExecContext(ctx, `
-		UPDATE relay_sessions SET state=?, closed_at=? WHERE id=? AND state='active'
-	`, targetState, store.NowMillis(), sessionID)
-	return err
+	res, err := db.SQL.ExecContext(ctx, `
+		UPDATE relay_sessions SET state=?, closed_at=? WHERE id=? AND owner_id=? AND state='active'
+		AND EXISTS (SELECT 1 FROM relay_routes r WHERE r.id=relay_sessions.route_id AND r.owner_id=relay_sessions.owner_id)
+	`, targetState, store.NowMillis(), sessionID, ownerID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return store.ErrNotFound
+	}
+	return nil
 }
 
 // RevokeNodeSessions immediately terminates all active relay sessions involving a revoked node.

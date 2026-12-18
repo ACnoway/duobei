@@ -398,6 +398,9 @@ func (s *Server) handleCreateRelayRoute(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, r, http.StatusBadRequest, "MISSING_FIELDS", "name、sourceNodeId、targetNodeId、targetAddr 与正数 quotaBytes 均为必填项", "", "", false)
 		return
 	}
+	if !s.requireOwnedNode(w, r, req.SourceNodeID, false) || !s.requireOwnedNode(w, r, req.TargetNodeID, false) {
+		return
+	}
 	onlyFail := 1
 	if req.OnlyOnDirectFailure != nil && !*req.OnlyOnDirectFailure {
 		onlyFail = 0
@@ -439,23 +442,18 @@ func (s *Server) handlePatchRelayRoute(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", "", false)
 		return
 	}
-	if req.Enabled != nil {
-		en := 0
-		if *req.Enabled {
-			en = 1
-		}
-		res, err := s.db.SQL.ExecContext(r.Context(), `UPDATE relay_routes SET enabled=? WHERE id=? AND owner_id=?`, en, id, sess.UserID)
-		if err != nil {
-			writeErr(w, r, http.StatusInternalServerError, "DB_ERROR", err.Error(), "", "", false)
-			return
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "中继路由不存在", "", "", false)
-			return
-		}
+	if req.QuotaBytes != nil && *req.QuotaBytes <= 0 {
+		writeErr(w, r, http.StatusBadRequest, "INVALID_QUOTA", "配额必须为正数", "quotaBytes", "", false)
+		return
 	}
-	if req.QuotaBytes != nil && *req.QuotaBytes > 0 {
-		_, _ = s.db.SQL.ExecContext(r.Context(), `UPDATE relay_routes SET quota_bytes=? WHERE id=? AND owner_id=?`, *req.QuotaBytes, id, sess.UserID)
+	res, err := s.db.SQL.ExecContext(r.Context(), `UPDATE relay_routes SET enabled=COALESCE(?,enabled), quota_bytes=COALESCE(?,quota_bytes) WHERE id=? AND owner_id=?`, req.Enabled, req.QuotaBytes, id, sess.UserID)
+	if err != nil {
+		writeErr(w, r, http.StatusInternalServerError, "DB_ERROR", err.Error(), "", "", false)
+		return
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "中继路由不存在", "", "", false)
+		return
 	}
 	_ = s.db.RecordAudit(r.Context(), sess.UserID, "relay_route.patch", id, "ok", getReqID(r.Context()))
 	writeJSON(w, http.StatusOK, map[string]any{"id": id, "updated": true})
@@ -509,11 +507,13 @@ func (s *Server) handleForwardRelayFrame(w http.ResponseWriter, r *http.Request)
 		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", "", false)
 		return
 	}
-	res, err := relay.ForwardFrame(r.Context(), s.db, sessID, req.SessionToken, req.Seq, req.CiphertextB64)
+	res, err := relay.ForwardFrame(r.Context(), s.db, getSession(r.Context()).UserID, sessID, req.SessionToken, req.Seq, req.CiphertextB64)
 	if err != nil {
 		code := "RELAY_FORWARD_FAILED"
 		status := http.StatusBadRequest
 		switch {
+		case errors.Is(err, store.ErrNotFound):
+			code, status = "NOT_FOUND", http.StatusNotFound
 		case errors.Is(err, relay.ErrRelayQuotaExceeded):
 			code, status = "RELAY_QUOTA_EXCEEDED", http.StatusTooManyRequests
 		case errors.Is(err, relay.ErrRelayDeviceRevoked):
@@ -541,7 +541,11 @@ func (s *Server) handleCloseRelaySession(w http.ResponseWriter, r *http.Request)
 	if req.State == "" {
 		req.State = "completed"
 	}
-	if err := relay.CloseSession(r.Context(), s.db, sessID, req.State); err != nil {
+	if err := relay.CloseSession(r.Context(), s.db, getSession(r.Context()).UserID, sessID, req.State); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "中继会话不存在或已关闭", "", "", false)
+			return
+		}
 		writeErr(w, r, http.StatusBadRequest, "RELAY_CLOSE_FAILED", err.Error(), "", "", false)
 		return
 	}

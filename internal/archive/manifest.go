@@ -1,6 +1,8 @@
 package archive
 
 import (
+	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -9,8 +11,73 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 )
+
+// ReadbackEvidence distinguishes a complete, signed disk read from older
+// archive_readback records that only reflected a successful write.
+type ReadbackEvidence struct {
+	ReadbackVersion int    `json:"readbackVersion"`
+	SetID           string `json:"setId"`
+	ManifestSHA256  string `json:"manifestSha256"`
+	SigVerified     bool   `json:"sigVerified"`
+	Parts           int    `json:"parts"`
+	TotalBytes      int64  `json:"totalBytes"`
+}
+
+// VerifyArchiveReadback reopens the final set without decrypting it. Compare
+// the exact signed bytes with this build, not just an otherwise valid signature
+// from the same signer on another batch, recipient or version.
+func VerifyArchiveReadback(ctx context.Context, dir string, key ed25519.PublicKey, build *BuildResult) (*ReadbackEvidence, error) {
+	if build == nil || build.ManifestPath != filepath.Join(dir, "manifest.json") || build.SigPath != filepath.Join(dir, "manifest.sig") {
+		return nil, ErrUnsafeArchivePath
+	}
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() {
+		return nil, ErrUnsafeArchivePath
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	var m Manifest
+	raw, _, err := readSignedManifest(root, key, &m)
+	if err != nil {
+		return nil, err
+	}
+	expected, err := json.MarshalIndent(build.Manifest, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	if m.Schema != 1 || !bytes.Equal(raw, expected) {
+		return nil, fmt.Errorf("archive manifest does not match the signed build")
+	}
+	if err := validateParts(m.Parts); err != nil {
+		return nil, err
+	}
+	var total int64
+	for _, part := range m.Parts {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if part.Bytes > build.TotalBytes-total {
+			return nil, ErrPartMissingOrCorrupt
+		}
+		ok, err := verifyFileHash(root, part)
+		if err != nil || !ok {
+			return nil, fmt.Errorf("%w: %s", ErrPartMissingOrCorrupt, part.Name)
+		}
+		total += part.Bytes
+	}
+	if total != build.TotalBytes {
+		return nil, ErrPartMissingOrCorrupt
+	}
+	digest := sha256.Sum256(raw)
+	return &ReadbackEvidence{ReadbackVersion: 1, SetID: m.SetID, ManifestSHA256: hex.EncodeToString(digest[:]),
+		SigVerified: true, Parts: len(m.Parts), TotalBytes: total}, nil
+}
 
 func openRegularFile(root *os.Root, name string) (*os.File, error) {
 	info, err := root.Lstat(name)

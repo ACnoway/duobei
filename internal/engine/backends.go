@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ACnoway/duobei/internal/outbound"
 )
 
 type EndpointProbeResult struct {
@@ -69,26 +71,30 @@ func ProbeEndpoint(ctx context.Context, kind string, configJSON json.RawMessage,
 			break
 		}
 		parsed, err := url.Parse(rawURL)
-		if err != nil || parsed.Host == "" {
+		if err != nil || parsed.Hostname() == "" || parsed.User != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 			res.SafeError = "invalid endpoint URL"
 			res.HopDiagnosis = "invalid_url"
 			break
 		}
-		client := &http.Client{Timeout: 8 * time.Second}
+		client := outbound.Client(8 * time.Second)
 		method := http.MethodHead
 		if kind == "webdav" {
 			method = http.MethodOptions
 		}
 		req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
 		if err != nil {
-			res.SafeError = Redact(err.Error(), []string{secret})
+			res.SafeError = "invalid endpoint URL"
 			res.HopDiagnosis = "request_build_failed"
 			break
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			res.SafeError = Redact(err.Error(), []string{secret})
-			res.HopDiagnosis = fmt.Sprintf("unreachable_host:%s", parsed.Host)
+			// A url.Error can contain credentials in the path or query string.
+			res.SafeError = "endpoint request failed"
+			res.HopDiagnosis = "unreachable_host"
+			if errors.Is(err, outbound.ErrDenied) || errors.Is(err, outbound.ErrRedirect) {
+				res.HopDiagnosis = "outbound_policy_denied"
+			}
 			break
 		}
 		_ = resp.Body.Close()

@@ -339,6 +339,10 @@ func (s *Server) handleDiagnoseDirectPath(w http.ResponseWriter, r *http.Request
 		to = time.Duration(req.TimeoutMs) * time.Millisecond
 	}
 	diag := relay.DiagnoseDirectPath(r.Context(), req.TargetAddr, to)
+	if diag.Denied {
+		writeErr(w, r, http.StatusForbidden, "OUTBOUND_DENIED", "服务端出站策略不允许此地址", "targetAddr", "", false)
+		return
+	}
 	writeJSON(w, http.StatusOK, diag)
 }
 

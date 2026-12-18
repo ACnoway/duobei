@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ACnoway/duobei/internal/flow"
+	"github.com/ACnoway/duobei/internal/outbound"
 	"github.com/ACnoway/duobei/internal/store"
 )
 
@@ -148,7 +149,7 @@ func DispatchWebhook(ctx context.Context, db *store.DB, ownerID, eventKind, dedu
 		"timestamp": time.Now().UTC().Format(time.RFC3339),
 		"payload":   payload,
 	})
-	client := &http.Client{Timeout: 8 * time.Second}
+	client := outbound.Client(8 * time.Second)
 
 	for _, t := range targets {
 		delivID := store.NewID("ntf")
@@ -167,13 +168,14 @@ func DispatchWebhook(ctx context.Context, db *store.DB, ownerID, eventKind, dedu
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.url, bytes.NewReader(bodyBytes))
 		if err != nil {
-			_, _ = db.SQL.ExecContext(ctx, `UPDATE notification_deliveries SET state='failed', last_error=? WHERE id=?`, err.Error(), delivID)
+			_, _ = db.SQL.ExecContext(ctx, `UPDATE notification_deliveries SET state='failed', last_error=? WHERE id=?`, "invalid webhook URL", delivID)
 			continue
 		}
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := client.Do(req)
 		if err != nil {
-			_, _ = db.SQL.ExecContext(ctx, `UPDATE notification_deliveries SET state='failed', last_error=? WHERE id=?`, err.Error(), delivID)
+			// Never persist the webhook secret embedded in a url.Error.
+			_, _ = db.SQL.ExecContext(ctx, `UPDATE notification_deliveries SET state='failed', last_error=? WHERE id=?`, "webhook request failed", delivID)
 			continue
 		}
 		_ = resp.Body.Close()

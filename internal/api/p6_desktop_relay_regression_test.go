@@ -330,6 +330,11 @@ func TestP6DesktopPlatformSleepSwitchRevocationQuotaAndRelayInterruption(t *test
 		}
 	}()
 
+	t.Setenv("DUOBEI_OUTBOUND_ALLOW_CIDRS", "")
+	if denied, _ := doJSON("POST", "/api/v1/relay/diagnose", map[string]any{"targetAddr": liveLn.Addr().String()}); denied != 403 {
+		t.Fatalf("loopback must require operator permission: %d", denied)
+	}
+	t.Setenv("DUOBEI_OUTBOUND_ALLOW_CIDRS", "127.0.0.1/32")
 	code, diagOK := doJSON("POST", "/api/v1/relay/diagnose", map[string]any{"targetAddr": liveLn.Addr().String()})
 	if code != 200 || diagOK["reachable"] != true {
 		t.Fatalf("expected direct path reachable, got %d %v", code, diagOK)

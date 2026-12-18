@@ -8,12 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/smtp"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/ACnoway/duobei/internal/engine"
+	"github.com/ACnoway/duobei/internal/outbound"
 	"github.com/ACnoway/duobei/internal/store"
 	"github.com/ACnoway/duobei/internal/vault"
 )
@@ -174,7 +173,8 @@ func ReportAlertState(ctx context.Context, db *store.DB, v *vault.Vault, ownerID
 // Delivery failures never mask or overwrite the underlying backup/patrol error.
 func DispatchMultiChannel(ctx context.Context, db *store.DB, v *vault.Vault, ownerID, eventKind, dedupeKey string, payload map[string]any) int {
 	rows, err := db.SQL.QueryContext(ctx, `
-		SELECT id, channel, config_json, secret_ref FROM notification_channels WHERE owner_id=? AND enabled=1
+		SELECT n.id, n.channel, n.config_json, n.secret_ref FROM notification_channels n WHERE n.owner_id=? AND n.enabled=1
+		AND (n.secret_ref IS NULL OR EXISTS (SELECT 1 FROM credentials c WHERE c.id=n.secret_ref AND c.owner_id=n.owner_id AND c.kind='notification_secret' AND c.revoked_at IS NULL))
 	`, ownerID)
 	if err != nil {
 		return 0
@@ -193,16 +193,24 @@ func DispatchMultiChannel(ctx context.Context, db *store.DB, v *vault.Vault, own
 	_ = rows.Close()
 
 	delivered := 0
-	client := &http.Client{Timeout: 8 * time.Second}
+	client := outbound.Client(8 * time.Second)
 
 	for _, ch := range channels {
-		var cfg map[string]string
-		_ = json.Unmarshal([]byte(ch.cfgJSON), &cfg)
 		var secretVal string
-		if ch.secretRef.Valid && v != nil && v.IsUnlocked() {
-			if b, err := v.DecryptCredential(ctx, ch.secretRef.String); err == nil {
-				secretVal = string(b)
+		if ch.secretRef.Valid {
+			if v == nil || !v.IsUnlocked() {
+				continue
 			}
+			b, err := v.DecryptCredential(ctx, ch.secretRef.String)
+			if err != nil {
+				continue
+			}
+			secretVal = string(b)
+			clear(b)
+		}
+		cfg, err := ChannelConfig(ch.channel, []byte(ch.cfgJSON), secretVal)
+		if err != nil {
+			continue
 		}
 
 		switch ch.channel {
@@ -227,21 +235,10 @@ func DispatchMultiChannel(ctx context.Context, db *store.DB, v *vault.Vault, own
 			}
 
 		case "telegram":
-			botToken := secretVal
-			if botToken == "" {
-				botToken = cfg["botToken"]
-			}
 			chatID := cfg["chatId"]
-			apiBase := strings.TrimRight(cfg["apiBase"], "/")
-			if apiBase == "" {
-				apiBase = "https://api.telegram.org"
-			}
-			if botToken == "" || chatID == "" {
-				continue
-			}
 			text := fmt.Sprintf("[Duobei %s] %s — %v", eventKind, dedupeKey, payload["message"])
 			body, _ := json.Marshal(map[string]string{"chat_id": chatID, "text": text})
-			endpoint := fmt.Sprintf("%s/bot%s/sendMessage", apiBase, botToken)
+			endpoint := "https://api.telegram.org/bot" + secretVal + "/sendMessage"
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 			if err != nil {
 				continue
@@ -255,22 +252,7 @@ func DispatchMultiChannel(ctx context.Context, db *store.DB, v *vault.Vault, own
 			}
 
 		case "email":
-			host := cfg["smtpHost"]
-			port := cfg["smtpPort"]
-			from := cfg["from"]
-			to := cfg["to"]
-			if host == "" || from == "" || to == "" {
-				continue
-			}
-			if port == "" {
-				port = "587"
-			}
-			var auth smtp.Auth
-			if user := cfg["username"]; user != "" && secretVal != "" {
-				auth = smtp.PlainAuth("", user, secretVal, host)
-			}
-			msg := fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: [Duobei] %s (%s)\r\n\r\n%v\r\n", from, to, eventKind, dedupeKey, payload)
-			if err := smtp.SendMail(host+":"+port, auth, from, []string{to}, []byte(msg)); err == nil {
+			if err := sendMail(ctx, cfg, secretVal, eventKind, dedupeKey, payload); err == nil {
 				delivered++
 			}
 		}

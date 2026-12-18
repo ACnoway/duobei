@@ -35,13 +35,14 @@ import (
 // 3. Managed receiver bcrypt credential rotation (old password invalidated) + mount sentinel loss protection
 // 4. Repository patrol + deduplicated Telegram firing & recovery notifications
 // 5. Opt-in Auto-Cleanup guardrail matrix:
-//    - Upgrade default OFF blocks cleanup
-//    - Paused disaster-recovery mode blocks cleanup
-//    - Revoked can_maintain blocks cleanup
-//    - Active restore_job blocks cleanup
-//    - Expired remote verification evidence blocks cleanup
-//    - Incremental chain predecessor protected recursively
-//    - When all guardrails pass: exact older snapshot forgotten while remote C remains independently restorable!
+//   - Upgrade default OFF blocks cleanup
+//   - Paused disaster-recovery mode blocks cleanup
+//   - Revoked can_maintain blocks cleanup
+//   - Active restore_job blocks cleanup
+//   - Expired remote verification evidence blocks cleanup
+//   - Incremental chain predecessor protected recursively
+//   - When all guardrails pass: exact older snapshot forgotten while remote C remains independently restorable!
+//
 // 6. Control-plane self-backup rebuilt into a brand-new paused Server instance (decrypting credentials & resuming cleanly).
 func TestP4WebRestoreManagedReceiverPatrolAndAutoCleanupGuardrails(t *testing.T) {
 	if _, err := exec.LookPath("restic"); err != nil {
@@ -131,12 +132,16 @@ func TestP4WebRestoreManagedReceiverPatrolAndAutoCleanupGuardrails(t *testing.T)
 			"config": map[string]any{"paths": []string{srcDir}},
 		}},
 	})
-	var flwResp struct{ Flow store.Flow `json:"flow"` }
+	var flwResp struct {
+		Flow store.Flow `json:"flow"`
+	}
 	_ = json.Unmarshal(rrFlw.Body.Bytes(), &flwResp)
 
 	captureOnce := func() (string, string) {
 		r := doReq("POST", "/api/v1/flows/"+flwResp.Flow.ID+"/runs", map[string]any{})
-		var out struct{ JobID string `json:"jobId"` }
+		var out struct {
+			JobID string `json:"jobId"`
+		}
 		_ = json.Unmarshal(r.Body.Bytes(), &out)
 		deadline := time.Now().Add(30 * time.Second)
 		for time.Now().Before(deadline) {
@@ -149,7 +154,9 @@ func TestP4WebRestoreManagedReceiverPatrolAndAutoCleanupGuardrails(t *testing.T)
 			time.Sleep(100 * time.Millisecond)
 		}
 		rs := doReq("GET", "/api/v1/repositories/"+repoB.ID+"/snapshots", nil)
-		var sl struct{ Items []store.Replica `json:"items"` }
+		var sl struct {
+			Items []store.Replica `json:"items"`
+		}
 		_ = json.Unmarshal(rs.Body.Bytes(), &sl)
 		return sl.Items[0].BatchID, sl.Items[0].ID
 	}
@@ -245,31 +252,50 @@ func TestP4WebRestoreManagedReceiverPatrolAndAutoCleanupGuardrails(t *testing.T)
 		t.Fatalf("expected 409 MOUNT_LOST when sentinel missing, got %d", rrMount.Code)
 	}
 
-	// 4. Patrol + Deduplicated Telegram Firing & Recovery Notifications (4.05)
-	var tgHits int32
-	var lastTGText string
-	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&tgHits, 1)
-		var m map[string]string
+	// 4. Patrol notifications: a channel must not redirect Telegram credentials.
+	t.Setenv("DUOBEI_OUTBOUND_ALLOW_CIDRS", "127.0.0.1/32")
+	var hits int32
+	var lastEvent atomic.Value
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		var m struct {
+			Event string `json:"event"`
+		}
 		_ = json.NewDecoder(r.Body).Decode(&m)
-		lastTGText = m["text"]
+		lastEvent.Store(m.Event)
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer tgSrv.Close()
+	defer sink.Close()
 
-	_ = doReq("POST", "/api/v1/notification-channels", map[string]any{
+	denied := doReq("POST", "/api/v1/notification-channels", map[string]any{
 		"name": "ops-tg", "channel": "telegram",
-		"config": map[string]string{"chatId": "12345", "apiBase": tgSrv.URL},
-		"secret": "fake-bot-token",
+		"config": map[string]string{"chatId": "12345", "apiBase": sink.URL},
+		"secret": "12345:fake-bot-token",
 	})
+	if denied.Code != 422 {
+		t.Fatalf("accepted custom Telegram endpoint: %d", denied.Code)
+	}
+	created := doReq("POST", "/api/v1/notification-channels", map[string]any{
+		"name": "ops", "channel": "webhook", "config": map[string]string{"url": sink.URL},
+	})
+	if created.Code != 201 {
+		t.Fatalf("create webhook: %d", created.Code)
+	}
 	var ownerID string
 	_ = db.SQL.QueryRowContext(ctx, `SELECT id FROM users LIMIT 1`).Scan(&ownerID)
+	if _, err := db.SQL.ExecContext(ctx, `INSERT INTO notification_channels(id,owner_id,name,channel,config_json,enabled,created_at) VALUES('legacy',?,'old','telegram','{"chatId":"1","botToken":"legacy-token"}',1,1)`, ownerID); err != nil {
+		t.Fatal(err)
+	}
+	listed := doReq("GET", "/api/v1/notification-channels", nil)
+	if listed.Code != 200 || strings.Contains(listed.Body.String(), "legacy-token") || strings.Contains(listed.Body.String(), sink.URL) {
+		t.Fatal("channel list not redacted")
+	}
 	// First failure fires; repeated failure deduplicates; recovery sends recovery notice!
 	a1 := patrol.ReportAlertState(ctx, db, v, ownerID, "patrol:test", false, map[string]any{"message": "corrupt pack"})
 	a2 := patrol.ReportAlertState(ctx, db, v, ownerID, "patrol:test", false, map[string]any{"message": "corrupt pack"})
 	a3 := patrol.ReportAlertState(ctx, db, v, ownerID, "patrol:test", true, map[string]any{"message": "healthy again"})
-	if a1 != "fired" || a2 != "deduplicated" || a3 != "recovered" || atomic.LoadInt32(&tgHits) != 2 || !strings.Contains(lastTGText, "patrol_recovered") {
-		t.Fatalf("unexpected alert dedupe/recovery flow: %s/%s/%s hits=%d last=%q", a1, a2, a3, tgHits, lastTGText)
+	if a1 != "fired" || a2 != "deduplicated" || a3 != "recovered" || atomic.LoadInt32(&hits) != 2 || lastEvent.Load() != "patrol_recovered" {
+		t.Fatalf("unexpected alert dedupe/recovery flow: %s/%s/%s hits=%d last=%v", a1, a2, a3, atomic.LoadInt32(&hits), lastEvent.Load())
 	}
 
 	// 5. Auto-Cleanup Full Guardrail Matrix (4.06)
@@ -287,7 +313,9 @@ func TestP4WebRestoreManagedReceiverPatrolAndAutoCleanupGuardrails(t *testing.T)
 		"repoId": repoB.ID, "name": "TransitAutoClean", "enabled": true,
 		"includeImported": false, "requireVerifiedRemote": 1, "maxEvidenceAgeHours": 24, "keepLatestCount": 1, "runPrune": false,
 	})
-	var polOut struct{ ID string `json:"id"` }
+	var polOut struct {
+		ID string `json:"id"`
+	}
 	_ = json.Unmarshal(rrPol.Body.Bytes(), &polOut)
 
 	// Guardrail A: can_maintain=0 -> blocked (MAINTAIN_PERMISSION_REVOKED)
@@ -323,8 +351,12 @@ func TestP4WebRestoreManagedReceiverPatrolAndAutoCleanupGuardrails(t *testing.T)
 		t.Fatalf("auto-cleanup failed: %d %s", rrRunOK.Code, rrRunOK.Body.String())
 	}
 	var acRes struct {
-		Forgotten []struct{ BatchID string `json:"batchId"` } `json:"forgotten"`
-		Protected []struct{ BatchID string `json:"batchId"` } `json:"protected"`
+		Forgotten []struct {
+			BatchID string `json:"batchId"`
+		} `json:"forgotten"`
+		Protected []struct {
+			BatchID string `json:"batchId"`
+		} `json:"protected"`
 	}
 	_ = json.Unmarshal(rrRunOK.Body.Bytes(), &acRes)
 	if len(acRes.Forgotten) != 1 || acRes.Forgotten[0].BatchID != b1 || len(acRes.Protected) != 1 || acRes.Protected[0].BatchID != b2 {
@@ -342,7 +374,9 @@ func TestP4WebRestoreManagedReceiverPatrolAndAutoCleanupGuardrails(t *testing.T)
 
 	// 6. Control-Plane Self-Backup -> Rebuild into fresh paused Server -> verify blocked dispatch -> resume (4.03 / 4.07)
 	rrSB := doReq("POST", "/api/v1/self-backups", nil)
-	var sbOut struct{ FilePath string `json:"filePath"` }
+	var sbOut struct {
+		FilePath string `json:"filePath"`
+	}
 	_ = json.Unmarshal(rrSB.Body.Bytes(), &sbOut)
 
 	rebuiltDB, err := store.Open(ctx, sbOut.FilePath)

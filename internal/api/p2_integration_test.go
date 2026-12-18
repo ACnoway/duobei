@@ -207,6 +207,7 @@ func TestP2RemoteAgentWSSEnrollRevokeLayoutWebhookAndRcloneRefresh(t *testing.T)
 	}
 
 	// 6. Webhook alert delivery
+	t.Setenv("DUOBEI_OUTBOUND_ALLOW_CIDRS", "127.0.0.1/32")
 	var webhookHits int32
 	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&webhookHits, 1)

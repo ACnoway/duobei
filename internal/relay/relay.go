@@ -15,13 +15,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"strings"
 	"time"
 
 	"golang.org/x/crypto/hkdf"
 
 	"github.com/ACnoway/duobei/internal/auth"
+	"github.com/ACnoway/duobei/internal/outbound"
 	"github.com/ACnoway/duobei/internal/store"
 )
 
@@ -35,6 +35,7 @@ var (
 )
 
 type DirectDiagnosis struct {
+	Denied     bool   `json:"denied,omitempty"`
 	TargetAddr string `json:"targetAddr"`
 	Reachable  bool   `json:"reachable"`
 	LatencyMs  int64  `json:"latencyMs"`
@@ -92,16 +93,18 @@ func DiagnoseDirectPath(ctx context.Context, targetAddr string, timeout time.Dur
 		timeout = 3 * time.Second
 	}
 	start := time.Now()
-	d := &net.Dialer{Timeout: timeout}
-	conn, err := d.DialContext(ctx, "tcp", strings.TrimSpace(targetAddr))
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	conn, err := outbound.DialContext(ctx, "tcp", strings.TrimSpace(targetAddr))
 	lat := time.Since(start).Milliseconds()
 	now := store.NowMillis()
 	if err != nil {
 		return DirectDiagnosis{
+			Denied:     errors.Is(err, outbound.ErrDenied),
 			TargetAddr: targetAddr,
 			Reachable:  false,
 			LatencyMs:  lat,
-			Error:      err.Error(),
+			Error:      "direct connection failed or denied",
 			ProbedAt:   now,
 		}
 	}
@@ -121,10 +124,10 @@ func DiagnoseDirectPath(ctx context.Context, targetAddr string, timeout time.Dur
 // - Traffic quota has remaining headroom
 func OpenSession(ctx context.Context, db *store.DB, ownerID, routeID string, ttlSeconds int, reqQuotaBytes int64) (*Session, *DirectDiagnosis, error) {
 	var (
-		r                  Route
-		en, onlyFail       int
-		lastOK             sql.NullInt64
-		lastAt             sql.NullInt64
+		r            Route
+		en, onlyFail int
+		lastOK       sql.NullInt64
+		lastAt       sql.NullInt64
 	)
 	err := db.SQL.QueryRowContext(ctx, `
 		SELECT id, owner_id, name, source_node_id, target_node_id, target_addr, enabled,
@@ -160,6 +163,9 @@ func OpenSession(ctx context.Context, db *store.DB, ownerID, routeID string, ttl
 
 	// Direct-path pre-check: refuse relay when direct path is reachable!
 	diag := DiagnoseDirectPath(ctx, r.TargetAddr, 1500*time.Millisecond)
+	if diag.Denied {
+		return nil, &diag, outbound.ErrDenied
+	}
 	okInt := 0
 	if diag.Reachable {
 		okInt = 1

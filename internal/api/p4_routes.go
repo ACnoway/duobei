@@ -634,7 +634,7 @@ func (s *Server) handleListNotificationChannels(w http.ResponseWriter, r *http.R
 		var en int
 		var at int64
 		if rows.Scan(&id, &name, &ch, &cfg, &en, &at) == nil {
-			items = append(items, map[string]any{"id": id, "name": name, "channel": ch, "config": json.RawMessage(cfg), "enabled": en == 1, "createdAt": at})
+			items = append(items, map[string]any{"id": id, "name": name, "channel": ch, "config": patrol.PublicChannelConfig(ch, []byte(cfg)), "enabled": en == 1, "createdAt": at})
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
@@ -652,6 +652,11 @@ func (s *Server) handleCreateNotificationChannel(w http.ResponseWriter, r *http.
 		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", "", false)
 		return
 	}
+	config, err := patrol.ChannelConfig(req.Channel, req.Config, req.Secret)
+	if err != nil {
+		writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_CHANNEL", "通知配置无效，请通过 secret 提交密钥并使用支持的配置项", "config", "", false)
+		return
+	}
 	var secretRef sql.NullString
 	if req.Secret != "" {
 		cred, err := s.vault.CreateCredential(r.Context(), sess.UserID, "notify:"+req.Name, "notification_secret", []byte(req.Secret))
@@ -662,10 +667,15 @@ func (s *Server) handleCreateNotificationChannel(w http.ResponseWriter, r *http.
 		secretRef = sql.NullString{String: cred.ID, Valid: true}
 	}
 	id := store.NewID("nch")
-	_, err := s.db.SQL.ExecContext(r.Context(), `
+	raw, err := json.Marshal(config)
+	if err != nil {
+		writeErr(w, r, http.StatusBadRequest, "INVALID_CHANNEL", "通知配置无效", "config", "", false)
+		return
+	}
+	_, err = s.db.SQL.ExecContext(r.Context(), `
 		INSERT INTO notification_channels(id, owner_id, name, channel, config_json, secret_ref, enabled, created_at)
 		VALUES(?,?,?,?,?,?,1,?)
-	`, id, sess.UserID, req.Name, req.Channel, string(req.Config), secretRef, store.NowMillis())
+	`, id, sess.UserID, req.Name, req.Channel, string(raw), secretRef, store.NowMillis())
 	if err != nil {
 		writeErr(w, r, http.StatusUnprocessableEntity, "CHANNEL_CREATE_FAILED", err.Error(), "", "", false)
 		return

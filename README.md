@@ -68,11 +68,19 @@
 docker pull ghcr.io/acnoway/duobei:latest
 ```
 
-或使用仓库内置编排文件 [deploy/docker-compose.yml](deploy/docker-compose.yml)：
+新安装可从仓库根目录使用 [Compose 模板](deploy/docker-compose.yml)。服务仅发布到宿主机 `127.0.0.1:8090`，自动模式首次初始化时生成主密钥，保存在独立的 `duobei_keys` 卷中。请单独备份密钥，不要执行会删除数据卷的 `down -v`。
 
 ```bash
-docker compose -f deploy/docker-compose.yml up -d
+docker compose -f deploy/docker-compose.yml up -d --build
 ```
+
+**从旧 Compose 升级**：已有 `deploy/master.key` 时，必须继续挂载原密钥。使用 [Secret 覆盖模板](deploy/docker-compose.secret.yml)，不可用随机新密钥替换已有数据库的主密钥。Linux 常规 Docker 可设置文件属主 `10001:10001`、权限 `0600`；使用用户命名空间或 rootless Docker 时按容器 UID 10001 的实际映射授权。只读 Secret 不支持在线轮换。
+
+```bash
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.secret.yml up -d --build
+```
+
+镜像默认启动 `server`，配置由 `DUOBEI_*` 环境变量提供。健康检查默认访问容器回环地址的 `/api/v1/healthz`，绑定非回环单一地址时请设置 `DUOBEI_HEALTH_URL`。
 
 ### 方式二：下载预编译单二进制包
 
@@ -119,6 +127,11 @@ go test ./...
 首次初始化请从服务端数据目录读取 `setup.token`。升级前请查看[发布前整改记录](docs/audit-progress.md)，核对路径、数据库格式、卷助手镜像与同步策略的变化。请勿将对其他用户可写的临时目录作为允许根。
 
 ## 部署模板索引
+
+- Linux：从源码构建目录或解压后的发布包根目录执行 `bash deploy/install.sh check`，确认文件后执行 `sudo bash deploy/install.sh install`。检查 `/etc/duobei/server.env` 后自行启用 `duobei-server`。主密钥默认在 `/etc/duobei/keys/master.key`，控制面本地节点使用 `/var/lib/duobei/local-agent`；独立 `duobei-agent` 使用 `/var/lib/duobei/agent`。旧安装须先停服并备份，核对旧密钥、节点身份归属和 `/etc/systemd/system` 中的旧单元再迁移。Nginx 模板适用 1.25.1+，请先替换域名和证书路径。
+- 独立 Agent：使用 HTTPS 控制面基址（不加 `/agent/v1/connect`）。首次注册才设置 `DUOBEI_ENROLL_TOKEN`，注册后立即移除。Linux 在 `/etc/duobei/agent.env` 配置 `DUOBEI_SERVER_URL`，再启用 `duobei-agent`。
+- Windows：将二进制放入受管理员保护的本地目录，使用管理员 PowerShell 运行 `deploy\install-agent.ps1 -ServerUrl https://panel.example.com -BinaryPath 'C:\Program Files\Duobei\duobei.exe'`（发布包内路径）。安装脚本先注册设备，再建立 `DuobeiAgent` 服务；启用系统长路径需显式传 `-EnableLongPaths`。
+- macOS：将二进制放入 `/usr/local/bin/`，编辑 plist 内的 `DUOBEI_SERVER_URL`，用相同基址执行 `duobei agent --probe --server https://panel.example.com --state-dir "$HOME/Library/Application Support/Duobei"` 完成注册，再把 plist 安装至 `~/Library/LaunchAgents/`。日志位于 `~/Library/Logs/Duobei/agent.log`。
 
 | 场景 | 路径 |
 | --- | --- |

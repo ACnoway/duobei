@@ -7,16 +7,19 @@ Wants=network-online.target
 Type=simple
 User=duobei
 Group=duobei
+WorkingDirectory=/var/lib/duobei/server
+UMask=0077
+Environment=HOME=/var/lib/duobei/server
+Environment=DUOBEI_LISTEN=127.0.0.1:8090
+Environment=DUOBEI_DATA_DIR=/var/lib/duobei/server
+Environment=DUOBEI_KEY_FILE=/etc/duobei/keys/master.key
+Environment=DUOBEI_AGENT_DIR=/var/lib/duobei/local-agent
+Environment=DUOBEI_WORK_DIR=/var/lib/duobei/local-agent/work
+Environment=DUOBEI_ALLOWED_SOURCES=/srv,/var/www
+Environment=DUOBEI_ALLOWED_REPOS=/var/lib/duobei/repos
+Environment=DUOBEI_ALLOWED_RESTORES=/var/lib/duobei/restores
 EnvironmentFile=-/etc/duobei/server.env
-ExecStart=/usr/local/bin/duobei server \
-  --listen=${DUOBEI_LISTEN:-127.0.0.1:8090} \
-  --data-dir=/var/lib/duobei/server \
-  --key-file=/etc/duobei/master.key \
-  --agent-dir=/var/lib/duobei/agent \
-  --work-dir=/var/lib/duobei/agent/work \
-  --allowed-sources=${DUOBEI_ALLOWED_SOURCES:-/srv,/var/www} \
-  --allowed-repos=${DUOBEI_ALLOWED_REPOS:-/var/lib/duobei/repos} \
-  --allowed-restores=${DUOBEI_ALLOWED_RESTORES:-/var/lib/duobei/restores}
+ExecStart=/usr/local/bin/duobei server
 Restart=on-failure
 RestartSec=5s
 NoNewPrivileges=true

@@ -1,0 +1,7 @@
+*.sh text eol=lf
+*.service text eol=lf
+*.plist text eol=lf
+*.sql text eol=lf
+*.yml text eol=lf
+Makefile text eol=lf
+Dockerfile text eol=lf

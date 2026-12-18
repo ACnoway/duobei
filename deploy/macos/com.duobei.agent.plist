@@ -1,17 +1,31 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Duobei macOS LaunchAgent Template (Task 6.03)
-     Place in ~/Library/LaunchAgents/com.duobei.agent.plist and grant Full Disk Access / folder permissions in System Settings. -->
+<!-- Per-user LaunchAgent. Install the binary at /usr/local/bin/duobei.
+     Set DUOBEI_SERVER_URL below to the HTTPS base URL (no connect suffix).
+     Enroll once in the foreground as this user, with the same URL and state
+     directory. Never put the enrollment token in this file. Install under
+     ~/Library/LaunchAgents and grant only the needed folder permissions. -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
   <string>com.duobei.agent</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>DUOBEI_SERVER_URL</key>
+    <string>http://127.0.0.1:8090</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/local/bin/duobei</string>
-    <string>agent</string>
-    <string>--state-dir</string>
-    <string>/Users/SHARED_OR_USER/Library/Application Support/Duobei</string>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>set -eu
+umask 077
+state="${HOME:?}/Library/Application Support/Duobei"
+logs="$HOME/Library/Logs/Duobei"
+mkdir -p "$state" "$logs"
+exec /usr/local/bin/duobei agent --server "$DUOBEI_SERVER_URL" --state-dir "$state" &gt;&gt;"$logs/agent.log" 2&gt;&amp;1</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -20,9 +34,7 @@
     <key>SuccessfulExit</key>
     <false/>
   </dict>
-  <key>StandardOutPath</key>
-  <string>/tmp/duobei-agent.out.log</string>
-  <key>StandardErrorPath</key>
-  <string>/tmp/duobei-agent.err.log</string>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
 </dict>
 </plist>

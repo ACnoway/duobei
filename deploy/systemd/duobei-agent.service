@@ -1,5 +1,5 @@
 [Unit]
-Description=Duobei Local/Node Backup Agent
+Description=Duobei Standalone Backup Agent
 After=network-online.target
 Wants=network-online.target
 
@@ -7,13 +7,16 @@ Wants=network-online.target
 Type=simple
 User=duobei-agent
 Group=duobei-agent
+WorkingDirectory=/var/lib/duobei/agent
+UMask=0077
+Environment=HOME=/var/lib/duobei/agent
+Environment=DUOBEI_AGENT_DIR=/var/lib/duobei/agent
+Environment=DUOBEI_WORK_DIR=/var/lib/duobei/agent/work
+Environment=DUOBEI_ALLOWED_SOURCES=/srv,/var/www
+Environment=DUOBEI_ALLOWED_REPOS=/var/lib/duobei/agent-repos
+Environment=DUOBEI_ALLOWED_RESTORES=/var/lib/duobei/agent-restores
 EnvironmentFile=-/etc/duobei/agent.env
-ExecStart=/usr/local/bin/duobei agent \
-  --state-dir=/var/lib/duobei/agent \
-  --work-dir=/var/lib/duobei/agent/work \
-  --allowed-sources=${DUOBEI_ALLOWED_SOURCES:-/srv,/var/www} \
-  --allowed-repos=${DUOBEI_ALLOWED_REPOS:-/var/lib/duobei/repos} \
-  --allowed-restores=${DUOBEI_ALLOWED_RESTORES:-/var/lib/duobei/restores}
+ExecStart=/usr/local/bin/duobei agent
 Restart=on-failure
 RestartSec=5s
 NoNewPrivileges=true

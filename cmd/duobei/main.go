@@ -72,7 +72,7 @@ func main() {
 		_ = fs.Parse(os.Args[2:])
 
 		binPath, _ := os.Executable()
-		err := bootstrap.RunAgent(ctx, agent.Config{
+		cfg := agent.Config{
 			StateDir:        *stateDir,
 			WorkDir:         *workDir,
 			AllowedSources:  bootstrap.SplitCSV(*sources),
@@ -81,7 +81,10 @@ func main() {
 			EnableDocker:    *enableDocker,
 			EnableScripts:   *enableScripts,
 			BinaryPath:      binPath,
-		}, *serverURL, *enrollToken, agent.TLSOptions{CAFile: *tlsCA, CertFile: *tlsCert, KeyFile: *tlsKey}, *probe)
+		}
+		err := runAgentService(ctx, func(ctx context.Context) error {
+			return bootstrap.RunAgent(ctx, cfg, *serverURL, *enrollToken, agent.TLSOptions{CAFile: *tlsCA, CertFile: *tlsCert, KeyFile: *tlsKey}, *probe)
+		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "agent error: %v\n", err)
 			os.Exit(1)

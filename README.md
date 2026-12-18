@@ -2,17 +2,19 @@
 
 开源自托管多节点备份面板 —— **Go 单二进制（零 CGO）** + **内嵌 React / React Flow 双视图控制台** + **纯 Go SQLite**。
 
-面向个人及中小团队自建场景：支持无公网 IP 节点主动接入、已有 Restic 仓库零写入只读导入、多目标分支独立调度、离线可验证加密分卷与增量归档链、受控自动清理保护、跨平台桌面 Agent 以及直连失败后的可选端到端加密中继。
+面向个人及中小团队自建场景，支持本机备份、已有 Restic 仓库只读导入、可验证离线分卷与增量归档链。**当前为开发版**：远端节点可以注册和对账，但远端任务执行、后台定时派发、托管接收端进程管理和真实中继转发尚未接通。不要将这些能力作为生产灾备保障。
+
+许可：[GNU AGPL-3.0](LICENSE) · [项目源码](https://github.com/ACnoway/duobei)。修改后通过网络提供服务时，请向用户提供对应版本完整源码的获取入口。
 
 > 路线与文档：[开发路线图](ROADMAP.md) · [技术设计目录](docs/README.md) · [分阶段任务清单](docs/TASKS.md) · [独立恢复手册](docs/RECOVERY_GUIDE.md) · [贡献指南](CONTRIBUTING.md) · [安全反馈](SECURITY.md)
 
 ---
 
-## 核心特性（P1–P6 全阶段已实现）
+## 核心特性与开发范围
 
 ### 1. 控制面、身份安全与凭据库
 - **单二进制多入口**：`duobei server`（控制面 + 内嵌控制台）、`duobei agent`（主动出站 WSS 节点）、`duobei watchdog`（脱离进程组的独立停服复服看护）、`duobei version`。
-- **SQLite 版本化迁移（Schema v6）**：严格开启 `PRAGMA foreign_keys=ON` 与 WAL 模式，升级前自动执行 `VACUUM INTO` 备份、SHA-256 校验和核验与高版本数据库拒开保护。
+- **SQLite 版本化迁移（Schema v7）**：严格开启 `PRAGMA foreign_keys=ON` 与 WAL 模式，升级前自动执行 `VACUUM INTO` 备份、SHA-256 校验和核验与高版本数据库拒开保护。
 - **主密钥分离凭据库**：一次性 `setup.token` 单管理员初始化、Argon2id 会话 + CSRF 校验；每条密钥采用独立随机 DEK 的 **AES-256-GCM 信封加密（绑定 AAD）**，支持独立受限密钥文件 / Docker Secret 自动解锁、手动口令解锁与主密钥轮换。
 - **灾备暂停重建**：支持 `duobei server --paused` 从控制面一致性自备（`sbk_*.sqlite`）安全重建，核验密钥、历史与在线 Agent 对账后再恢复调度。
 
@@ -38,7 +40,7 @@
 - **仓库巡检、多通道告警与可选自动清理**：支持结构检查与数据回读巡检、Webhook / Telegram / Email 去重告警与恢复通知；**自动清理默认关闭**，需逐仓逐任务显式开启，且受暂停状态、撤权、活跃恢复、过期校验、外部导入与增量链前序依赖多重阻断保护。
 - **独立口令加密 Recovery Kit**：按目的地导出限时单次下载的 `.duobei-kit.enc`，仅凭单个异地目的地与恢复包即可完全脱离面板独立恢复业务。
 - **跨平台桌面 Agent（Linux / Windows / macOS）**：统一平台抽象与差异矩阵，支持 Windows 中文与 `\\?\` 超长路径映射、macOS 目录撤权诊断、休眠/唤醒与换网后先对账再恢复（拒绝复用旧租约继续写，已完成副本不重复，未确认操作不释锁）。
-- **直连优先的可选端到端加密中继**：先执行 TCP 直连诊断，仅直连失败且用户显式授权时按流量配额开启短期会话，采用端到端 `X25519 + HKDF-SHA256 + AES-256-GCM` 密文透传（网关不持仓库密码、不存副本），设备吊销时实时终止活跃中继会话。
+- **中继协议原型**：已有控制面 TCP 诊断、短期会话、配额、加密帧和吊销测试，尚不提供节点间数据转发。
 
 ---
 
@@ -48,11 +50,11 @@
 | --- | --- | --- |
 | P0 · 技术验证 | 测试夹具、遗留仓库脚本、离线归档与增量验证（外部实盘 R2/OneDrive/OpenList 实测待用户按实际账号执行） | 本地夹具与自动验证完成 |
 | P1 · 本机原型 | 单二进制、迁移、Vault、只读导入、SQLite、停服看护、部署模板 | 已完成 |
-| P2 · 跨机内测 | 出站 WSS、对账、脚本隔离、分支调度、仓库锁、React Flow 双视图、SSE | 已完成 |
-| P3 · v0.1 | 多目标复制、三种离线签名归档、Recovery Kit、自备、手动维护、百节点控制面压测 | 已完成（待定开源许可证） |
-| P4 · v0.2 | 网页文件树与流式下载、归档重组、定时自备、托管接收端、巡检告警、可选自动清理 | 已完成 |
+| P2 · 跨机内测 | 出站 WSS、对账、脚本隔离、分支调度、仓库锁、React Flow 双视图、SSE | 远端执行与后台调度待接通 |
+| P3 · v0.1 | 多目标复制、三种离线签名归档、Recovery Kit、自备、手动维护、百节点控制面压测 | 持续验证中 |
+| P4 · v0.2 | 网页文件树与流式下载、归档重组、定时自备、托管接收端、巡检告警、可选自动清理 | 后台触发与接收端进程管理待接通 |
 | P5 · v0.3 | 增量归档链与清理保护、MySQL/MariaDB/PG 模板、Docker 卷与裸文件同步预览、多跳回放、受限 SSH | 已完成 |
-| P6 · v0.4+ | 跨平台抽象与差异表、Windows/macOS 桌面 Agent 休眠对账、直连诊断与端到端加密中继、故障组合回归 | 已完成 |
+| P6 · v0.4+ | 跨平台抽象与差异表、Windows/macOS 桌面 Agent 休眠对账、直连诊断与端到端加密中继、故障组合回归 | 桌面事件与真实转发待接通 |
 
 ---
 
@@ -77,9 +79,10 @@ docker compose -f deploy/docker-compose.yml up -d
 前往 GitHub Releases 下载对应平台压缩包（支持 `linux` / `darwin` / `windows` 的 `amd64` 与 `arm64`），先核验校验值再运行：
 
 ```bash
-sha256sum -c SHA256SUMS.txt
-tar -xzf duobei_<version>_linux_amd64.tar.gz
-cd duobei_<version>_linux_amd64
+VERSION=0.4.0  # 示例；改为实际发布版本（不带 v）
+sha256sum --check --ignore-missing SHA256SUMS.txt
+tar -xzf "duobei_${VERSION}_linux_amd64.tar.gz"
+cd "duobei_${VERSION}_linux_amd64"
 ./duobei version
 ```
 
@@ -131,4 +134,5 @@ go test ./...
 ## CI 与自动化发版
 
 - **持续集成**（[.github/workflows/ci.yml](.github/workflows/ci.yml)）：每次推送 `master`/`main` 或发起 PR 时自动校验设计文档与参考模型、构建前端并运行 `go test -race ./...`。
-- **自动化发版**（[.github/workflows/release.yml](.github/workflows/release.yml)）：推送语义化版本标签（例如 `git tag v0.4.0 && git push origin v0.4.0`）或在 Actions 页面手动触发 `Release`，自动完成测试门禁、6 平台单二进制归档、`SHA256SUMS.txt`、多架构 Docker 镜像推送至 GHCR（`ghcr.io/acnoway/duobei`）、构建来源证明（Provenance Attestation）与 GitHub Release 发布。
+- **发布预演**（[Release](.github/workflows/release.yml)）：在 Actions 中选择分支，留空标签并保持 `publish_release=false`。仅验证和构建，不推送镜像或创建 Release。输入标签时，其指向必须与所选提交一致。
+- **正式发版**：推送 `vX.Y.Z` 或 `vX.Y.Z-rc.1` 等版本标签会触发发布；也可在手动触发时选择匹配的已有标签并显式开启发布。不要包含 `+build` 后缀。6 个平台包均附许可证和恢复手册。GHCR 精确版本不带 `v`，预发布不更新 `latest` 等稳定别名。

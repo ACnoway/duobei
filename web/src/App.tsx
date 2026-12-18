@@ -537,6 +537,14 @@ export default function App() {
     return <div className="auth-wrap">正在连接多备一份控制面...</div>;
   }
 
+  const revision = sys?.version.commit;
+  const sourceLink = (
+    <a href={`https://github.com/ACnoway/duobei${revision && /^[a-f0-9]{7,40}$/i.test(revision) ? `/tree/${revision}` : ''}`}
+       target="_blank" rel="noopener noreferrer" style={{ color: 'inherit', fontSize: 12 }}>
+      获取源码 · AGPL-3.0
+    </a>
+  );
+
   if (sys && !sys.initialized) {
     return (
       <div className="auth-wrap">
@@ -566,6 +574,7 @@ export default function App() {
             )}
             <button className="btn" type="submit" style={{ width: '100%' }}>完成初始化</button>
           </form>
+          {sourceLink}
         </div>
       </div>
     );
@@ -584,6 +593,7 @@ export default function App() {
             <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
             <button className="btn" type="submit" style={{ width: '100%' }}>登录控制台</button>
           </form>
+          {sourceLink}
         </div>
       </div>
     );
@@ -594,7 +604,8 @@ export default function App() {
       <aside className="sidebar">
         <div className="brand">
           <h1>多备一份</h1>
-          <span>Duobei {sys?.version.version} · v0.2</span>
+          <span>Duobei {sys?.version.version}</span>
+          {sourceLink}
         </div>
         {([
           ['overview', '概览'],
@@ -668,7 +679,7 @@ export default function App() {
               <div>
                 <h2 style={{ marginBottom: 4 }}>控制台概览</h2>
                 <div style={{ color: 'var(--muted)', fontSize: 13 }}>
-                  P2 跨机内测版：支持无公网 IP 节点主动 WSS 注册与对账、React Flow 画布/表单双视图、分支独立时钟与多存储后端探测。
+                  查看节点连接、流程运行记录和存储状态。远端任务执行与后台定时派发尚未接通。
                 </div>
               </div>
               <button className="btn secondary" onClick={() => { loadSystem(); loadAllData(); }}>刷新状态</button>
@@ -1146,7 +1157,7 @@ export default function App() {
         {tab === 'restore' && (
           <>
             <div className="card">
-              <h2>快照恢复与在线文件树单文件下载（v0.2）</h2>
+              <h2>快照恢复与在线文件树单文件下载</h2>
               <form onSubmit={handleStartRestore}>
                 <label>选择源仓库</label>
                 <select value={restoreRepoId} onChange={(e) => handleSelectRestoreRepo(e.target.value)} required>

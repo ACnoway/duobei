@@ -157,11 +157,30 @@ func TestP1EndToEndBackupAndReadOnlyImport(t *testing.T) {
 	}
 
 	// 3. Import legacy repo strictly read-only
-	rrImp := doReq("POST", "/api/v1/repositories/imports", map[string]any{
-		"name":     "Legacy Repo",
-		"locator":  legacyRepo,
-		"password": "legacy-pass-123",
-	}, map[string]string{"Idempotency-Key": "imp-1"})
+	importLegacy := func() *httptest.ResponseRecorder {
+		return doReq("POST", "/api/v1/repositories/imports", map[string]any{
+			"name":     "Legacy Repo",
+			"locator":  legacyRepo,
+			"password": "legacy-pass-123",
+		}, map[string]string{"Idempotency-Key": "imp-1"})
+	}
+	execSQL := func(t *testing.T, query string, args ...any) {
+		t.Helper()
+		if _, err := db.SQL.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	execSQL(t, `CREATE TRIGGER skip_snapshot BEFORE INSERT ON replicas BEGIN SELECT RAISE(IGNORE); END`)
+	if failed := importLegacy(); failed.Code != http.StatusInternalServerError {
+		t.Fatalf("expected import rollback: %d %s", failed.Code, failed.Body)
+	}
+	var leftovers int
+	if err := db.SQL.QueryRow(`SELECT (SELECT count(*) FROM repositories) + (SELECT count(*) FROM credentials) +
+		(SELECT count(*) FROM credential_versions) + (SELECT count(*) FROM batches) + (SELECT count(*) FROM request_keys WHERE key='imp-1')`).Scan(&leftovers); err != nil || leftovers != 0 {
+		t.Fatalf("partial import: %d rows, %v", leftovers, err)
+	}
+	execSQL(t, `DROP TRIGGER skip_snapshot`)
+	rrImp := importLegacy()
 	if rrImp.Code != http.StatusCreated {
 		t.Fatalf("import legacy repo failed: %d %s", rrImp.Code, rrImp.Body.String())
 	}
@@ -173,6 +192,49 @@ func TestP1EndToEndBackupAndReadOnlyImport(t *testing.T) {
 	if impResp.Repository.CanWrite || impResp.Repository.CanMaintain || impResp.ImportedSnapshots != 1 {
 		t.Fatalf("unexpected import result: %+v", impResp)
 	}
+	if err := os.WriteFile(filepath.Join(legacySrc, "new.txt"), []byte("legacy-v2"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runRestic("backup", legacySrc)
+	t.Run("SnapshotRefresh", func(t *testing.T) {
+		id := impResp.Repository.ID
+		list := "/api/v1/repositories/" + id + "/snapshots"
+		refresh := list + "/refresh"
+		check := func(method, path string, headers map[string]string, status, count int) {
+			t.Helper()
+			rr := doReq(method, path, nil, headers)
+			if rr.Code != status {
+				t.Fatalf("%s %s: %d, want %d: %s", method, path, rr.Code, status, rr.Body)
+			}
+			if status == http.StatusOK {
+				var result struct {
+					Items []store.Replica `json:"items"`
+				}
+				if err := json.Unmarshal(rr.Body.Bytes(), &result); err != nil || len(result.Items) != count {
+					t.Fatalf("expected %d items: %s", count, rr.Body)
+				}
+			}
+		}
+		check("GET", list+"?refresh=true", nil, 405, 0)
+		check("HEAD", list+"?refresh=true", nil, 405, 0)
+		check("POST", refresh, map[string]string{"X-CSRF-Token": ""}, 403, 0)
+		check("GET", list, nil, 200, 1)
+		execSQL(t, `INSERT INTO maintenance_holds VALUES(?,'test',0)`, id)
+		check("POST", refresh, nil, 409, 0)
+		execSQL(t, `DELETE FROM maintenance_holds WHERE holder_id='test'`)
+		execSQL(t, `UPDATE repositories SET native_id='different' WHERE id=?`, id)
+		check("POST", refresh, nil, 409, 0)
+		execSQL(t, `UPDATE repositories SET native_id=? WHERE id=?`, *impResp.Repository.NativeID, id)
+		execSQL(t, `CREATE TRIGGER fail_snapshot BEFORE INSERT ON replicas BEGIN SELECT RAISE(ABORT,'failure'); END`)
+		check("POST", refresh, nil, 500, 0)
+		execSQL(t, `DROP TRIGGER fail_snapshot`)
+		check("GET", list, nil, 200, 1)
+		check("POST", refresh, nil, 200, 2)
+		check("POST", refresh, nil, 200, 2)
+		if again := importLegacy(); again.Code != http.StatusCreated || again.Body.String() != rrImp.Body.String() {
+			t.Fatalf("import replay changed result: %d %s", again.Code, again.Body)
+		}
+	})
 
 	// 4. Create managed repo
 	managedRepoPath := filepath.Join(repoRoot, "managed-repo")

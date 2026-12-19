@@ -32,8 +32,9 @@
 | P1 | POST /nodes/local，GET /nodes、/nodes/{id} | 预置 Agent 配对 → 身份、能力、心跳和可用目录。重复调用返回已有节点 |
 | P1–2 | POST /credentials，PUT /credentials/{id} | 类型、通过 HTTPS 提交的新秘密 → 引用、版本、更新时间。禁止取回明文 |
 | P1–2 | POST /endpoints、/endpoints/{id}/probes | 访问方式、非敏感配置、凭据引用、runnerId、测试范围 → 实测能力与失败原因 |
-| P1–2 | POST /repositories/imports、/repositories | 分别导入和初始化。导入从只读检查开始，新建验证目标为空，不能根据路径缺失自动互转 |
-| P1–2 | GET /repositories/{id}/snapshots，PATCH /repositories/{id}/grants，POST /repositories/{id}/detach | 历史按时间分页。修改 canWrite、canMaintain、凭据引用及 grantRev。解绑有活动任务则先显示阻塞项 |
+| P1–2 | POST /repositories/imports、/repositories | 分别导入和初始化。使用当前用户的本机端点，`password` 和有效的 `secretRef` 二选一。导入只读检查，新建验证目标为空。导入响应含 `repository` 和 `importedSnapshots`；新版幂等键重放保留首次导入数量，旧键按当前索引计数 |
+| P1–2 | GET /repositories/{id}/snapshots，POST /repositories/{id}/snapshots/refresh | GET 只读面板索引。旧 `?refresh=true` 返回 405，改用 POST 刷新，无需请求体；Cookie 会话必须带 CSRF 头。两者成功均返回按采集时间倒序的 `items` |
+| P1–2 | PATCH /repositories/{id}/grants，POST /repositories/{id}/detach | 修改 canWrite、canMaintain、凭据引用及 grantRev。解绑有活动任务则先显示阻塞项 |
 | P1–3 | POST /flows/preview、/flows，PUT /flows/{id}，GET /flows/{id} | 见样例。预览无副作用，创建初始暂停，发布返回 flowId、rev、ETag 与校验摘要 |
 | P1–3 | POST /flows/{id}/runs、/restores，GET /jobs/{id} | flowRev、stepId、batchIds 或 replicaId、目标节点及空目录 → 异步作业。恢复须独立校验目标写权限 |
 | P2 | POST /nodes/enrollments、/nodes/{id}/revoke | 能力上限、到期时间 → 仅展示一次配对信息。吊销后禁止续约 |

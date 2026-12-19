@@ -294,13 +294,22 @@ func (v *Vault) IsUnlocked() bool {
 
 // CreateCredential encrypts secretBytes with a fresh random DEK and stores it in credentials + credential_versions.
 func (v *Vault) CreateCredential(ctx context.Context, ownerID, name, kind string, secretBytes []byte) (*store.Credential, error) {
-	v.mu.RLock()
-	defer v.mu.RUnlock()
-	if !v.initialized || len(v.masterKey) != 32 {
-		return nil, ErrVaultLocked
+	var cred *store.Credential
+	err := v.WithEnvelopeTx(ctx, func(tx *EnvelopeTx) error {
+		var err error
+		cred, err = tx.CreateCredential(ctx, ownerID, name, kind, secretBytes)
+		return err
+	})
+	if err != nil {
+		return nil, err
 	}
-	mk := v.masterKey
-	keyVer := v.activeKeyVersion
+	return cred, nil
+}
+
+// CreateCredential lets a resource and its new secret commit together.
+func (tx *EnvelopeTx) CreateCredential(ctx context.Context, ownerID, name, kind string, secretBytes []byte) (*store.Credential, error) {
+	mk := tx.v.masterKey
+	keyVer := tx.v.activeKeyVersion
 
 	id := store.NewID("crd")
 	ver := 1
@@ -319,24 +328,25 @@ func (v *Vault) CreateCredential(ctx context.Context, ownerID, name, kind string
 	}
 	now := store.NowMillis()
 
-	err = v.db.WithTx(ctx, func(tx *sql.Tx) error {
-		if err := checkEnvelopeKey(ctx, tx, mk, keyVer); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO credentials(id, owner_id, name, kind, version, key_version, wrapped_key, sealed_value, updated_at)
-			VALUES(?,?,?,?,?,?,?,?,?)
-		`, id, ownerID, name, kind, ver, keyVer, wrappedDEK, sealedVal, now); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `
-			INSERT INTO credential_versions(credential_id, version, key_version, wrapped_key, sealed_value, created_at)
-			VALUES(?,?,?,?,?,?)
-		`, id, ver, keyVer, wrappedDEK, sealedVal, now)
-		return err
-	})
+	row, err := tx.ExecContext(ctx, `
+		INSERT INTO credentials(id, owner_id, name, kind, version, key_version, wrapped_key, sealed_value, updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?)
+	`, id, ownerID, name, kind, ver, keyVer, wrappedDEK, sealedVal, now)
 	if err != nil {
 		return nil, err
+	}
+	if n, err := row.RowsAffected(); err != nil || n != 1 {
+		return nil, errors.New("credential not persisted")
+	}
+	row, err = tx.ExecContext(ctx, `
+		INSERT INTO credential_versions(credential_id, version, key_version, wrapped_key, sealed_value, created_at)
+		VALUES(?,?,?,?,?,?)
+	`, id, ver, keyVer, wrappedDEK, sealedVal, now)
+	if err != nil {
+		return nil, err
+	}
+	if n, err := row.RowsAffected(); err != nil || n != 1 {
+		return nil, errors.New("credential version not persisted")
 	}
 	return &store.Credential{
 		ID:         id,

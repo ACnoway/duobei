@@ -13,6 +13,7 @@ import (
 	"github.com/ACnoway/duobei/internal/agent"
 	"github.com/ACnoway/duobei/internal/engine"
 	"github.com/ACnoway/duobei/internal/store"
+	"github.com/ACnoway/duobei/internal/vault"
 )
 
 type repoRequest struct {
@@ -37,22 +38,38 @@ func (s *Server) handleImportRepository(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", "", false)
 		return
 	}
-	idemKey := r.Header.Get("Idempotency-Key")
-	if status, ref, handled, err := s.checkIdempotency(r.Context(), sess.UserID, "POST /api/v1/repositories/imports", idemKey, rawBody); handled {
+	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	status, ref, handled, err := s.checkIdempotency(r.Context(), sess.UserID, "POST /api/v1/repositories/imports", idemKey, rawBody)
+	if err != nil && !handled {
+		writeErr(w, r, http.StatusInternalServerError, "DB_ERROR", "无法核对导入请求", "", "", true)
+		return
+	}
+	if handled {
 		if err != nil {
 			writeErr(w, r, http.StatusConflict, "IDEMPOTENCY_CONFLICT", "相同幂等键提交了不同内容", "", "", false)
 			return
 		}
-		repo, _ := s.loadRepo(r.Context(), ref)
-		writeJSON(w, status, repo)
+		var prior struct {
+			ID    string `json:"id"`
+			Count int    `json:"count"`
+		}
+		if json.Unmarshal([]byte(ref), &prior) != nil {
+			// Older imports stored only the repository ID.
+			prior.ID = ref
+			if err := s.db.SQL.QueryRowContext(r.Context(), `SELECT count(*) FROM replicas WHERE repo_id=? AND format='restic'`, ref).Scan(&prior.Count); err != nil {
+				writeErr(w, r, http.StatusInternalServerError, "DB_ERROR", "无法读取快照索引", "", "", true)
+				return
+			}
+		}
+		repo, owner, err := s.loadRepoWithOwner(r.Context(), prior.ID)
+		if err != nil || owner != sess.UserID {
+			writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "仓库不存在", "", "", false)
+			return
+		}
+		writeJSON(w, status, map[string]any{"repository": repo, "importedSnapshots": prior.Count})
 		return
-	} else {
-		_ = ref
 	}
-	bodyHash := ""
-	if idemKey != "" {
-		_, bodyHash, _, _ = s.checkIdempotency(r.Context(), sess.UserID, "POST /api/v1/repositories/imports", idemKey, rawBody)
-	}
+	bodyHash := ref
 
 	req.Locator = strings.TrimSpace(req.Locator)
 	if req.Locator == "" {
@@ -64,25 +81,9 @@ func (s *Server) handleImportRepository(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "仓库路径不在本机允许的存储根目录内: "+err.Error(), "locator", "", false)
 		return
 	}
-
-	epID := req.EndpointID
-	if epID == "" {
-		epID, err = s.ensureLocalEndpoint(r.Context(), sess.UserID)
-		if err != nil {
-			writeErr(w, r, http.StatusUnprocessableEntity, "NO_LOCAL_NODE", err.Error(), "", "", false)
-			return
-		}
-	}
-
-	password := req.Password
-	secretRef := req.SecretRef
-	if secretRef != "" && password == "" {
-		b, err := s.vault.DecryptCredential(r.Context(), secretRef)
-		if err != nil {
-			writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_CREDENTIAL", "无法读取指定凭据引用", "secretRef", "", false)
-			return
-		}
-		password = string(b)
+	epID, secretRef, password, ok := s.resolveRepoAccess(w, r, req)
+	if !ok {
+		return
 	}
 	if password == "" {
 		writeErr(w, r, http.StatusUnprocessableEntity, "MISSING_PASSWORD", "导入仓库必须提供仓库密码或凭据引用", "password", "", false)
@@ -105,26 +106,20 @@ func (s *Server) handleImportRepository(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// Check for duplicate physical_key (alias detection, never double-count same physical repo).
-	var existingID string
-	if err := s.db.SQL.QueryRowContext(r.Context(), `SELECT id FROM repositories WHERE physical_key=?`, physKey).Scan(&existingID); err == nil {
+	var existingID, existingOwner string
+	if err := s.db.SQL.QueryRowContext(r.Context(), `SELECT p.id,e.owner_id FROM repositories p JOIN endpoints e ON e.id=p.endpoint_id WHERE p.physical_key=?`, physKey).Scan(&existingID, &existingOwner); err == nil {
+		if existingOwner != sess.UserID {
+			writeErr(w, r, http.StatusConflict, "REPO_ALREADY_EXISTS", "该物理仓库已被登记", "locator", "", false)
+			return
+		}
 		_, _ = s.db.SQL.ExecContext(r.Context(), `
 			INSERT OR IGNORE INTO repository_aliases(endpoint_id, locator, repo_id, created_at) VALUES(?,?,?,?)
 		`, epID, req.Locator, existingID, store.NowMillis())
 		writeErr(w, r, http.StatusConflict, "REPO_ALREADY_EXISTS", "检测到相同物理仓库已存在（已记录别名，不重复计数）: "+existingID, "locator", "", false)
 		return
-	}
-
-	if secretRef == "" {
-		credName := req.Name
-		if credName == "" {
-			credName = filepath.Base(canonPath)
-		}
-		cred, err := s.vault.CreateCredential(r.Context(), sess.UserID, "repo:"+credName, "restic_password", []byte(password))
-		if err != nil {
-			writeErr(w, r, http.StatusInternalServerError, "VAULT_ERROR", err.Error(), "", "", false)
-			return
-		}
-		secretRef = cred.ID
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		writeErr(w, r, http.StatusInternalServerError, "DB_ERROR", "无法核对仓库登记信息", "", "", true)
+		return
 	}
 
 	repoID := store.NewID("rep")
@@ -132,27 +127,53 @@ func (s *Server) handleImportRepository(w http.ResponseWriter, r *http.Request) 
 	if name == "" {
 		name = filepath.Base(canonPath)
 	}
-	now := store.NowMillis()
-
-	_, err = s.db.SQL.ExecContext(r.Context(), `
-		INSERT INTO repositories(id, endpoint_id, name, locator, physical_key, native_id, origin, secret_ref, can_write, can_maintain, grant_rev, created_at)
-		VALUES(?,?,?,?,?,?,'imported',?,0,0,1,?)
-	`, repoID, epID, name, canonPath, physKey, cfg.ID, secretRef, now)
+	snaps, err := s.restic.ListSnapshots(r.Context(), canonPath, password, tempCache, true)
 	if err != nil {
-		writeErr(w, r, http.StatusConflict, "REPO_INSERT_FAILED", err.Error(), "", "", false)
+		writeErr(w, r, http.StatusUnprocessableEntity, "SNAPSHOT_LIST_FAILED", "列举快照失败，未导入仓库", "", "", true)
+		return
+	}
+	err = s.vault.WithEnvelopeTx(r.Context(), func(tx *vault.EnvelopeTx) error {
+		if err := checkRepoAccess(r.Context(), tx.Tx, sess.UserID, epID, secretRef); err != nil {
+			return err
+		}
+		if secretRef == "" {
+			cred, err := tx.CreateCredential(r.Context(), sess.UserID, "repo:"+name, "restic_password", []byte(password))
+			if err != nil {
+				return err
+			}
+			secretRef = cred.ID
+		}
+		if err := snapshotWrite(tx.ExecContext(r.Context(), `
+			INSERT INTO repositories(id, endpoint_id, name, locator, physical_key, native_id, origin, secret_ref, can_write, can_maintain, grant_rev, created_at)
+			VALUES(?,?,?,?,?,?,'imported',?,0,0,1,?)
+		`, repoID, epID, name, canonPath, physKey, cfg.ID, secretRef, store.NowMillis())); err != nil {
+			return err
+		}
+		if err := indexSnapshots(r.Context(), tx.Tx, repoID, snaps); err != nil {
+			return err
+		}
+		if idemKey != "" {
+			result := fmt.Sprintf(`{"id":%q,"count":%d}`, repoID, len(snaps))
+			return snapshotWrite(tx.ExecContext(r.Context(), `INSERT INTO request_keys(actor,route,key,body_hash,status_code,result_ref,created_at)
+				VALUES(?,?,?,?,?,?,?)`, sess.UserID, "POST /api/v1/repositories/imports", idemKey, bodyHash, http.StatusCreated, result, store.NowMillis()))
+		}
+		return nil
+	})
+	if err != nil {
+		writeErr(w, r, http.StatusInternalServerError, "IMPORT_FAILED", "仓库与快照索引登记失败，未完成导入", "", "", true)
 		return
 	}
 
-	// Read-only initial snapshot sync (with --no-lock and external cache dir).
-	importedCount, _ := s.syncRepoSnapshots(r.Context(), repoID, canonPath, password, true)
-
 	_ = s.db.RecordAudit(r.Context(), sess.UserID, "repo.import", repoID, "allow", getReqID(r.Context()))
-	s.saveIdempotency(r.Context(), sess.UserID, "POST /api/v1/repositories/imports", idemKey, bodyHash, http.StatusCreated, repoID)
 
-	repo, _ := s.loadRepo(r.Context(), repoID)
+	repo, err := s.loadRepo(r.Context(), repoID)
+	if err != nil {
+		writeErr(w, r, http.StatusInternalServerError, "DB_ERROR", "仓库已导入，读取登记信息失败", "", "", true)
+		return
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"repository":        repo,
-		"importedSnapshots": importedCount,
+		"importedSnapshots": len(snaps),
 	})
 }
 
@@ -200,24 +221,9 @@ func (s *Server) handleCreateRepository(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	epID := req.EndpointID
-	if epID == "" {
-		epID, err = s.ensureLocalEndpoint(r.Context(), sess.UserID)
-		if err != nil {
-			writeErr(w, r, http.StatusUnprocessableEntity, "NO_LOCAL_NODE", err.Error(), "", "", false)
-			return
-		}
-	}
-
-	password := req.Password
-	secretRef := req.SecretRef
-	if secretRef != "" && password == "" {
-		b, err := s.vault.DecryptCredential(r.Context(), secretRef)
-		if err != nil {
-			writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_CREDENTIAL", "无法读取指定凭据引用", "secretRef", "", false)
-			return
-		}
-		password = string(b)
+	epID, secretRef, password, ok := s.resolveRepoAccess(w, r, req)
+	if !ok {
+		return
 	}
 	if len(password) < 8 {
 		writeErr(w, r, http.StatusUnprocessableEntity, "WEAK_PASSWORD", "新建仓库密码长度至少 8 位", "password", "", false)
@@ -324,23 +330,14 @@ func (s *Server) handleListRepoSnapshots(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if r.URL.Query().Get("refresh") == "true" {
-		if !s.vault.IsUnlocked() {
-			writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "凭据库已锁定，无法刷新远端快照", "", "", false)
+	if r.Method == http.MethodPost {
+		if !s.refreshRepoSnapshots(w, r, repo) {
 			return
 		}
-		if repo.SecretRef != nil {
-			passBytes, err := s.vault.DecryptCredential(r.Context(), *repo.SecretRef)
-			if err != nil {
-				writeErr(w, r, http.StatusInternalServerError, "VAULT_ERROR", "凭据解密失败", "", "", false)
-				return
-			}
-			readOnly := repo.Origin == "imported" || !repo.CanWrite
-			if _, err := s.syncRepoSnapshots(r.Context(), repo.ID, repo.Locator, string(passBytes), readOnly); err != nil {
-				writeErr(w, r, http.StatusUnprocessableEntity, "REFRESH_FAILED", err.Error(), "", "", true)
-				return
-			}
-		}
+	} else if r.URL.Query().Get("refresh") == "true" {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeErr(w, r, http.StatusMethodNotAllowed, "REFRESH_REQUIRES_POST", "请改用 POST /api/v1/repositories/{id}/snapshots/refresh", "", "", false)
+		return
 	}
 
 	rows, err := s.db.SQL.QueryContext(r.Context(), `
@@ -364,7 +361,8 @@ func (s *Server) handleListRepoSnapshots(w http.ResponseWriter, r *http.Request)
 		var meta string
 		var complete int
 		if err := rows.Scan(&rep.ID, &rep.BatchID, &rep.RepoID, &rep.Format, &rep.Locator, &parent, &digest, &rep.State, &meta, &rep.CapturedAt, &complete, &rep.Provenance); err != nil {
-			continue
+			writeErr(w, r, http.StatusInternalServerError, "DB_ERROR", "快照索引读取失败", "", "", true)
+			return
 		}
 		if parent.Valid {
 			v := parent.String
@@ -377,6 +375,10 @@ func (s *Server) handleListRepoSnapshots(w http.ResponseWriter, r *http.Request)
 		rep.MetaJSON = json.RawMessage(meta)
 		rep.Complete = complete == 1
 		items = append(items, rep)
+	}
+	if err := rows.Err(); err != nil {
+		writeErr(w, r, http.StatusInternalServerError, "DB_ERROR", "快照索引读取失败", "", "", true)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
@@ -475,48 +477,6 @@ func (s *Server) handleDetachRepository(w http.ResponseWriter, r *http.Request) 
 	}
 	_ = s.db.RecordAudit(r.Context(), sess.UserID, "repo.detach", repoID, "allow", getReqID(r.Context()))
 	writeJSON(w, http.StatusOK, map[string]any{"id": repoID, "detachedAt": now})
-}
-
-func (s *Server) syncRepoSnapshots(ctx context.Context, repoID, locator, password string, readOnly bool) (int, error) {
-	cacheDir := filepath.Join(s.agentCfg.WorkDir, "cache", repoID)
-	snaps, err := s.restic.ListSnapshots(ctx, locator, password, cacheDir, readOnly)
-	if err != nil {
-		return 0, err
-	}
-	added := 0
-	for _, sn := range snaps {
-		var exists int
-		if err := s.db.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM replicas WHERE repo_id=? AND locator=?`, repoID, sn.ID).Scan(&exists); err == nil && exists > 0 {
-			continue
-		}
-		batchID := store.NewID("bat")
-		replicaID := store.NewID("rpl")
-		capturedAt := parseRFC3339OrMillis(sn.Time)
-		metaBytes, _ := json.Marshal(map[string]any{
-			"shortId":  sn.ShortID,
-			"hostname": sn.Hostname,
-			"paths":    sn.Paths,
-			"tags":     sn.Tags,
-			"username": sn.Username,
-		})
-		err := s.db.WithTx(ctx, func(tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO batches(id, flow_id, capture_run, captured_at, complete, provenance)
-				VALUES(?, NULL, NULL, ?, 1, 'imported')
-			`, batchID, capturedAt); err != nil {
-				return err
-			}
-			_, err := tx.ExecContext(ctx, `
-				INSERT INTO replicas(id, batch_id, repo_id, format, locator, state, meta_json)
-				VALUES(?,?,?,'restic',?,'imported_readonly',?)
-			`, replicaID, batchID, repoID, sn.ID, string(metaBytes))
-			return err
-		})
-		if err == nil {
-			added++
-		}
-	}
-	return added, nil
 }
 
 func (s *Server) loadRepo(ctx context.Context, id string) (*store.Repository, error) {

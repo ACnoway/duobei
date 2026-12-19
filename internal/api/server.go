@@ -149,6 +149,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/v1/repositories", s.requireAuth(false, http.HandlerFunc(s.handleListRepositories)))
 	s.mux.Handle("GET /api/v1/repositories/{id}", s.requireAuth(false, http.HandlerFunc(s.handleGetRepository)))
 	s.mux.Handle("GET /api/v1/repositories/{id}/snapshots", s.requireAuth(false, http.HandlerFunc(s.handleListRepoSnapshots)))
+	s.mux.Handle("POST /api/v1/repositories/{id}/snapshots/refresh", s.requireAuth(true, http.HandlerFunc(s.handleListRepoSnapshots)))
 	s.mux.Handle("PATCH /api/v1/repositories/{id}/grants", s.requireAuth(true, http.HandlerFunc(s.handlePatchRepoGrants)))
 	s.mux.Handle("POST /api/v1/repositories/{id}/detach", s.requireAuth(true, http.HandlerFunc(s.handleDetachRepository)))
 
@@ -862,16 +863,6 @@ func setSessionCookie(w http.ResponseWriter, r *http.Request, rawToken string) {
 		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
 		SameSite: http.SameSiteLaxMode,
 	})
-}
-
-func parseRFC3339OrMillis(s string) int64 {
-	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
-		return t.UTC().UnixMilli()
-	}
-	if t, err := time.Parse(time.RFC3339, s); err == nil {
-		return t.UTC().UnixMilli()
-	}
-	return store.NowMillis()
 }
 
 func (s *Server) ensureLocalEndpoint(ctx context.Context, ownerID string) (string, error) {

@@ -47,7 +47,6 @@ type Server struct {
 	vault    *vault.Vault
 	restic   *engine.ResticEngine
 	runner   *scheduler.Runner
-	lockMgr  *scheduler.LockManager
 	gateway  *gateway.Gateway
 	broker   *EventBroker
 	agentCfg agent.Config
@@ -65,7 +64,6 @@ func NewServer(db *store.DB, authSvc *auth.Service, v *vault.Vault, restic *engi
 		vault:    v,
 		restic:   restic,
 		runner:   runner,
-		lockMgr:  scheduler.NewLockManager(),
 		gateway:  gw,
 		broker:   broker,
 		agentCfg: agentCfg,

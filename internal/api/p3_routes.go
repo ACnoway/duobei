@@ -143,24 +143,7 @@ func (s *Server) handleGetBatchReplicas(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleReplicateBatch(w http.ResponseWriter, r *http.Request) {
 	sess := getSession(r.Context())
-	var req struct {
-		Mode               string `json:"mode"` // online, archive
-		FlowID             string `json:"flowId"`
-		FlowRev            int    `json:"flowRev"`
-		StepID             string `json:"stepId"`
-		BatchID            string `json:"batchId"`
-		SourceRepoID       string `json:"sourceRepoId"`
-		TargetRepoID       string `json:"targetRepoId"`
-		RunnerNodeID       string `json:"runnerNodeId"`
-		Format             string `json:"format"`
-		AllowPlaintext     bool   `json:"allowPlaintext"`
-		AgeRecipientPubKey string `json:"ageRecipientPubKey"`
-		RecipientID        string `json:"recipientId"`
-		TargetRepoPassword string `json:"targetRepoPassword"`
-		MaxPartBytes       int64  `json:"maxPartBytes"`
-		VerifyRead         bool   `json:"verifyRead"`
-		SkipReadback       bool   `json:"skipReadback"`
-	}
+	var req scheduler.ReplicationSpec
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", "", false)
 		return
@@ -173,64 +156,16 @@ func (s *Server) handleReplicateBatch(w http.ResponseWriter, r *http.Request) {
 	if req.RunnerNodeID != "" && !s.requireOwnedNode(w, r, req.RunnerNodeID, true) {
 		return
 	}
-	// Validate both sides and any bound step before the scheduler reads credentials.
-	var authorized int
-	if err := s.db.SQL.QueryRowContext(r.Context(), `
-		SELECT 1 FROM batches b JOIN replicas p ON p.batch_id=b.id
-		JOIN repositories src ON src.id=p.repo_id AND src.detached_at IS NULL
-		JOIN repositories dst ON dst.id=? AND dst.detached_at IS NULL
-		JOIN endpoints a ON a.id=src.endpoint_id JOIN endpoints z ON z.id=dst.endpoint_id AND z.owner_id=a.owner_id
-		JOIN credentials c ON c.id=src.secret_ref AND c.owner_id=a.owner_id
-		WHERE a.owner_id=? AND b.id=? AND src.id=? AND p.format='restic' AND p.state NOT IN ('incomplete','forgotten')
-		AND (dst.secret_ref IS NULL OR EXISTS (SELECT 1 FROM credentials d WHERE d.id=dst.secret_ref AND d.owner_id=a.owner_id))
-		AND (b.flow_id IS NULL OR EXISTS (SELECT 1 FROM flows f WHERE f.id=b.flow_id AND f.owner_id=a.owner_id))
-		AND ((?='' AND ?='') OR EXISTS (
-			SELECT 1 FROM flow_steps s JOIN flows f ON f.id=s.flow_id JOIN nodes n ON n.id=s.runner_id
-			WHERE f.owner_id=a.owner_id AND s.flow_id=? AND s.rev=? AND s.step_id=?
-			AND s.source_id=src.id AND s.target_id=dst.id AND n.owner_id=a.owner_id AND n.revoked_at IS NULL
-			AND n.is_local=1 AND (?='' OR n.id=?)))`, req.TargetRepoID, sess.UserID, req.BatchID, req.SourceRepoID,
-		req.FlowID, req.StepID, req.FlowID, req.FlowRev, req.StepID, req.RunnerNodeID, req.RunnerNodeID).Scan(&authorized); err != nil {
+	res, err := s.runner.ReplicateBatch(r.Context(), sess.UserID, req)
+	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "复制所需的批次、仓库或步骤不可用", "", "", false)
 		return
-	}
-	var res *scheduler.ReplicateResult
-	var err error
-	if req.Mode == "archive" {
-		res, err = scheduler.ReplicateBatchArchive(r.Context(), s.db, s.vault, s.restic, scheduler.ReplicateArchiveSpec{
-			OwnerID:            sess.UserID,
-			FlowID:             req.FlowID,
-			FlowRev:            req.FlowRev,
-			StepID:             req.StepID,
-			BatchID:            req.BatchID,
-			SourceRepoID:       req.SourceRepoID,
-			TargetRepoID:       req.TargetRepoID,
-			Format:             req.Format,
-			AllowPlaintext:     req.AllowPlaintext,
-			AgeRecipientPubKey: req.AgeRecipientPubKey,
-			RecipientID:        req.RecipientID,
-			TargetRepoPassword: req.TargetRepoPassword,
-			MaxPartBytes:       req.MaxPartBytes,
-			WorkDir:            s.agentCfg.WorkDir,
-			SkipReadback:       req.SkipReadback,
-		})
-	} else {
-		res, err = scheduler.ReplicateBatchOnline(r.Context(), s.db, s.vault, s.restic, s.lockMgr, scheduler.ReplicateOnlineSpec{
-			FlowID:       req.FlowID,
-			FlowRev:      req.FlowRev,
-			StepID:       req.StepID,
-			BatchID:      req.BatchID,
-			SourceRepoID: req.SourceRepoID,
-			TargetRepoID: req.TargetRepoID,
-			RunnerNodeID: req.RunnerNodeID,
-			WorkDir:      s.agentCfg.WorkDir,
-			VerifyRead:   req.VerifyRead,
-		})
 	}
 	if err != nil {
 		status := http.StatusUnprocessableEntity
 		if errors.Is(err, vault.ErrVaultLocked) {
 			status = http.StatusLocked
-		} else if errors.Is(err, store.ErrConflict) {
+		} else if errors.Is(err, store.ErrConflict) || errors.Is(err, scheduler.ErrNodeSlotExhausted) || errors.Is(err, scheduler.ErrWriterWaiting) {
 			status = http.StatusConflict
 		}
 		writeErr(w, r, status, "REPLICATE_FAILED", err.Error(), "", "", true)

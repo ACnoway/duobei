@@ -159,9 +159,34 @@ func TestP3DisasterIsolationDrillAndManualMaintenance(t *testing.T) {
 
 	// Capture b1 -> replicate ONLY to C (simulating D offline on b1!)
 	b1 := runCapture()
-	rrRepC1 := doReq("POST", "/api/v1/replications", map[string]any{
-		"mode": "online", "batchId": b1, "sourceRepoId": repoB.ID, "targetRepoId": repoC.ID, "runnerNodeId": localNode.ID, "verifyRead": true,
+	branch := doReq("POST", "/api/v1/flows", map[string]any{
+		"name": "manual deliveries",
+		"steps": []map[string]any{
+			{"id": "online", "op": "replicate", "runnerId": localNode.ID, "sourceId": repoB.ID, "targetId": repoC.ID},
+			{"id": "archive", "op": "replicate", "runnerId": localNode.ID, "sourceId": repoB.ID, "targetId": repoD.ID},
+		},
 	})
+	var bound struct {
+		Flow store.Flow `json:"flow"`
+		Rev  int        `json:"rev"`
+	}
+	if branch.Code != http.StatusCreated || json.Unmarshal(branch.Body.Bytes(), &bound) != nil {
+		t.Fatalf("publish replication steps: %s", branch.Body)
+	}
+	request := map[string]any{
+		"mode": "online", "batchId": b1, "sourceRepoId": repoB.ID, "targetRepoId": repoC.ID, "verifyRead": true,
+		"flowId": bound.Flow.ID, "flowRev": bound.Rev, "stepId": "online",
+	}
+	if _, err := db.SQL.Exec(`INSERT INTO maintenance_holds VALUES(?,'maintenance',0)`, repoC.ID); err != nil {
+		t.Fatal(err)
+	}
+	if busy := doReq("POST", "/api/v1/replications", request); busy.Code != http.StatusConflict {
+		t.Fatalf("expected busy target: %d %s", busy.Code, busy.Body)
+	}
+	if err := store.ReleaseMaintenance(ctx, db, repoC.ID, "maintenance"); err != nil {
+		t.Fatal(err)
+	}
+	rrRepC1 := doReq("POST", "/api/v1/replications", request)
 	if rrRepC1.Code != http.StatusOK {
 		t.Fatalf("replicate b1 -> C failed: %d %s", rrRepC1.Code, rrRepC1.Body.String())
 	}
@@ -190,9 +215,22 @@ func TestP3DisasterIsolationDrillAndManualMaintenance(t *testing.T) {
 	// Now D recovers network: retry ONLY b1 -> D (arriving AFTER b2!)
 	if rr := doReq("POST", "/api/v1/replications", map[string]any{
 		"mode": "archive", "format": archive.FormatTarZstAge, "batchId": b1, "sourceRepoId": repoB.ID, "targetRepoId": repoD.ID,
+		"flowId": bound.Flow.ID, "flowRev": bound.Rev, "stepId": "archive",
 		"ageRecipientPubKey": ageIdent.Recipient().String(), "recipientId": "age-D", "maxPartBytes": 8192,
 	}); rr.Code != http.StatusOK {
 		t.Fatalf("late retry b1 -> D failed: %d %s", rr.Code, rr.Body.String())
+	}
+	var delivered int
+	var stepRun string
+	if err := db.SQL.QueryRow(`SELECT count(*), min(sr.id) FROM flow_runs fr JOIN step_runs sr ON sr.run_id=fr.id
+		JOIN attempts a ON a.step_run_id=sr.id JOIN step_inputs i ON i.step_run_id=sr.id
+		JOIN deliveries d ON d.flow_id=sr.flow_id AND d.step_id=sr.step_id AND d.batch_id=i.batch_id
+		WHERE fr.flow_id=? AND fr.state='success' AND fr.finished_at IS NOT NULL AND sr.state='succeeded'
+		AND a.state='succeeded' AND d.state='verified' AND d.batch_id=?`, bound.Flow.ID, b1).Scan(&delivered, &stepRun); err != nil || delivered != 2 {
+		t.Fatalf("expected both deliveries of b1, got %d: %v", delivered, err)
+	}
+	if retry := doReq("POST", "/api/v1/step-runs/"+stepRun+"/retry", nil); retry.Code != http.StatusUnprocessableEntity || !bytes.Contains(retry.Body.Bytes(), []byte("RETRY_UNSUPPORTED")) {
+		t.Fatalf("copy retry must not start another capture: %d %s", retry.Code, retry.Body)
 	}
 
 	// Check Overview Summary: D's latestRestorableCapturedAt must reflect b2 (NOT b1's later upload time)

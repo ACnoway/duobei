@@ -129,11 +129,15 @@ func (lm *LockManager) AcquireOrderedTx(ctx context.Context, tx *sql.Tx, attempt
 			return fmt.Errorf("%w: physical repository %s is held", store.ErrConflict, tgt.physicalKey)
 		}
 
-		if _, err := tx.ExecContext(ctx, `INSERT INTO repo_holds(repo_id, attempt_id, mode) VALUES(?,?,?)`, tgt.repoID, attemptID, tgt.mode); err != nil {
+		res, err := tx.ExecContext(ctx, `INSERT INTO repo_holds(repo_id, attempt_id, mode) VALUES(?,?,?)`, tgt.repoID, attemptID, tgt.mode)
+		if err != nil {
 			if store.IsRepoHoldConflict(err) {
 				return store.ErrConflict
 			}
 			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return errors.New("repository hold not acquired")
 		}
 	}
 	return nil

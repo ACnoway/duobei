@@ -511,10 +511,15 @@ func (s *Server) handlePatchFlowState(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRetryStepRun(w http.ResponseWriter, r *http.Request) {
 	sess := getSession(r.Context())
 	stepRunID := r.PathValue("id")
-	var flowID string
-	var rev int
-	if err := s.db.SQL.QueryRowContext(r.Context(), `SELECT sr.flow_id, sr.rev FROM step_runs sr JOIN flows f ON f.id=sr.flow_id WHERE sr.id=? AND f.owner_id=?`, stepRunID, sess.UserID).Scan(&flowID, &rev); err != nil {
+	var flowID, op string
+	if err := s.db.SQL.QueryRowContext(r.Context(), `SELECT sr.flow_id, s.op FROM step_runs sr
+		JOIN flows f ON f.id=sr.flow_id JOIN flow_steps s ON s.flow_id=sr.flow_id AND s.rev=sr.rev AND s.step_id=sr.step_id
+		WHERE sr.id=? AND f.owner_id=?`, stepRunID, sess.UserID).Scan(&flowID, &op); err != nil {
 		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "步骤运行记录不存在", "", "", false)
+		return
+	}
+	if op != "capture" {
+		writeErr(w, r, http.StatusUnprocessableEntity, "RETRY_UNSUPPORTED", "此操作只支持重新采集；复制请按原批次重新提交", "", "", false)
 		return
 	}
 	res, err := s.runner.TriggerManualCapture(r.Context(), sess.UserID, flowID, "retry:"+stepRunID+":"+store.NewID("r"), getReqID(r.Context()))

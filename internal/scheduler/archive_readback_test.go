@@ -42,7 +42,11 @@ func TestArchiveReadbackEvidence(t *testing.T) {
 	exec(`INSERT INTO repositories(id,endpoint_id,locator,physical_key,origin,can_write) VALUES('dst','ep',?,'local:dst','managed',1)`, root)
 	exec(`INSERT INTO batches(id,captured_at,complete,provenance) VALUES('batch',1000,1,'duobei')`)
 	exec(`INSERT INTO signing_keys(id,owner_id,public_key_b64,key_version,wrapped_key,sealed_private,created_at) VALUES('key','u',?,1,x'00',x'00',1)`, base64.StdEncoding.EncodeToString(pub))
-	spec := ReplicateArchiveSpec{OwnerID: "u", BatchID: "batch", TargetRepoID: "dst", Format: archive.FormatTarZstAge, RecipientID: "recipient"}
+	exec(`INSERT INTO repositories(id,endpoint_id,locator,physical_key,origin) VALUES('src','ep','source','local:src','managed')`)
+	claim := func() { exec(`INSERT INTO maintenance_holds VALUES('src','copy',1),('dst','copy',1)`) }
+	claim()
+	spec := replication{owner: "u", holder: "copy", ReplicationSpec: ReplicationSpec{
+		BatchID: "batch", SourceRepoID: "src", TargetRepoID: "dst", Format: archive.FormatTarZstAge, RecipientID: "recipient"}}
 	build := archive.BuildSpec{SetID: "set", OutputSetDir: dir, SourceSnapshotID: "abcd1234", SignerID: "key", CapturedAt: time.Unix(1, 0)}
 	m := archive.Manifest{Schema: 1, SetID: "set", BatchID: "batch", Format: spec.Format, SourceSnapshotID: build.SourceSnapshotID,
 		CapturedAt: build.CapturedAt.UTC().Format(time.RFC3339), RecipientID: spec.RecipientID, SignerID: build.SignerID}
@@ -70,7 +74,7 @@ func TestArchiveReadbackEvidence(t *testing.T) {
 	}
 	fail := func(reason string) {
 		t.Helper()
-		if res, err := recordArchiveReplica(ctx, db, spec, build, result); err == nil || res != nil {
+		if res, err := spec.recordArchiveReplica(ctx, db, build, result); err == nil || res != nil {
 			t.Fatalf("%s incorrectly returned success: %+v", reason, res)
 		}
 		for _, table := range []string{"archive_sets", "archive_parts", "replicas", "checks", "deliveries"} {
@@ -99,7 +103,7 @@ func TestArchiveReadbackEvidence(t *testing.T) {
 	spec.FlowID, spec.StepID = "missing", "missing"
 	fail("failed delivery insert")
 	spec.FlowID, spec.StepID = "", ""
-	res, err := recordArchiveReplica(ctx, db, spec, build, result)
+	res, err := spec.recordArchiveReplica(ctx, db, build, result)
 	if err != nil || res.State != "verified" {
 		t.Fatalf("verified set: %+v %v", res, err)
 	}
@@ -118,7 +122,8 @@ func TestArchiveReadbackEvidence(t *testing.T) {
 	result.Manifest.SetID = build.SetID
 	result.ManifestPath = filepath.Join(build.OutputSetDir, "manifest.json")
 	result.SigPath = filepath.Join(build.OutputSetDir, "manifest.sig")
-	res, err = recordArchiveReplica(ctx, db, spec, build, result)
+	claim()
+	res, err = spec.recordArchiveReplica(ctx, db, build, result)
 	if err != nil || res.State != "unverified" {
 		t.Fatalf("skipped readback: %+v %v", res, err)
 	}

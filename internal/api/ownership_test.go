@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/ACnoway/duobei/internal/auth"
+	"github.com/ACnoway/duobei/internal/scheduler"
 	"github.com/ACnoway/duobei/internal/store"
 	"github.com/ACnoway/duobei/internal/vault"
 )
@@ -26,6 +27,7 @@ func TestResourceOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Server{db: db, auth: auth.NewService(db, ""), vault: v}
+	s.runner = scheduler.NewRunner(db, v, nil, s.agentCfg)
 	_, err = db.SQL.ExecContext(ctx, `
 		INSERT INTO users(id,login,password_hash) VALUES ('a','alice','-'),('b','bob','-');
 		INSERT INTO nodes(id,owner_id,name,public_key,capabilities_json,is_local) VALUES

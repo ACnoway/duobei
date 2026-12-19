@@ -32,25 +32,25 @@ func checkRepoAccess(ctx context.Context, q repoQuery, owner, endpoint, secret s
 func (s *Server) resolveRepoAccess(w http.ResponseWriter, r *http.Request, req repoRequest) (string, string, string, bool) {
 	owner := getSession(r.Context()).UserID
 	if req.SecretRef != "" && req.Password != "" {
-		writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_CREDENTIAL", "仓库密码和凭据引用只能提供一项", "secretRef", "", false)
+		writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_CREDENTIAL", "仓库密码和已保存密钥只能填一项", "secretRef", "", false)
 		return "", "", "", false
 	}
 	if req.EndpointID == "" {
 		var err error
 		req.EndpointID, err = s.ensureLocalEndpoint(r.Context(), owner)
 		if err != nil {
-			writeErr(w, r, http.StatusUnprocessableEntity, "NO_LOCAL_NODE", "请先启用本机节点", "", "", false)
+			writeErr(w, r, http.StatusUnprocessableEntity, "NO_LOCAL_NODE", "请先启用本机", "", "", false)
 			return "", "", "", false
 		}
 	}
 	if err := checkRepoAccess(r.Context(), s.db.SQL, owner, req.EndpointID, req.SecretRef); err != nil {
-		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "本机端点或凭据不可用", "", "", false)
+		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "本机存储或密钥不可用", "", "", false)
 		return "", "", "", false
 	}
 	if req.SecretRef != "" {
 		password, err := s.vault.DecryptCredential(r.Context(), req.SecretRef)
 		if err != nil {
-			writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_CREDENTIAL", "无法读取指定凭据引用", "secretRef", "", false)
+			writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_CREDENTIAL", "读不到指定的密钥", "secretRef", "", false)
 			return "", "", "", false
 		}
 		req.Password = string(password)
@@ -61,11 +61,11 @@ func (s *Server) resolveRepoAccess(w http.ResponseWriter, r *http.Request, req r
 func (s *Server) refreshRepoSnapshots(w http.ResponseWriter, r *http.Request, repo *store.Repository) bool {
 	ctx, owner := r.Context(), getSession(r.Context()).UserID
 	if !s.vault.IsUnlocked() {
-		writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "凭据库已锁定，无法刷新快照", "", "", false)
+		writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "密钥库已锁定，暂时无法刷新快照", "", "", false)
 		return false
 	}
 	if repo.DetachedAt != nil || repo.SecretRef == nil || *repo.SecretRef == "" || repo.NativeID == nil || *repo.NativeID == "" {
-		writeErr(w, r, http.StatusConflict, "REPO_UNAVAILABLE", "仓库已解绑或缺少仓库标识、凭据", "", "", false)
+		writeErr(w, r, http.StatusConflict, "REPO_UNAVAILABLE", "仓库已移除，或者缺少标识和密码", "", "", false)
 		return false
 	}
 	if canon, err := agent.ValidateAllowedPath(repo.Locator, s.agentCfg.AllowedRepos); err != nil || canon != repo.Locator {
@@ -89,11 +89,11 @@ func (s *Server) refreshRepoSnapshots(w http.ResponseWriter, r *http.Request, re
 		return store.AcquireMaintenanceTx(ctx, tx, repo.ID, holder)
 	})
 	if errors.Is(err, store.ErrConflict) {
-		writeErr(w, r, http.StatusConflict, "REPO_BUSY", "仓库正在使用，请稍后刷新", "", "", true)
+		writeErr(w, r, http.StatusConflict, "REPO_BUSY", "仓库正在使用中，请稍后再刷新", "", "", true)
 		return false
 	}
 	if err != nil {
-		writeErr(w, r, http.StatusConflict, "REPO_UNAVAILABLE", "仓库、节点或凭据不可用", "", "", false)
+		writeErr(w, r, http.StatusConflict, "REPO_UNAVAILABLE", "仓库、设备或密码当前不可用", "", "", false)
 		return false
 	}
 	// The external process must never run inside a SQLite transaction.
@@ -110,18 +110,18 @@ func (s *Server) refreshRepoSnapshots(w http.ResponseWriter, r *http.Request, re
 	}()
 	pass, err := s.vault.DecryptCredential(ctx, *repo.SecretRef)
 	if err != nil {
-		writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_CREDENTIAL", "无法读取仓库凭据", "", "", false)
+		writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_CREDENTIAL", "读不到仓库密码", "", "", false)
 		return false
 	}
 	cache := filepath.Join(s.agentCfg.WorkDir, "cache", repo.ID)
 	config, err := s.restic.ProbeReadOnly(ctx, repo.Locator, string(pass), cache)
 	if err != nil || config.ID != *repo.NativeID {
-		writeErr(w, r, http.StatusConflict, "REPO_IDENTITY_UNCONFIRMED", "无法确认原仓库身份，未刷新快照", "", "", false)
+		writeErr(w, r, http.StatusConflict, "REPO_IDENTITY_UNCONFIRMED", "没法确认还是原来的仓库，已保留原快照列表", "", "", false)
 		return false
 	}
 	snaps, err := s.restic.ListSnapshots(ctx, repo.Locator, string(pass), cache, repo.Origin == "imported" || !repo.CanWrite)
 	if err != nil {
-		writeErr(w, r, http.StatusUnprocessableEntity, "REFRESH_FAILED", "列举快照失败，已保留原索引", "", "", true)
+		writeErr(w, r, http.StatusUnprocessableEntity, "REFRESH_FAILED", "读取快照失败，已保留原列表", "", "", true)
 		return false
 	}
 	err = s.db.WithTx(ctx, func(tx *sql.Tx) error {
@@ -134,7 +134,7 @@ func (s *Server) refreshRepoSnapshots(w http.ResponseWriter, r *http.Request, re
 		return snapshotWrite(tx.ExecContext(ctx, `DELETE FROM maintenance_holds WHERE repo_id=? AND holder_id=?`, repo.ID, holder))
 	})
 	if err != nil {
-		writeErr(w, r, http.StatusInternalServerError, "REFRESH_FAILED", "无法更新快照索引，已保留原索引", "", "", true)
+		writeErr(w, r, http.StatusInternalServerError, "REFRESH_FAILED", "更新快照列表失败，已保留原列表", "", "", true)
 		return false
 	}
 	committed = true

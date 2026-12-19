@@ -183,7 +183,7 @@ func (s *Server) requireAuth(checkCSRF bool, next http.Handler) http.Handler {
 		}
 		sess, err := s.auth.Authenticate(r.Context(), rawToken)
 		if err != nil {
-			writeErr(w, r, http.StatusUnauthorized, "UNAUTHENTICATED", "请先登录管理员账户", "", "", false)
+			writeErr(w, r, http.StatusUnauthorized, "UNAUTHENTICATED", "请先登录管理员账号", "", "", false)
 			return
 		}
 		if checkCSRF && cookieErr == nil {
@@ -281,14 +281,14 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, auth.ErrAlreadyInitialized):
-			writeErr(w, r, http.StatusConflict, "ALREADY_INITIALIZED", "管理员已初始化，禁止二次初始化", "", "", false)
+			writeErr(w, r, http.StatusConflict, "ALREADY_INITIALIZED", "管理员已经初始化过了，不能重复操作", "", "", false)
 		case errors.Is(err, auth.ErrInvalidSetupToken):
-			writeErr(w, r, http.StatusForbidden, "INVALID_SETUP_TOKEN", "初始化令牌无效", "setupToken", "", false)
+			writeErr(w, r, http.StatusForbidden, "INVALID_SETUP_TOKEN", "初始化口令不对", "setupToken", "", false)
 		case errors.Is(err, auth.ErrSetupTransaction):
 			if req.VaultMode == "manual" && len(req.VaultPassphrase) < 8 {
-				writeErr(w, r, http.StatusUnprocessableEntity, "VAULT_INIT_FAILED", "密钥库口令至少需要 8 个字节", "vaultPassphrase", "", false)
+				writeErr(w, r, http.StatusUnprocessableEntity, "VAULT_INIT_FAILED", "解锁口令至少需要 8 个字节", "vaultPassphrase", "", false)
 			} else {
-				writeErr(w, r, http.StatusInternalServerError, "VAULT_INIT_FAILED", "管理员与密钥库初始化失败，请检查服务端存储后重试", "", "", false)
+				writeErr(w, r, http.StatusInternalServerError, "VAULT_INIT_FAILED", "初始化失败，请检查服务端目录权限和空间后重试", "", "", false)
 			}
 		default:
 			writeErr(w, r, http.StatusUnprocessableEntity, "SETUP_FAILED", err.Error(), "", "", false)
@@ -325,7 +325,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	defer s.authBudget.release()
 	rawToken, sess, err := s.auth.Login(r.Context(), req.Login, req.Password, getReqID(r.Context()))
 	if err != nil {
-		writeErr(w, r, http.StatusUnauthorized, "INVALID_CREDENTIALS", "用户名或密码错误", "", "", false)
+		writeErr(w, r, http.StatusUnauthorized, "INVALID_CREDENTIALS", "账号或密码不对", "", "", false)
 		return
 	}
 	setSessionCookie(w, r, rawToken)
@@ -376,7 +376,7 @@ func (s *Server) handleVaultUnlock(w http.ResponseWriter, r *http.Request) {
 	defer s.authBudget.release()
 	if err := s.vault.Unlock(r.Context(), req.Passphrase, req.MasterKey); err != nil {
 		_ = s.db.RecordAudit(r.Context(), sess.UserID, "vault.unlock", "vault", "deny:invalid_key", getReqID(r.Context()))
-		writeErr(w, r, http.StatusForbidden, "VAULT_UNLOCK_FAILED", "主密钥或口令无效，凭据库仍处于锁定状态", "", "", false)
+		writeErr(w, r, http.StatusForbidden, "VAULT_UNLOCK_FAILED", "主密钥或口令不对，密钥库还没解锁", "", "", false)
 		return
 	}
 	_ = s.db.RecordAudit(r.Context(), sess.UserID, "vault.unlock", "vault", "allow", getReqID(r.Context()))
@@ -455,9 +455,9 @@ func (s *Server) handleEnableLocalNode(w http.ResponseWriter, r *http.Request) {
 	name := s.agentCfg.Name
 	if name == "" {
 		if h, err := os.Hostname(); err == nil && h != "" {
-			name = "本机节点 (" + h + ")"
+			name = "本机 (" + h + ")"
 		} else {
-			name = "本机节点"
+			name = "本机"
 		}
 	}
 
@@ -593,13 +593,13 @@ func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) 
 		req.Kind = "restic_password"
 	}
 	if req.Secret == "" {
-		writeErr(w, r, http.StatusUnprocessableEntity, "EMPTY_SECRET", "凭据内容不能为空", "secret", "", false)
+		writeErr(w, r, http.StatusUnprocessableEntity, "EMPTY_SECRET", "密钥内容不能为空", "secret", "", false)
 		return
 	}
 	cred, err := s.vault.CreateCredential(r.Context(), sess.UserID, req.Name, req.Kind, []byte(req.Secret))
 	if err != nil {
 		if errors.Is(err, vault.ErrVaultLocked) {
-			writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "凭据库已锁定，请先解锁", "", "", false)
+			writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "密钥库已锁定，请先解锁", "", "", false)
 			return
 		}
 		writeErr(w, r, http.StatusInternalServerError, "VAULT_ERROR", err.Error(), "", "", false)
@@ -643,16 +643,16 @@ func (s *Server) handleUpdateCredential(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if req.Secret == "" {
-		writeErr(w, r, http.StatusUnprocessableEntity, "EMPTY_SECRET", "凭据内容不能为空", "secret", "", false)
+		writeErr(w, r, http.StatusUnprocessableEntity, "EMPTY_SECRET", "密钥内容不能为空", "secret", "", false)
 		return
 	}
 	cred, err := s.vault.UpdateCredential(r.Context(), id, sess.UserID, []byte(req.Secret))
 	if err != nil {
 		switch {
 		case errors.Is(err, vault.ErrVaultLocked):
-			writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "凭据库已锁定", "", "", false)
+			writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "密钥库已锁定", "", "", false)
 		case errors.Is(err, store.ErrNotFound):
-			writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "凭据不存在", "", "", false)
+			writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "找不到这项密钥", "", "", false)
 		default:
 			writeErr(w, r, http.StatusInternalServerError, "VAULT_ERROR", err.Error(), "", "", false)
 		}
@@ -873,7 +873,7 @@ func (s *Server) ensureLocalEndpoint(ctx context.Context, ownerID string) (strin
 	}
 	var nodeID string
 	if err := s.db.SQL.QueryRowContext(ctx, `SELECT id FROM nodes WHERE owner_id=? AND is_local=1 LIMIT 1`, ownerID).Scan(&nodeID); err != nil {
-		return "", errors.New("请先启用本机节点")
+		return "", errors.New("请先启用本机")
 	}
 	epID = store.NewID("ep")
 	_, err = s.db.SQL.ExecContext(ctx, `

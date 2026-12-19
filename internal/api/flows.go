@@ -207,7 +207,7 @@ func (s *Server) handleUpdateFlow(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTriggerFlowRun(w http.ResponseWriter, r *http.Request) {
 	sess := getSession(r.Context())
 	if paused, reason := s.SystemPauseState(r.Context()); paused {
-		writeErr(w, r, http.StatusLocked, "SYSTEM_PAUSED", "控制面处于灾备暂停模式，请先核验后显式恢复调度 ("+reason+")", "", "", false)
+		writeErr(w, r, http.StatusLocked, "SYSTEM_PAUSED", "自动备份已暂停，请先确认密钥和设备状态后再恢复（"+reason+"）", "", "", false)
 		return
 	}
 	flowID := r.PathValue("id")
@@ -219,7 +219,7 @@ func (s *Server) handleTriggerFlowRun(w http.ResponseWriter, r *http.Request) {
 	route := "POST /api/v1/flows/" + flowID + "/runs"
 	if status, ref, handled, err := s.checkIdempotency(r.Context(), sess.UserID, route, idemKey, rawBody); handled {
 		if err != nil {
-			writeErr(w, r, http.StatusConflict, "IDEMPOTENCY_CONFLICT", "相同幂等键提交了不同请求体", "", "", false)
+			writeErr(w, r, http.StatusConflict, "IDEMPOTENCY_CONFLICT", "这次请求和之前的重复编号冲突，请重试", "", "", false)
 			return
 		}
 		writeJSON(w, status, map[string]any{"jobId": ref, "statusUrl": "/api/v1/jobs/" + ref})
@@ -234,7 +234,7 @@ func (s *Server) handleTriggerFlowRun(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, vault.ErrVaultLocked):
-			writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "凭据库已锁定，禁止派发任务", "", "", false)
+			writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "密钥库已锁定，请先解锁再运行", "", "", false)
 		case errors.Is(err, store.ErrNotFound):
 			writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "流程不存在", "", "", false)
 		case errors.Is(err, store.ErrConflict), errors.Is(err, scheduler.ErrNodeSlotExhausted):
@@ -414,7 +414,7 @@ func (s *Server) handleCreateRestore(w http.ResponseWriter, r *http.Request) {
 	idemKey := r.Header.Get("Idempotency-Key")
 	if status, ref, handled, err := s.checkIdempotency(r.Context(), sess.UserID, "POST /api/v1/restores", idemKey, rawBody); handled {
 		if err != nil {
-			writeErr(w, r, http.StatusConflict, "IDEMPOTENCY_CONFLICT", "相同幂等键提交了不同恢复参数", "", "", false)
+			writeErr(w, r, http.StatusConflict, "IDEMPOTENCY_CONFLICT", "这次恢复请求和之前的参数不一致，请重试", "", "", false)
 			return
 		}
 		writeJSON(w, status, map[string]any{"jobId": ref, "statusUrl": "/api/v1/jobs/" + ref})
@@ -429,15 +429,15 @@ func (s *Server) handleCreateRestore(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, scheduler.ErrRestoreBusy):
-			writeErr(w, r, http.StatusConflict, "RESTORE_BUSY", "仓库正在写入或维护，请稍后重试", "", "", true)
+			writeErr(w, r, http.StatusConflict, "RESTORE_BUSY", "仓库正在备份或维护中，请稍后再试", "", "", true)
 		case errors.Is(err, engine.ErrInvalidSnapshotID):
-			writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_SNAPSHOT_ID", "快照 ID 必须是 8 至 64 位十六进制字符", "snapshotId", "", false)
+			writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_SNAPSHOT_ID", "快照编号格式不对，应为 8~64 位十六进制字符", "snapshotId", "", false)
 		case errors.Is(err, vault.ErrVaultLocked):
-			writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "凭据库已锁定，无法执行恢复", "", "", false)
+			writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "密钥库已锁定，请先解锁再恢复", "", "", false)
 		case errors.Is(err, store.ErrNotFound):
 			writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "目标仓库或快照不存在", "", "", false)
 		case errors.Is(err, store.ErrConflict):
-			writeErr(w, r, http.StatusConflict, "TARGET_NOT_EMPTY", "恢复目标目录非空，默认拒绝覆盖已有文件", "targetDir", "", false)
+			writeErr(w, r, http.StatusConflict, "TARGET_NOT_EMPTY", "目标目录不是空的，为避免覆盖已有文件已取消恢复", "targetDir", "", false)
 		default:
 			writeErr(w, r, http.StatusUnprocessableEntity, "RESTORE_FAILED", err.Error(), "", "", false)
 		}

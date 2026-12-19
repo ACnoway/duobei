@@ -126,7 +126,7 @@ func (s *Server) handleUpdateDesktopState(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if revokedAt.Valid {
-		writeErr(w, r, http.StatusConflict, "DEVICE_REVOKED", "该设备已被吊销，拒绝上报桌面状态", "", "", false)
+		writeErr(w, r, http.StatusConflict, "DEVICE_REVOKED", "这台设备已停用，无法上报状态", "", "", false)
 		return
 	}
 
@@ -251,7 +251,7 @@ func (s *Server) handleDesktopReconcile(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if revokedAt.Valid {
-		writeErr(w, r, http.StatusConflict, "DEVICE_REVOKED", "设备已吊销，拒绝休眠对账与续租", "", "", false)
+		writeErr(w, r, http.StatusConflict, "DEVICE_REVOKED", "这台设备已停用，无法重新连接", "", "", false)
 		return
 	}
 
@@ -287,7 +287,7 @@ func (s *Server) handleDesktopReconcile(w http.ResponseWriter, r *http.Request) 
 				Action:              agent.ReconcileSkipDuplicate,
 				ReleaseLock:         true,
 				DuplicateSuppressed: true,
-				Reason:              "服务端已核实该任务的副本，已抑制重复写入并释放对应锁",
+				Reason:              "确认这份备份已经写入成功，不再重复写入，已释放锁",
 			})
 			continue
 		}
@@ -299,7 +299,7 @@ func (s *Server) handleDesktopReconcile(w http.ResponseWriter, r *http.Request) 
 			Action:              agent.ReconcileHoldLockPendingVerify,
 			ReleaseLock:         false,
 			DuplicateSuppressed: false,
-			Reason:              "操作未获服务端确认，保持仓库冲突锁（不释放 repo_holds）直至完成核验",
+			Reason:              "还没确认这次操作是否完成，暂时继续锁定仓库，核实后再释放",
 		})
 	}
 
@@ -340,7 +340,7 @@ func (s *Server) handleDiagnoseDirectPath(w http.ResponseWriter, r *http.Request
 	}
 	diag := relay.DiagnoseDirectPath(r.Context(), req.TargetAddr, to)
 	if diag.Denied {
-		writeErr(w, r, http.StatusForbidden, "OUTBOUND_DENIED", "服务端出站策略不允许此地址", "targetAddr", "", false)
+		writeErr(w, r, http.StatusForbidden, "OUTBOUND_DENIED", "出站安全策略不允许连接这个地址", "targetAddr", "", false)
 		return
 	}
 	writeJSON(w, http.StatusOK, diag)
@@ -399,7 +399,7 @@ func (s *Server) handleCreateRelayRoute(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if strings.TrimSpace(req.Name) == "" || req.SourceNodeID == "" || req.TargetNodeID == "" || strings.TrimSpace(req.TargetAddr) == "" || req.QuotaBytes <= 0 {
-		writeErr(w, r, http.StatusBadRequest, "MISSING_FIELDS", "name、sourceNodeId、targetNodeId、targetAddr 与正数 quotaBytes 均为必填项", "", "", false)
+		writeErr(w, r, http.StatusBadRequest, "MISSING_FIELDS", "请填写名称、源设备、目标设备、目标地址和正数配额", "", "", false)
 		return
 	}
 	if !s.requireOwnedNode(w, r, req.SourceNodeID, false) || !s.requireOwnedNode(w, r, req.TargetNodeID, false) {

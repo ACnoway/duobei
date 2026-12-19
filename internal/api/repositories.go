@@ -28,7 +28,7 @@ type repoRequest struct {
 func (s *Server) handleImportRepository(w http.ResponseWriter, r *http.Request) {
 	sess := getSession(r.Context())
 	if !s.vault.IsUnlocked() {
-		writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "凭据库已锁定，无法导入仓库", "", "", false)
+		writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "密钥库已锁定，无法导入仓库", "", "", false)
 		return
 	}
 
@@ -78,7 +78,7 @@ func (s *Server) handleImportRepository(w http.ResponseWriter, r *http.Request) 
 	}
 	canonPath, err := agent.ValidateAllowedPath(req.Locator, s.agentCfg.AllowedRepos)
 	if err != nil {
-		writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "仓库路径不在本机允许的存储根目录内: "+err.Error(), "locator", "", false)
+		writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "仓库路径不在本机允许的目录里："+err.Error(), "locator", "", false)
 		return
 	}
 	epID, secretRef, password, ok := s.resolveRepoAccess(w, r, req)
@@ -86,7 +86,7 @@ func (s *Server) handleImportRepository(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if password == "" {
-		writeErr(w, r, http.StatusUnprocessableEntity, "MISSING_PASSWORD", "导入仓库必须提供仓库密码或凭据引用", "password", "", false)
+		writeErr(w, r, http.StatusUnprocessableEntity, "MISSING_PASSWORD", "导入仓库需要填写密码或选择已保存的密钥", "password", "", false)
 		return
 	}
 
@@ -109,13 +109,13 @@ func (s *Server) handleImportRepository(w http.ResponseWriter, r *http.Request) 
 	var existingID, existingOwner string
 	if err := s.db.SQL.QueryRowContext(r.Context(), `SELECT p.id,e.owner_id FROM repositories p JOIN endpoints e ON e.id=p.endpoint_id WHERE p.physical_key=?`, physKey).Scan(&existingID, &existingOwner); err == nil {
 		if existingOwner != sess.UserID {
-			writeErr(w, r, http.StatusConflict, "REPO_ALREADY_EXISTS", "该物理仓库已被登记", "locator", "", false)
+			writeErr(w, r, http.StatusConflict, "REPO_ALREADY_EXISTS", "这个仓库已经添加过了", "locator", "", false)
 			return
 		}
 		_, _ = s.db.SQL.ExecContext(r.Context(), `
 			INSERT OR IGNORE INTO repository_aliases(endpoint_id, locator, repo_id, created_at) VALUES(?,?,?,?)
 		`, epID, req.Locator, existingID, store.NowMillis())
-		writeErr(w, r, http.StatusConflict, "REPO_ALREADY_EXISTS", "检测到相同物理仓库已存在（已记录别名，不重复计数）: "+existingID, "locator", "", false)
+		writeErr(w, r, http.StatusConflict, "REPO_ALREADY_EXISTS", "这是同一个仓库（已记为别名，不会重复统计）："+existingID, "locator", "", false)
 		return
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		writeErr(w, r, http.StatusInternalServerError, "DB_ERROR", "无法核对仓库登记信息", "", "", true)
@@ -181,7 +181,7 @@ func (s *Server) handleImportRepository(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleCreateRepository(w http.ResponseWriter, r *http.Request) {
 	sess := getSession(r.Context())
 	if !s.vault.IsUnlocked() {
-		writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "凭据库已锁定，无法新建仓库", "", "", false)
+		writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "密钥库已锁定，无法新建仓库", "", "", false)
 		return
 	}
 
@@ -213,11 +213,11 @@ func (s *Server) handleCreateRepository(w http.ResponseWriter, r *http.Request) 
 	}
 	canonPath, err := agent.ValidateAllowedPath(req.Locator, s.agentCfg.AllowedRepos)
 	if err != nil {
-		writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "仓库路径不在允许的存储根目录内: "+err.Error(), "locator", "", false)
+		writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "仓库路径不在允许的目录里："+err.Error(), "locator", "", false)
 		return
 	}
 	if err := agent.CheckEmptyDir(canonPath); err != nil {
-		writeErr(w, r, http.StatusConflict, "TARGET_NOT_EMPTY", "新建仓库目标目录必须为空，若要接入已有仓库请使用导入入口", "locator", "", false)
+		writeErr(w, r, http.StatusConflict, "TARGET_NOT_EMPTY", "新建仓库请选空目录；想接入已有仓库请点「导入已有仓库」", "locator", "", false)
 		return
 	}
 
@@ -226,7 +226,7 @@ func (s *Server) handleCreateRepository(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if len(password) < 8 {
-		writeErr(w, r, http.StatusUnprocessableEntity, "WEAK_PASSWORD", "新建仓库密码长度至少 8 位", "password", "", false)
+		writeErr(w, r, http.StatusUnprocessableEntity, "WEAK_PASSWORD", "仓库密码至少需要 8 位", "password", "", false)
 		return
 	}
 
@@ -468,7 +468,7 @@ func (s *Server) handleDetachRepository(w http.ResponseWriter, r *http.Request) 
 		AND NOT EXISTS (SELECT 1 FROM maintenance_holds WHERE repo_id=repositories.id)
 		RETURNING id`, now, repoID).Scan(&detachedID)
 	if errors.Is(err, sql.ErrNoRows) {
-		writeErr(w, r, http.StatusConflict, "REPO_BUSY", "该仓库当前有活动任务，无法解除绑定", "", "", true)
+		writeErr(w, r, http.StatusConflict, "REPO_BUSY", "这个仓库还有任务正在运行，暂时不能移除", "", "", true)
 		return
 	}
 	if err != nil {

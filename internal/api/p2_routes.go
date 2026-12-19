@@ -144,7 +144,7 @@ func (s *Server) requireOwnedNode(w http.ResponseWriter, r *http.Request, id str
 		return false
 	}
 	if localOnly && !local {
-		writeErr(w, r, http.StatusNotImplemented, "REMOTE_EXECUTION_UNAVAILABLE", "远端执行尚未接通，禁止回退到控制面本机", "nodeId", "", false)
+		writeErr(w, r, http.StatusNotImplemented, "REMOTE_EXECUTION_UNAVAILABLE", "远程设备暂不支持直接执行，不会改在本机运行", "nodeId", "", false)
 		return false
 	}
 	return true
@@ -185,7 +185,7 @@ func (s *Server) handleListHooks(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCreateHook(w http.ResponseWriter, r *http.Request) {
 	sess := getSession(r.Context())
 	if !s.vault.IsUnlocked() {
-		writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "凭据库已锁定，无法加密保存脚本", "", "", false)
+		writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "密钥库已锁定，无法保存脚本", "", "", false)
 		return
 	}
 	var req hookCreateRequest
@@ -244,7 +244,7 @@ func (s *Server) handleCreateHook(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAddHookVersion(w http.ResponseWriter, r *http.Request) {
 	sess := getSession(r.Context())
 	if !s.vault.IsUnlocked() {
-		writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "凭据库已锁定", "", "", false)
+		writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "密钥库已锁定", "", "", false)
 		return
 	}
 	hookID := r.PathValue("id")
@@ -305,7 +305,7 @@ func (s *Server) handleAddHookVersion(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRunHook(w http.ResponseWriter, r *http.Request) {
 	sess := getSession(r.Context())
 	if !s.vault.IsUnlocked() {
-		writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "凭据库已锁定", "", "", false)
+		writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "密钥库已锁定", "", "", false)
 		return
 	}
 	hookID := r.PathValue("id")
@@ -436,7 +436,7 @@ func (s *Server) handlePutFlowLayout(w http.ResponseWriter, r *http.Request) {
 		clean := strings.Trim(ifMatch, `"l`)
 		if exp, err := strconv.Atoi(clean); err == nil && exp != curRev {
 			writeErr(w, r, http.StatusPreconditionFailed, "LAYOUT_CONFLICT",
-				fmt.Sprintf("布局版本冲突：期望 l%d，当前 l%d", exp, curRev), "", "", false)
+				fmt.Sprintf("流程图位置刚被改过，请刷新后重试（本地 l%d，最新 l%d）", exp, curRev), "", "", false)
 			return
 		}
 	}
@@ -477,12 +477,12 @@ func (s *Server) handlePatchFlowState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if tag := r.Header.Get("If-Match"); tag != "" && tag != fmtETag(int(activeRev.Int64)) {
-		writeErr(w, r, http.StatusPreconditionFailed, "VERSION_CONFLICT", "流程版本已变更，请刷新", "", "", false)
+		writeErr(w, r, http.StatusPreconditionFailed, "VERSION_CONFLICT", "这个任务已被更新过，请刷新后重试", "", "", false)
 		return
 	}
 	if err := s.runner.SetCaptureEnabled(r.Context(), sess.UserID, flowID, int(activeRev.Int64), req.Enabled, time.Now()); err != nil {
 		if errors.Is(err, store.ErrConflict) {
-			writeErr(w, r, http.StatusPreconditionFailed, "VERSION_CONFLICT", "流程版本已变更，请刷新", "", "", false)
+			writeErr(w, r, http.StatusPreconditionFailed, "VERSION_CONFLICT", "这个任务已被更新过，请刷新后重试", "", "", false)
 		} else {
 			writeErr(w, r, http.StatusUnprocessableEntity, "SCHEDULE_UNAVAILABLE", err.Error(), "schedule", "", false)
 		}
@@ -519,7 +519,7 @@ func (s *Server) handleRetryStepRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if op != "capture" {
-		writeErr(w, r, http.StatusUnprocessableEntity, "RETRY_UNSUPPORTED", "此操作只支持重新采集；复制请按原批次重新提交", "", "", false)
+		writeErr(w, r, http.StatusUnprocessableEntity, "RETRY_UNSUPPORTED", "这里只能重试备份步骤；复制步骤请按原批次重新提交", "", "", false)
 		return
 	}
 	res, err := s.runner.TriggerManualCapture(r.Context(), sess.UserID, flowID, "retry:"+stepRunID+":"+store.NewID("r"), getReqID(r.Context()))
@@ -568,7 +568,7 @@ func (s *Server) handleCreateNotification(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if strings.TrimSpace(req.TargetURL) == "" {
-		writeErr(w, r, http.StatusUnprocessableEntity, "MISSING_URL", "Webhook URL 不能为空", "targetUrl", "", false)
+		writeErr(w, r, http.StatusUnprocessableEntity, "MISSING_URL", "请填写 Webhook 地址", "targetUrl", "", false)
 		return
 	}
 	if len(req.Events) == 0 {

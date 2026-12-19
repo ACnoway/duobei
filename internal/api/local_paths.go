@@ -60,5 +60,5 @@ func (s *Server) chainBase(ctx context.Context, base, id string) (string, error)
 }
 
 func denyLocalPath(w http.ResponseWriter, r *http.Request, field string) {
-	writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "路径不在允许范围内、与受保护目录重叠或目标目录非空", field, "", false)
+	writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "路径不在允许范围内、和系统目录重叠，或目标目录不是空的", field, "", false)
 }

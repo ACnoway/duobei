@@ -113,7 +113,7 @@ func (s *Server) handleCreateArchiveChain(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if req.RepoID == "" || strings.TrimSpace(req.Name) == "" || strings.TrimSpace(req.BaseDir) == "" {
-		writeErr(w, r, http.StatusBadRequest, "MISSING_FIELDS", "repoId、name、baseDir 均为必填项", "", "", false)
+		writeErr(w, r, http.StatusBadRequest, "MISSING_FIELDS", "请填写仓库、名称和存放目录", "", "", false)
 		return
 	}
 	if req.Engine == "" {
@@ -378,7 +378,7 @@ func (s *Server) handleDBTemplateExport(w http.ResponseWriter, r *http.Request) 
 	}
 	output, err := s.localPath(r.Context(), req.OutputFile, s.agentCfg.AllowedRestores)
 	if err != nil {
-		writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "导出文件必须位于允许恢复的目录内且不得与受保护路径重叠", "outputFile", "", false)
+		writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "导出路径必须在允许恢复的目录里，且不能和系统目录重叠", "outputFile", "", false)
 		return
 	}
 	res, err := engine.ExportDatabase(r.Context(), engine.DBExportSpec{
@@ -419,7 +419,7 @@ func (s *Server) handleDBTemplateVerify(w http.ResponseWriter, r *http.Request) 
 	}
 	dump, err := s.localPath(r.Context(), req.DumpFile, s.agentCfg.AllowedSources)
 	if err != nil {
-		writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "导入文件必须位于允许采集的目录内且不得与受保护路径重叠", "dumpFile", "", false)
+		writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "导入文件必须在允许备份的目录里，且不能和系统目录重叠", "dumpFile", "", false)
 		return
 	}
 	res, err := engine.ImportAndVerifyDatabase(r.Context(), engine.DBImportVerifySpec{
@@ -445,7 +445,7 @@ func (s *Server) handleDBTemplateVerify(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleRebuildDockerVolume(w http.ResponseWriter, r *http.Request) {
 	if !s.agentCfg.EnableDocker {
-		writeErr(w, r, http.StatusForbidden, "DOCKER_DISABLED", "本节点未开启 Docker 操作", "", "", false)
+		writeErr(w, r, http.StatusForbidden, "DOCKER_DISABLED", "这台设备没开启 Docker 操作", "", "", false)
 		return
 	}
 	sess := getSession(r.Context())
@@ -543,7 +543,7 @@ func (s *Server) handleCreateSyncJob(w http.ResponseWriter, r *http.Request) {
 		req.Engine = engine.SyncEngineRsync
 	}
 	if strings.TrimSpace(req.Name) == "" || strings.TrimSpace(req.SourcePath) == "" || strings.TrimSpace(req.TargetPath) == "" {
-		writeErr(w, r, http.StatusBadRequest, "MISSING_FIELDS", "name、sourcePath、targetPath 为必填项", "", "", false)
+		writeErr(w, r, http.StatusBadRequest, "MISSING_FIELDS", "请填写名称、源目录和目标目录", "", "", false)
 		return
 	}
 	if req.CryptEnabled {
@@ -939,7 +939,7 @@ func (s *Server) handleCreateSSHSource(w http.ResponseWriter, r *http.Request) {
 	credRef := req.CredRef
 	if credRef == "" && (req.PrivateKeyPEM != "" || req.Password != "") {
 		if !s.vault.IsUnlocked() {
-			writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "保险库已锁定，无法加密保存 SSH 凭据", "", "", false)
+			writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "密钥库已锁定，无法保存 SSH 登录信息", "", "", false)
 			return
 		}
 		payload, _ := json.Marshal(map[string]string{
@@ -1003,7 +1003,7 @@ func (s *Server) handleCaptureSSHSource(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if status == "paused_host_key_changed" {
-		writeErr(w, r, http.StatusConflict, "SSH_HOST_KEY_PAUSED", "该 SSH 源因主机公钥变化已暂停，请核验后重新固定指纹", "", "", false)
+		writeErr(w, r, http.StatusConflict, "SSH_HOST_KEY_PAUSED", "这台主机的 SSH 指纹变了，已自动暂停；确认安全后再重新绑定", "", "", false)
 		return
 	}
 
@@ -1023,7 +1023,7 @@ func (s *Server) handleCaptureSSHSource(w http.ResponseWriter, r *http.Request) 
 	var sshPass string
 	if credRef.Valid && credRef.String != "" {
 		if !s.vault.IsUnlocked() {
-			writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "保险库已锁定，无法解密 SSH 凭据", "", "", false)
+			writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "密钥库已锁定，无法读取 SSH 登录信息", "", "", false)
 			return
 		}
 		raw, err := s.vault.DecryptCredential(r.Context(), credRef.String)

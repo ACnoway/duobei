@@ -201,7 +201,7 @@ func (s *Server) handleExportKit(w http.ResponseWriter, r *http.Request) {
 	defer s.authBudget.release()
 	if !s.verifyReAuth(r, req.AdminPassword) {
 		_ = s.db.RecordAudit(r.Context(), sess.UserID, "kit.export", repoID, "deny:reauth_failed", getReqID(r.Context()))
-		writeErr(w, r, http.StatusForbidden, "REAUTH_REQUIRED", "导出恢复包需要重新验证管理员登录密码", "adminPassword", "", false)
+		writeErr(w, r, http.StatusForbidden, "REAUTH_REQUIRED", "导出恢复包前，请先输入管理员登录密码", "adminPassword", "", false)
 		return
 	}
 
@@ -238,7 +238,7 @@ func (s *Server) handleDownloadKit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if downloadedAt.Valid || store.NowMillis() > expiresAt {
-		writeErr(w, r, http.StatusGone, "DOWNLOAD_EXPIRED_OR_USED", "恢复包单次下载链接已失效或已被使用，请重新导出", "", "", false)
+		writeErr(w, r, http.StatusGone, "DOWNLOAD_EXPIRED_OR_USED", "下载链接已过期或用过了，请重新导出恢复包", "", "", false)
 		return
 	}
 
@@ -255,7 +255,7 @@ func (s *Server) handleDownloadKit(w http.ResponseWriter, r *http.Request) {
 
 	raw, err := os.ReadFile(filePath)
 	if err != nil {
-		writeErr(w, r, http.StatusNotFound, "FILE_MISSING", "恢复包文件已清理", "", "", false)
+		writeErr(w, r, http.StatusNotFound, "FILE_MISSING", "恢复包文件已过期清理", "", "", false)
 		return
 	}
 	_ = os.Remove(filePath) // Delete ephemeral file right after single download
@@ -342,7 +342,7 @@ func (s *Server) handleMaintenanceExecute(w http.ResponseWriter, r *http.Request
 	s.authBudget.release()
 	if !verified {
 		_ = s.db.RecordAudit(r.Context(), sess.UserID, "maintenance.execute", req.PlanID, "deny:reauth_failed", getReqID(r.Context()))
-		writeErr(w, r, http.StatusForbidden, "REAUTH_REQUIRED", "执行手动维护需要重新验证管理员登录密码", "adminPassword", "", false)
+		writeErr(w, r, http.StatusForbidden, "REAUTH_REQUIRED", "清理快照前，请先输入管理员登录密码", "adminPassword", "", false)
 		return
 	}
 
@@ -354,7 +354,7 @@ func (s *Server) handleMaintenanceExecute(w http.ResponseWriter, r *http.Request
 		case errors.Is(err, store.ErrConflict):
 			writeErr(w, r, http.StatusConflict, "REPO_BUSY", "仓库正在使用，请稍后重试", "", "", true)
 		case errors.Is(err, vault.ErrVaultLocked):
-			writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "凭据库已锁定", "", "", false)
+			writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "密钥库已锁定", "", "", false)
 		case errors.Is(err, maintenance.ErrMaintainForbidden):
 			_ = s.db.RecordAudit(r.Context(), sess.UserID, "maintenance.execute", req.PlanID, "deny:can_maintain_false", getReqID(r.Context()))
 			writeErr(w, r, http.StatusForbidden, "MAINTAIN_DISABLED", err.Error(), "", "", false)

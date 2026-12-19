@@ -231,7 +231,7 @@ func RebuildDockerVolumeToNewName(ctx context.Context, spec VolumeRebuildSpec) (
 		TargetVolume: spec.TargetVolumeName,
 		Verified:     true,
 		FileCount:    count,
-		Note:         "新命名卷已隔离重建并验证，请经应用核验后再手动切换生产容器挂载。",
+		Note:         "新卷已单独创建并检查通过，请在应用里确认正常后再切换容器挂载。",
 	}, nil
 }
 

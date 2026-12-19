@@ -15,7 +15,7 @@ import (
 	"github.com/ACnoway/duobei/internal/store"
 )
 
-var errUnsupportedSchedule = errors.New("仅支持本机单步在线采集：请检查执行节点、可写本机仓库、时区、定时规则及 merge 补跑策略")
+var errUnsupportedSchedule = errors.New("目前仅支持「本机、单步、在线备份」自动定时，请检查设备、可写仓库、时区、定时规则及错过补跑设置（需选合为一次）")
 
 func onlineCapture(cfg flow.CaptureConfig) bool {
 	return len(cfg.Paths) > 0 && (cfg.Consistency == "" || cfg.Consistency == "online") && cfg.MaintenanceWindow == nil
@@ -88,7 +88,7 @@ func (r *Runner) SetCaptureEnabled(ctx context.Context, owner, id string, rev in
 			return errUnsupportedSchedule
 		}
 		if err := r.validateCapturePaths(ctx, cfg, repo); err != nil {
-			return errors.New("采集路径、SQLite 文件或仓库不在允许范围内，或与受保护目录重叠")
+			return errors.New("备份目录、SQLite 文件或仓库不在允许范围内，或者和系统目录重叠")
 		}
 		first, err = nextCapture(rule, defaults, now, now.UnixMilli())
 		if err != nil {
@@ -167,9 +167,9 @@ func (r *Runner) DispatchDueCaptures(ctx context.Context, now time.Time) error {
 			_, err = r.triggerCapture(ctx, d.owner, d.id, key, key, &d)
 		}
 		if err != nil {
-			message := "派发失败，请检查本机权限、路径、凭据及计划配置"
+			message := "启动备份失败，请检查目录权限、路径、密码和定时配置"
 			if errors.Is(err, store.ErrConflict) || errors.Is(err, ErrNodeSlotExhausted) {
-				message = "仓库或节点忙，等待重试"
+				message = "仓库或设备正忙，稍后会自动重试"
 			}
 			res, saveErr := r.db.SQL.ExecContext(ctx, `UPDATE step_schedules SET dispatch_error=?
 				WHERE flow_id=? AND rev=? AND step_id=? AND next_at=? AND dispatch_error IS NOT ?`,

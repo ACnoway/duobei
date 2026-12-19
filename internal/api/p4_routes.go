@@ -114,7 +114,7 @@ func (s *Server) handleSystemResume(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleReplicaEntries(w http.ResponseWriter, r *http.Request) {
 	sess := getSession(r.Context())
 	if !s.vault.IsUnlocked() {
-		writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "凭据库已锁定", "", "", false)
+		writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "密钥库已锁定", "", "", false)
 		return
 	}
 	replicaID := r.PathValue("id")
@@ -139,16 +139,16 @@ func (s *Server) handleReplicaEntries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if format != "restic" {
-		writeErr(w, r, http.StatusUnprocessableEntity, "ARCHIVE_REQUIRES_REASSEMBLY", "离线归档副本不支持在线文件树浏览，请先预估空间并执行归档重组", "", "", false)
+		writeErr(w, r, http.StatusUnprocessableEntity, "ARCHIVE_REQUIRES_REASSEMBLY", "这是离线归档包，无法直接浏览文件；请先检查空间并解包恢复", "", "", false)
 		return
 	}
 	if !secretRef.Valid {
-		writeErr(w, r, http.StatusUnprocessableEntity, "MISSING_CREDENTIAL", "仓库缺少访问凭据", "", "", false)
+		writeErr(w, r, http.StatusUnprocessableEntity, "MISSING_CREDENTIAL", "缺少这个仓库的密码或密钥", "", "", false)
 		return
 	}
 	passBytes, err := s.vault.DecryptCredential(r.Context(), secretRef.String)
 	if err != nil {
-		writeErr(w, r, http.StatusInternalServerError, "VAULT_ERROR", "凭据解密失败", "", "", false)
+		writeErr(w, r, http.StatusInternalServerError, "VAULT_ERROR", "密钥解密失败", "", "", false)
 		return
 	}
 
@@ -183,7 +183,7 @@ func (s *Server) handleReplicaEntries(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStreamDownload(w http.ResponseWriter, r *http.Request) {
 	sess := getSession(r.Context())
 	if !s.vault.IsUnlocked() {
-		writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "凭据库已锁定", "", "", false)
+		writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "密钥库已锁定", "", "", false)
 		return
 	}
 	var req struct {
@@ -196,7 +196,7 @@ func (s *Server) handleStreamDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	cleanPath, err := engine.ValidateSnapshotPath(req.FilePath)
 	if err != nil || cleanPath == "/" {
-		writeErr(w, r, http.StatusUnprocessableEntity, "UNSAFE_PATH", "无效或越界的文件路径", "filePath", "", false)
+		writeErr(w, r, http.StatusUnprocessableEntity, "UNSAFE_PATH", "文件路径不合法或超出允许范围", "filePath", "", false)
 		return
 	}
 
@@ -221,12 +221,12 @@ func (s *Server) handleStreamDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if format != "restic" || !secretRef.Valid {
-		writeErr(w, r, http.StatusUnprocessableEntity, "UNSUPPORTED_FORMAT", "单文件流式下载仅支持在线 Restic 副本", "", "", false)
+		writeErr(w, r, http.StatusUnprocessableEntity, "UNSUPPORTED_FORMAT", "单文件下载目前只支持在线 Restic 快照", "", "", false)
 		return
 	}
 	passBytes, err := s.vault.DecryptCredential(r.Context(), secretRef.String)
 	if err != nil {
-		writeErr(w, r, http.StatusInternalServerError, "VAULT_ERROR", "凭据解密失败", "", "", false)
+		writeErr(w, r, http.StatusInternalServerError, "VAULT_ERROR", "密钥解密失败", "", "", false)
 		return
 	}
 
@@ -263,7 +263,7 @@ func (s *Server) handleArchiveEstimate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if format == "restic" {
-		writeErr(w, r, http.StatusUnprocessableEntity, "NOT_ARCHIVE", "该副本是在线 Restic 仓库快照，无需归档重组", "", "", false)
+		writeErr(w, r, http.StatusUnprocessableEntity, "NOT_ARCHIVE", "这是在线 Restic 快照，可以直接浏览或恢复，不需要解包", "", "", false)
 		return
 	}
 	readID := s.beginRestoreRead(w, r, scheduler.RestoreRead{RepoID: repoID, ReplicaID: req.ReplicaID, Format: format, Locator: setDir})
@@ -318,7 +318,7 @@ func (s *Server) handleArchiveRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := agent.CheckEmptyDir(canonTarget); err != nil {
-		writeErr(w, r, http.StatusConflict, "TARGET_NOT_EMPTY", "目标目录非空，拒绝覆盖写入", "targetDir", "", false)
+		writeErr(w, r, http.StatusConflict, "TARGET_NOT_EMPTY", "目标目录不是空的，为避免覆盖已有文件已取消", "targetDir", "", false)
 		return
 	}
 
@@ -337,7 +337,7 @@ func (s *Server) handleArchiveRestore(w http.ResponseWriter, r *http.Request) {
 	if !est.Sufficient {
 		if s.finishRestoreRead(w, r, rjID, false, est.DownloadBytes) {
 			writeErr(w, r, http.StatusUnprocessableEntity, "INSUFFICIENT_TEMP_SPACE",
-				fmt.Sprintf("临时空间不足：需要 %d 字节，可用 %d 字节", est.RequiredTempBytes, est.AvailableTempBytes), "", "", false)
+				fmt.Sprintf("临时空间不够：需要 %d 字节，当前可用 %d 字节", est.RequiredTempBytes, est.AvailableTempBytes), "", "", false)
 		}
 		return
 	}
@@ -351,7 +351,7 @@ func (s *Server) handleArchiveRestore(w http.ResponseWriter, r *http.Request) {
 		WHERE a.id=? AND a.batch_id=? AND a.repo_id=?
 	`, est.SetID, batchID, repoID).Scan(&pubB64); err != nil {
 		if s.finishRestoreRead(w, r, rjID, false, est.DownloadBytes) {
-			writeErr(w, r, http.StatusUnprocessableEntity, "MISSING_SIGNER", "找不到可信验签公钥", "", "", false)
+			writeErr(w, r, http.StatusUnprocessableEntity, "MISSING_SIGNER", "找不到用来核验签名的公钥", "", "", false)
 		}
 		return
 	}
@@ -661,7 +661,7 @@ func (s *Server) handleCreateNotificationChannel(w http.ResponseWriter, r *http.
 	}
 	config, err := patrol.ChannelConfig(req.Channel, req.Config, req.Secret)
 	if err != nil {
-		writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_CHANNEL", "通知配置无效，请通过 secret 提交密钥并使用支持的配置项", "config", "", false)
+		writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_CHANNEL", "通知配置不对，密钥请通过 secret 字段单独提交", "config", "", false)
 		return
 	}
 	var secretRef sql.NullString
@@ -780,7 +780,7 @@ func (s *Server) handleCreateCleanupPolicy(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if req.KeepLatestCount < 0 || req.RequireVerifiedRemote < 0 {
-		writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_RETENTION", "保留数量和异地校验数量不得为负", "", "", false)
+		writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_RETENTION", "保留份数和异地校验份数不能是负数", "", "", false)
 		return
 	}
 	if req.MaxEvidenceAgeHours <= 0 {

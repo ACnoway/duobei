@@ -164,20 +164,20 @@ func ProbeDuplicity(ctx context.Context) DuplicityProbe {
 	if err != nil {
 		return DuplicityProbe{
 			Available: false,
-			Note:      "duplicity 未安装；默认使用内置离线可恢复的 native_delta（tar+zstd+age+Ed25519 签名链）引擎。",
+			Note:      "未安装 duplicity，默认使用内置增量归档链（tar + zstd + age + Ed25519 签名，脱离面板也能恢复）。",
 		}
 	}
 	out, err := exec.CommandContext(ctx, path, "--version").CombinedOutput()
 	if err != nil {
 		return DuplicityProbe{
 			Available: false,
-			Note:      fmt.Sprintf("duplicity 探测失败: %v；回退到 native_delta 引擎。", err),
+			Note:      fmt.Sprintf("检测 duplicity 失败（%v），改用内置增量归档链。", err),
 		}
 	}
 	return DuplicityProbe{
 		Available: true,
 		Version:   strings.TrimSpace(string(out)),
-		Note:      "duplicity 可用；同时支持内置 native_delta 签名增量链。",
+		Note:      "duplicity 可用，同时支持内置增量归档链。",
 	}
 }
 

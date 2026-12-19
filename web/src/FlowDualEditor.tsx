@@ -11,6 +11,7 @@ import {
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import { apiFetch, FlowItem, NodeItem, RepoItem } from './api';
+import { fmtTime, stepOpLabel } from './ui';
 
 export interface StepDraft {
   id: string;
@@ -78,15 +79,32 @@ function defaultStep(idx: number, nodes: NodeItem[], repos: RepoItem[]): StepDra
   };
 }
 
-function scheduleLabel(step: FlowItem['steps'][number]) {
-  const { trigger, seconds, expr } = step.schedule;
+function scheduleLabelFromValues(trigger: StepDraft['trigger'], seconds?: number, expr?: string) {
   switch (trigger) {
     case 'manual': return '仅手动';
-    case 'on_success': return '上游成功后';
-    case 'cron': return `Cron · ${expr}`;
+    case 'on_success': return '上一步完成后';
+    case 'cron': return `定时 · ${expr}`;
     case 'calendar': return `每 ${Math.max(1, Math.floor((seconds || 0) / 86400))} 天`;
-    case 'interval': return seconds && seconds % 3600 === 0 ? `每 ${seconds / 3600} 小时` : `每 ${seconds} 秒`;
+    case 'interval':
+      if (seconds && seconds % 3600 === 0) return `每 ${seconds / 3600} 小时`;
+      if (seconds && seconds % 60 === 0) return `每 ${seconds / 60} 分钟`;
+      return `每 ${seconds} 秒`;
   }
+}
+
+function scheduleLabel(step: FlowItem['steps'][number]) {
+  return scheduleLabelFromValues(step.schedule.trigger, step.schedule.seconds, step.schedule.expr);
+}
+
+function missedLabel(missed: string) {
+  if (missed === 'merge') return '合为一次补备份';
+  if (missed === 'skip') return '直接跳过';
+  return '逐次补跑';
+}
+
+function formatPreviewTime(value: string) {
+  const parsed = Date.parse(value);
+  return Number.isNaN(parsed) ? value : fmtTime(parsed);
 }
 
 export default function FlowDualEditor(props: Props) {
@@ -99,7 +117,7 @@ export default function FlowDualEditor(props: Props) {
     try {
       await apiFetch(`/flows/${f.id}/state`, { method: 'PATCH', body: { enabled: !f.enabled }, ifMatch: `"v${f.activeRev}"` });
       onSaved();
-      onFlash('ok', f.enabled ? '流程已暂停（运行中任务不受影响）' : '流程定时调度已启用');
+      onFlash('ok', f.enabled ? '已暂停自动备份（正在运行的任务会继续完成）' : '已开启自动备份');
     } catch (err: any) {
       onFlash('danger', err.message);
     } finally {
@@ -109,12 +127,16 @@ export default function FlowDualEditor(props: Props) {
 
   return (
     <section className="card">
-      <div className="space-between">
-        <h2>备份流程</h2>
+      <div className="space-between section-head">
+        <div>
+          <h2>备份任务</h2>
+          <p className="page-subtitle">目前只有「本机、单步、在线备份」支持自动定时；暂停不会中断正在运行的任务。</p>
+        </div>
         <button className="btn" disabled={!ready} onClick={onNew}>新建备份</button>
       </div>
-      <p className="muted">定时运行仅支持本机单步在线采集。暂停调度不会取消正在运行的任务。</p>
-      {ready && !flows.length && <p>还没有备份流程。新建后可先手动运行，再启用调度。</p>}
+      {ready && !flows.length && (
+        <div className="empty-state">还没有备份任务。新建一个后，可以先手动跑一次看看效果，再打开自动备份。</div>
+      )}
       {flows.map(f => {
         const step = f.steps[0];
         const manual = step?.schedule.trigger === 'manual';
@@ -128,21 +150,30 @@ export default function FlowDualEditor(props: Props) {
             <div>
               <div className="row">
                 <strong>{f.name}</strong>
-                <span className={`badge ${f.enabled ? 'ok' : ''}`}>{f.enabled ? '调度中' : manual ? '仅手动' : '已暂停'}</span>
+                <span className={`badge ${f.enabled ? 'ok' : ''}`}>{f.enabled ? '自动备份中' : manual ? '仅手动' : '已暂停'}</span>
               </div>
-              <div className="muted">v{f.activeRev} · {f.steps.length > 1 ? `${f.steps.length} 个步骤` : target?.name || step?.targetId} {step && !manual && `· ${scheduleLabel(step)} · ${f.defaults?.timezone || '请核对时区'}`}</div>
-              {f.enabled && !!step?.nextAt && <div>下次运行：{new Date(step.nextAt).toLocaleString()}（浏览器时间）</div>}
-              {f.enabled && step?.dispatchError && <div className="badge warn">{step.dispatchError}</div>}
-              {!f.enabled && !manual && !schedulable && <div className="muted">当前配置不支持定时，请编辑并重新发布。</div>}
+              <div className="muted-line">
+                第 {f.activeRev} 版 · {f.steps.length > 1 ? `共 ${f.steps.length} 步` : `目标：${target?.name || step?.targetId}`}
+                {step && !manual && ` · ${scheduleLabel(step)} · ${f.defaults?.timezone || '未设置时区'}`}
+              </div>
+              {f.enabled && !!step?.nextAt && (
+                <div className="muted-line" title="按当前浏览器时区显示">下次备份：{fmtTime(step.nextAt)}</div>
+              )}
+              {f.enabled && step?.dispatchError && <div className="badge warn mt-8">{step.dispatchError}</div>}
+              {!f.enabled && !manual && !schedulable && (
+                <div className="muted-line">当前配置不支持自动定时，请点「编辑」核对后重新发布。</div>
+              )}
             </div>
             <div className="row">
               <button className="btn secondary" disabled={!!pending} onClick={() => onEdit(f)}>编辑</button>
               {(f.enabled || schedulable) && (
                 <button className="btn secondary" disabled={!!pending || (!f.enabled && blocked)} onClick={() => toggle(f)}>
-                  {pending === f.id ? '更新中…' : f.enabled ? '暂停调度' : '启用调度'}
+                  {pending === f.id ? '更新中…' : f.enabled ? '暂停定时' : '开启定时'}
                 </button>
               )}
-              <button className="btn" disabled={blocked || !!running} onClick={() => onTriggerRun(f.id)}>{running === f.id ? '启动中…' : '立即运行'}</button>
+              <button className="btn" disabled={blocked || !!running} onClick={() => onTriggerRun(f.id)}>
+                {running === f.id ? '启动中…' : '立即备份'}
+              </button>
             </div>
           </div>
         );
@@ -191,6 +222,7 @@ function Editor({ existing, initialRepoId, nodes, repos, onSaved, onEdit, onFlas
   const [layoutDirty, setLayoutDirty] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [layoutReady, setLayoutReady] = useState(!existing);
+
   React.useEffect(() => {
     if (!dirty && !layoutDirty) return;
     const warn = (event: BeforeUnloadEvent) => {
@@ -200,6 +232,7 @@ function Editor({ existing, initialRepoId, nodes, repos, onSaved, onEdit, onFlas
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
   }, [dirty, layoutDirty]);
+
   React.useEffect(() => {
     if (!existing) return;
     let active = true;
@@ -210,7 +243,7 @@ function Editor({ existing, initialRepoId, nodes, repos, onSaved, onEdit, onFlas
         setLayoutRev(data.layoutRev);
         setLayoutReady(true);
       })
-      .catch(err => { if (active) onFlash('warn', `无法加载画布布局：${err.message}。仍可使用表单。`); });
+      .catch(err => { if (active) onFlash('warn', `流程图布局没能加载（${err.message}），可以先用表单继续编辑。`); });
     return () => { active = false; };
   }, [existing]);
 
@@ -258,6 +291,8 @@ function Editor({ existing, initialRepoId, nodes, repos, onSaved, onEdit, onFlas
       };
     }),
   });
+
+  const selectedStep = steps.find((s) => s.id === selectedStepId) || steps[0];
 
   const addStep = () => {
     const ns = defaultStep(steps.length, nodes, repos);
@@ -326,14 +361,14 @@ function Editor({ existing, initialRepoId, nodes, repos, onSaved, onEdit, onFlas
         try {
           await saveLayout(res.flow.id);
         } catch (err: any) {
-          warning = `，但布局未保存：${err.message}`;
+          warning = `，但流程图位置没保存成功：${err.message}`;
         }
       }
       onSaved();
       onEdit(null);
-      onFlash(warning ? 'warn' : 'ok', `已发布「${flowName}」v${res.rev}，调度未启用${warning}`);
+      onFlash(warning ? 'warn' : 'ok', `已发布「${flowName}」第 ${res.rev} 版（自动备份暂未打开，可先手动运行一次）${warning}`);
     } catch (err: any) {
-      onFlash('danger', err.status === 412 ? '流程已有新版本，请保留修改内容，返回列表重新打开。' : err.message);
+      onFlash('danger', err.status === 412 ? '这个任务已被更新过，请先记住你的修改，返回列表重新打开。' : err.message);
     } finally {
       setWorking('');
     }
@@ -344,7 +379,7 @@ function Editor({ existing, initialRepoId, nodes, repos, onSaved, onEdit, onFlas
     setWorking('layout');
     try {
       await saveLayout(existing.id);
-      onFlash('ok', '布局已保存，备份计划不变');
+      onFlash('ok', '流程图位置已保存，不影响备份计划');
     } catch (err: any) {
       onFlash('danger', err.message);
     } finally {
@@ -358,17 +393,19 @@ function Editor({ existing, initialRepoId, nodes, repos, onSaved, onEdit, onFlas
         id: st.id,
         position: positions[st.id] || { x: 40 + idx * 240, y: 80 },
         data: {
-          label: `${st.id} (${st.op})\n${st.trigger === 'cron' ? st.expr : st.trigger}`,
+          label: `${stepOpLabel(st.op)}\n${scheduleLabelFromValues(st.trigger, st.seconds, st.expr)}`,
         },
         style: {
-          background: selectedStepId === st.id ? '#1e3a8a' : '#18233f',
-          color: '#e6edf7',
-          border: selectedStepId === st.id ? '2px solid #60a5fa' : '1px solid #334155',
-          borderRadius: 8,
-          padding: 10,
-          fontSize: 12,
+          background: selectedStepId === st.id ? '#1e3a8a' : '#19253f',
+          color: '#eaf0fa',
+          border: selectedStepId === st.id ? '2px solid #60a5fa' : '1px solid #394e7a',
+          borderRadius: 10,
+          padding: '11px 12px',
+          fontSize: 13,
+          lineHeight: 1.5,
           whiteSpace: 'pre-line',
-          width: 185,
+          width: 190,
+          boxShadow: selectedStepId === st.id ? '0 0 0 3px rgba(59,130,246,0.22)' : '0 2px 8px rgba(0,0,0,0.28)',
         },
       })),
     [steps, positions, selectedStepId]
@@ -383,7 +420,7 @@ function Editor({ existing, initialRepoId, nodes, repos, onSaved, onEdit, onFlas
           source: req,
           target: st.id,
           animated: true,
-          style: { stroke: '#60a5fa' },
+          style: { stroke: '#60a5fa', strokeWidth: 2 },
         });
       }
     }
@@ -415,8 +452,6 @@ function Editor({ existing, initialRepoId, nodes, repos, onSaved, onEdit, onFlas
     }
   };
 
-  const selectedStep = steps.find((s) => s.id === selectedStepId) || steps[0];
-
   const stepFields = (st: StepDraft) => {
     const runner = nodes.find(n => n.id === st.runnerId);
     const change = (patch: Partial<StepDraft>) => updateStep(st.id, patch);
@@ -424,12 +459,12 @@ function Editor({ existing, initialRepoId, nodes, repos, onSaved, onEdit, onFlas
       <section key={st.id} className="step-fields">
         {(steps.length > 1 || viewMode === 'canvas') && (
           <div className="space-between">
-            <strong>步骤 · {st.id}</strong>
+            <strong>{stepOpLabel(st.op)} <span className="mono-id">({st.id})</span></strong>
             {steps.length > 1 && (
-              <button className="btn secondary" onClick={() => {
+              <button className="btn secondary sm" onClick={() => {
                 const rest = steps.filter(s => s.id !== st.id);
                 if (rest.some(s => s.requires.includes(st.id))) {
-                  onFlash('warn', '请先取消其他步骤对此步骤的依赖');
+                  onFlash('warn', '还有其他步骤依赖这一步，请先取消连线或前置勾选');
                   return;
                 }
                 markChanged();
@@ -437,39 +472,39 @@ function Editor({ existing, initialRepoId, nodes, repos, onSaved, onEdit, onFlas
                 setSelectedStepId(rest[0].id);
                 setPositions(prev => { const next = { ...prev }; delete next[st.id]; return next; });
                 setLayoutDirty(true);
-              }}>移除步骤</button>
+              }}>移除</button>
             )}
           </div>
         )}
         {(steps.length > 1 || viewMode === 'canvas' || st.op !== 'capture') && (
-          <label>步骤动作
+          <label>这一步做什么
             <select value={st.op} onChange={e => change({ op: e.target.value as StepDraft['op'] })}>
-              <option value="capture">采集备份</option>
-              <option value="replicate">分支复制</option>
-              <option value="verify">校验</option>
-              {st.op === 'evict' && <option value="evict">清理</option>}
+              <option value="capture">备份目录</option>
+              <option value="replicate">复制到其他仓库</option>
+              <option value="verify">校验副本</option>
+              {st.op === 'evict' && <option value="evict">清理旧副本</option>}
             </select>
           </label>
         )}
         <div className="grid-2">
-          <label>执行节点
+          <label>在哪个设备上执行
             <select value={st.runnerId} onChange={e => change({ runnerId: e.target.value })}>
-              <option value="">选择节点</option>
-              {nodes.map(n => <option key={n.id} value={n.id} disabled={!!n.revokedAt}>{n.name}{n.isLocal ? '' : '（远端）'}</option>)}
+              <option value="">请选择设备</option>
+              {nodes.map(n => <option key={n.id} value={n.id} disabled={!!n.revokedAt}>{n.name}{n.isLocal ? '（本机）' : '（远程）'}</option>)}
             </select>
           </label>
           {st.op !== 'capture' && (
-            <label>源仓库
+            <label>从哪个仓库读取
               <select value={st.sourceId} onChange={e => change({ sourceId: e.target.value })}>
-                <option value="">选择源仓库</option>
+                <option value="">请选择仓库</option>
                 {repos.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
               </select>
             </label>
           )}
           {st.op !== 'verify' && (
-            <label>目标仓库
+            <label>保存到哪个仓库
               <select value={st.targetId} onChange={e => change({ targetId: e.target.value })}>
-                <option value="">选择可写仓库</option>
+                <option value="">请选择可写仓库</option>
                 {repos.map(r => <option key={r.id} value={r.id} disabled={!r.canWrite}>{r.name}{!r.canWrite && '（只读）'}</option>)}
               </select>
             </label>
@@ -477,19 +512,25 @@ function Editor({ existing, initialRepoId, nodes, repos, onSaved, onEdit, onFlas
         </div>
         {st.op === 'capture' && (
           <>
-            <label>源目录（每行一个）
-              <textarea placeholder="例如 /srv/site" value={st.pathsText} onChange={e => change({ pathsText: e.target.value })} />
-              {!!runner?.capabilities?.allowedSources?.length && <span>允许范围：{runner.capabilities.allowedSources.join('、')}</span>}
+            <label>要备份的目录（每行一个）
+              <textarea placeholder="比如 /srv/site" value={st.pathsText} onChange={e => change({ pathsText: e.target.value })} />
+              {!!runner?.capabilities?.allowedSources?.length && (
+                <span className="field-hint">可填写范围：{runner.capabilities.allowedSources.join('、')}</span>
+              )}
             </label>
             <details>
-              <summary>排除规则与 SQLite {st.excludesText || st.sqliteText ? '· 已配置' : ''}</summary>
-              <label>排除规则（每行一个）<textarea placeholder="例如 *.tmp" value={st.excludesText} onChange={e => change({ excludesText: e.target.value })} /></label>
-              <label>SQLite 数据库（每行一个）<textarea value={st.sqliteText} onChange={e => change({ sqliteText: e.target.value })} /></label>
+              <summary>跳过规则与 SQLite 数据库{st.excludesText || st.sqliteText ? '（已填写）' : ''}</summary>
+              <label>要跳过的文件或目录（每行一个）
+                <textarea placeholder="比如 *.tmp" value={st.excludesText} onChange={e => change({ excludesText: e.target.value })} />
+              </label>
+              <label>SQLite 数据库文件（每行一个）
+                <textarea placeholder="比如 /srv/site/app.db" value={st.sqliteText} onChange={e => change({ sqliteText: e.target.value })} />
+              </label>
             </details>
           </>
         )}
         <div className="grid-2">
-          <label>备份频率
+          <label>多久备份一次
             <select value={st.trigger} onChange={e => {
               const trigger = e.target.value as StepDraft['trigger'];
               change({ trigger, seconds: trigger === 'calendar' ? Math.max(1, Math.floor(st.seconds / 86400)) * 86400 : st.seconds });
@@ -497,43 +538,51 @@ function Editor({ existing, initialRepoId, nodes, repos, onSaved, onEdit, onFlas
               <option value="manual">仅手动</option>
               <option value="interval">固定间隔</option>
               <option value="calendar">每隔几天</option>
-              <option value="cron">Cron 表达式</option>
-              {(steps.length > 1 || st.trigger === 'on_success') && <option value="on_success">上游成功后</option>}
+              <option value="cron">按时间表（Cron）</option>
+              {(steps.length > 1 || st.trigger === 'on_success') && <option value="on_success">上一步完成后</option>}
             </select>
           </label>
-          {st.trigger === 'cron' && <label>五字段 Cron<input value={st.expr} onChange={e => change({ expr: e.target.value })} /></label>}
-          {st.trigger === 'calendar' && <label>间隔天数<input type="number" min={1} value={st.seconds / 86400 || ''} onChange={e => change({ seconds: Number(e.target.value) * 86400 })} /></label>}
+          {st.trigger === 'cron' && (
+            <label>Cron 时间表
+              <input value={st.expr} onChange={e => change({ expr: e.target.value })} placeholder="0 1 * * *" />
+              <span className="field-hint">例如 0 1 * * * 表示每天凌晨 1 点</span>
+            </label>
+          )}
+          {st.trigger === 'calendar' && (
+            <label>每隔几天
+              <input type="number" min={1} value={st.seconds / 86400 || ''} onChange={e => change({ seconds: Number(e.target.value) * 86400 })} />
+            </label>
+          )}
           {st.trigger === 'interval' && <IntervalField seconds={st.seconds} onChange={seconds => change({ seconds })} />}
         </div>
         {st.op === 'replicate' && (
           <div className="grid-2">
             <div>
-              <label>选版策略</label>
+              <label>复制哪些版本</label>
               <select value={st.select} onChange={(e) => updateStep(st.id, { select: e.target.value })}>
-                <option value="all">all（全部待传）</option>
-                <option value="last_per_day">last_per_day（每天最后一份）</option>
-                <option value="latest_in_window">latest_in_window（窗口最新一份）</option>
+                <option value="all">全部未复制的版本</option>
+                <option value="last_per_day">每天最后一份</option>
+                <option value="latest_in_window">这个时段最新一份</option>
               </select>
             </div>
             <div>
-              <label>交付要求</label>
+              <label>是否必须成功</label>
               <select value={st.obligation} onChange={(e) => updateStep(st.id, { obligation: e.target.value as any })}>
-                <option value="every">every（每批必达）</option>
-                <option value="selected">selected（仅选中批次必达）</option>
-                <option value="extra">extra（额外副本）</option>
+                <option value="every">每批都必须成功</option>
+                <option value="selected">只要求选中的批次</option>
+                <option value="extra">额外备份（不拦后续清理）</option>
               </select>
             </div>
           </div>
         )}
         {steps.length > 1 && (
-          <div className="row">
-            <span className="muted">前置步骤</span>
+          <div className="row mt-8">
+            <span className="muted">先等这些步骤完成：</span>
             {steps.filter((x) => x.id !== st.id).map((other) => (
               <button
                 key={other.id}
                 type="button"
-                className={`btn ${st.requires.includes(other.id) ? '' : 'secondary'}`}
-                style={{ padding: '4px 8px', fontSize: 12 }}
+                className={`btn sm ${st.requires.includes(other.id) ? '' : 'secondary'}`}
                 onClick={() => toggleDependency(st.id, other.id)}
               >
                 {st.requires.includes(other.id) ? '✓ ' : '+ '}{other.id}
@@ -550,30 +599,34 @@ function Editor({ existing, initialRepoId, nodes, repos, onSaved, onEdit, onFlas
   const needsSource = steps.some(st => st.op === 'capture' && !st.pathsText.trim());
   const invalidInterval = steps.some(st => (st.trigger === 'interval' || st.trigger === 'calendar') &&
     (st.seconds <= 0 || !Number.isInteger(st.trigger === 'calendar' ? st.seconds / 86400 : st.seconds)));
-  const issue = !flowName.trim() ? '请填写流程名称' : missingNode ? '请在节点页启用本机节点并选择执行节点'
-    : missingTarget ? '请选择可写的目标仓库，可在存储仓库页新建' : needsSource ? '请填写源目录'
-    : invalidInterval ? '间隔必须是正整数秒或整天' : '';
+  const issue = !flowName.trim() ? '请先填一个任务名称'
+    : missingNode ? '请先在「设备」页启用本机，并选择执行设备'
+    : missingTarget ? '请选择一个可写仓库（没有的话先去「存储仓库」新建）'
+    : needsSource ? '请填写至少一个要备份的目录'
+    : invalidInterval ? '间隔时间必须是正整数'
+    : '';
+
   return (
     <fieldset className="card editor" disabled={!!working} onChange={markChanged}>
       <div className="space-between">
-        <h2>{existing ? `编辑备份 · v${existing.activeRev}` : '新建备份'}</h2>
+        <h2>{existing ? `编辑备份 · 第 ${existing.activeRev} 版` : '新建备份'}</h2>
         <div className="row">
           <button className="btn secondary" onClick={() => {
-            if ((!dirty && !layoutDirty) || window.confirm('放弃未保存的修改并返回列表？')) onEdit(null);
+            if ((!dirty && !layoutDirty) || window.confirm('还有没保存的修改，确定返回列表吗？')) onEdit(null);
           }}>返回列表</button>
           <button className="btn secondary" disabled={!layoutReady} onClick={() => setViewMode(viewMode === 'canvas' ? 'form' : 'canvas')}>
-            {viewMode === 'canvas' ? '切换表单' : '切换画布'}
+            {viewMode === 'canvas' ? '表单视图' : '流程图视图'}
           </button>
-          <button className="btn secondary" onClick={addStep}>添加步骤</button>
+          <button className="btn secondary" onClick={addStep}>加一步</button>
         </div>
       </div>
       <div className="grid-2">
-        <label>流程名称<input value={flowName} onChange={e => setFlowName(e.target.value)} /></label>
+        <label>任务名称<input value={flowName} onChange={e => setFlowName(e.target.value)} /></label>
         <label>时区<input value={timezone} onChange={e => setTimezone(e.target.value)} placeholder="Asia/Shanghai" /></label>
       </div>
       {viewMode === 'canvas' ? (
         <div className="canvas-grid">
-          <div style={{ height: 420, border: '1px solid var(--border)', borderRadius: 8, background: '#070b17' }}>
+          <div className="canvas-wrap">
             <ReactFlow
               nodes={rfNodes}
               edges={rfEdges}
@@ -582,7 +635,7 @@ function Editor({ existing, initialRepoId, nodes, repos, onSaved, onEdit, onFlas
               onNodeClick={(_, n) => setSelectedStepId(n.id)}
               fitView
             >
-              <Background color="#263455" gap={18} />
+              <Background color="#243354" gap={20} />
               <Controls />
             </ReactFlow>
           </div>
@@ -590,29 +643,36 @@ function Editor({ existing, initialRepoId, nodes, repos, onSaved, onEdit, onFlas
         </div>
       ) : steps.map(stepFields)}
       <details>
-        <summary>错过计划时：{missed === 'merge' ? '合并为一次' : missed === 'skip' ? '跳过' : '逐次补跑'}</summary>
-        <select aria-label="补跑策略" value={missed} onChange={e => setMissed(e.target.value as typeof missed)}>
-          <option value="merge">合并为一次</option>
+        <summary>错过定时怎么办：{missedLabel(missed)}</summary>
+        <select aria-label="错过定时的处理方式" className="w-280" value={missed} onChange={e => setMissed(e.target.value as typeof missed)}>
+          <option value="merge">合为一次补备份（推荐）</option>
           <option value="replay">逐次补跑</option>
-          <option value="skip">跳过</option>
+          <option value="skip">直接跳过</option>
         </select>
       </details>
-      <p className="muted">发布时自动校验，发布后调度暂停。仅本机单步在线采集支持定时，补跑需选「合并为一次」。</p>
+      <p className="hint">点「保存并发布」时会自动检查配置，发布后自动备份默认是暂停状态。目前仅「本机、单步、在线备份」支持自动定时，且错过定时需选「合为一次补备份」。</p>
       <div className="row">
-        <button className="btn" disabled={!!issue} onClick={handlePublish}>{working === 'publish' ? '正在发布…' : '发布流程'}</button>
-        <button className="btn secondary" disabled={!!issue} onClick={handlePreview}>{working === 'preview' ? '校验中…' : '预览计划'}</button>
-        {existing && layoutDirty && layoutReady && <button className="btn secondary" onClick={handleSaveLayoutOnly}>仅保存布局</button>}
+        <button className="btn" disabled={!!issue} onClick={handlePublish}>{working === 'publish' ? '发布中…' : '保存并发布'}</button>
+        <button className="btn secondary" disabled={!!issue} onClick={handlePreview}>{working === 'preview' ? '计算中…' : '预览时间表'}</button>
+        {existing && layoutDirty && layoutReady && <button className="btn secondary" onClick={handleSaveLayoutOnly}>仅保存位置</button>}
         {issue && <span className="muted">{issue}</span>}
       </div>
       {previewResult && (
-        <div className="card" style={{ background: 'var(--surface-2)', marginTop: 14, marginBottom: 0 }}>
-          <strong>服务端预览结果</strong> · 拓扑序：<code>{previewResult.order.join(' → ')}</code> · 摘要：<code>{previewResult.digest.slice(0, 16)}</code>
+        <div className="inset-card">
+          <div className="row">
+            <strong>执行预览</strong>
+            <span className="muted">顺序：<code>{previewResult.order.join(' → ')}</code></span>
+            <span className="muted">校验码：<code>{previewResult.digest.slice(0, 16)}</code></span>
+          </div>
           {previewResult.schedulePreviews && Object.entries(previewResult.schedulePreviews).map(([sid, list]) => (
-            <div key={sid} style={{ marginTop: 8, fontSize: 12 }}>
-              步骤 <code>{sid}</code> 未来 5 次触发：
-              <ul style={{ margin: '4px 0 0 18px' }}>
+            <div key={sid} className="mt-8 small">
+              步骤 <code>{sid}</code> 接下来 5 次运行时间：
+              <ul className="preview-list">
                 {list.map((t, i) => (
-                  <li key={i}>{t.fireAt}（选版窗口: {t.windowStart} ~ {t.windowEnd}）</li>
+                  <li key={i}>
+                    {formatPreviewTime(t.fireAt)}
+                    <span className="muted">（范围：{formatPreviewTime(t.windowStart)} ~ {formatPreviewTime(t.windowEnd)}）</span>
+                  </li>
                 ))}
               </ul>
             </div>
@@ -627,7 +687,7 @@ function IntervalField({ seconds, onChange }: { seconds: number; onChange: (valu
   const [unit, setUnit] = useState(seconds % 3600 === 0 ? 3600 : seconds % 60 === 0 ? 60 : 1);
   return (
     <div>
-      <label>间隔时长</label>
+      <label>间隔多久</label>
       <div className="interval">
         <input aria-label="间隔时长" type="number" min={1} value={seconds / unit || ''} onChange={e => onChange(Number(e.target.value) * unit)} />
         <select aria-label="间隔单位" value={unit} onChange={e => {

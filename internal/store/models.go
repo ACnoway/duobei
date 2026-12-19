@@ -77,33 +77,37 @@ type Repository struct {
 }
 
 type Flow struct {
-	ID        string `json:"id"`
-	OwnerID   string `json:"ownerId"`
-	Name      string `json:"name"`
-	Enabled   bool   `json:"enabled"`
-	ActiveRev int    `json:"activeRev"`
+	ID        string          `json:"id"`
+	OwnerID   string          `json:"ownerId"`
+	Name      string          `json:"name"`
+	Enabled   bool            `json:"enabled"`
+	ActiveRev int             `json:"activeRev"`
+	Defaults  json.RawMessage `json:"defaults,omitempty"`
 }
 
 type FlowStep struct {
-	FlowID     string          `json:"flowId"`
-	Rev        int             `json:"rev"`
-	StepID     string          `json:"id"`
-	Op         string          `json:"op"`
-	RunnerID   string          `json:"runnerId"`
-	SourceID   *string         `json:"sourceId,omitempty"`
-	TargetID   *string         `json:"targetId,omitempty"`
-	ConfigJSON json.RawMessage `json:"config"`
-	Requires   []string        `json:"requires"`
+	FlowID        string          `json:"flowId"`
+	Rev           int             `json:"rev"`
+	StepID        string          `json:"id"`
+	Op            string          `json:"op"`
+	RunnerID      string          `json:"runnerId"`
+	SourceID      *string         `json:"sourceId,omitempty"`
+	TargetID      *string         `json:"targetId,omitempty"`
+	ConfigJSON    json.RawMessage `json:"config"`
+	Requires      []string        `json:"requires"`
+	Schedule      json.RawMessage `json:"schedule"`
+	NextAt        *int64          `json:"nextAt,omitempty"`
+	DispatchError string          `json:"dispatchError,omitempty"`
 }
 
 type FlowRun struct {
-	ID         string  `json:"id"`
-	FlowID     string  `json:"flowId"`
-	Rev        int     `json:"flowRev"`
-	TriggerKey string  `json:"triggerKey"`
-	State      string  `json:"state"`
-	StartedAt  int64   `json:"startedAt"`
-	FinishedAt *int64  `json:"finishedAt,omitempty"`
+	ID         string `json:"id"`
+	FlowID     string `json:"flowId"`
+	Rev        int    `json:"flowRev"`
+	TriggerKey string `json:"triggerKey"`
+	State      string `json:"state"`
+	StartedAt  int64  `json:"startedAt"`
+	FinishedAt *int64 `json:"finishedAt,omitempty"`
 }
 
 type StepRun struct {

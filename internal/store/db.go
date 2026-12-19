@@ -84,6 +84,29 @@ func (d *DB) Close() error {
 	return d.SQL.Close()
 }
 
+// LocalExclusions protects panel state and storage across all owners.
+func (d *DB) LocalExclusions(ctx context.Context, chainID, receiverID string, protected []string) ([]string, error) {
+	paths := append([]string{d.Path}, protected...)
+	rows, err := d.SQL.QueryContext(ctx, `
+		SELECT locator FROM repositories
+		UNION ALL SELECT data_dir FROM managed_receivers WHERE id<>?
+		UNION ALL SELECT base_dir FROM archive_chains WHERE id<>?`, receiverID, chainID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		if filepath.IsAbs(p) {
+			paths = append(paths, p)
+		}
+	}
+	return paths, rows.Err()
+}
+
 // BackupTo creates a consistent online SQLite snapshot at destPath using VACUUM INTO.
 func (d *DB) BackupTo(ctx context.Context, destPath string) error {
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o750); err != nil {

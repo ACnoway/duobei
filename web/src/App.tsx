@@ -215,6 +215,11 @@ export default function App() {
     es.addEventListener('node.offline', refresh);
     es.addEventListener('node.revoked', refresh);
     es.addEventListener('task.result', refresh);
+    es.addEventListener('capture.changed', () => {
+      Promise.all([apiFetch<{ items: FlowItem[] }>('/flows'), apiFetch<{ items: RunItem[] }>('/runs')])
+        .then(([f, rn]) => { setFlows(f.items); setRuns(rn.items); })
+        .catch(() => {});
+    });
     es.addEventListener('flow.state', refresh);
     es.addEventListener('reset', refresh);
     return () => {
@@ -1105,7 +1110,9 @@ export default function App() {
                 {runs.map((rn) => (
                   <tr key={rn.id}>
                     <td><code>{rn.id}</code></td>
-                    <td>{rn.flowName} <span className="badge">rev {rn.flowRev}</span></td>
+                    <td>{rn.flowName} <span className="badge">rev {rn.flowRev}</span>
+                      {rn.triggerKey.startsWith('schedule:') && <span className="badge">定时采集</span>}
+                    </td>
                     <td>{stateBadge(rn.state)}</td>
                     <td>{fmtTime(rn.startedAt)}</td>
                     <td>

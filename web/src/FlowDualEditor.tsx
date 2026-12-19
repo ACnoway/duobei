@@ -27,6 +27,8 @@ export interface StepDraft {
   trigger: 'manual' | 'on_success' | 'interval' | 'calendar' | 'cron';
   seconds: number;
   expr: string;
+  anchor?: string;
+  originalConfig?: FlowItem['steps'][number]['config'];
   selectionWindow: string;
   select: string;
 }
@@ -78,6 +80,7 @@ export default function FlowDualEditor({ nodes, repos, flows, onSaved, onTrigger
   // Unified normalized draft shared across Canvas and Form views
   const [flowName, setFlowName] = useState('网站与多目标备份');
   const [timezone, setTimezone] = useState('Asia/Shanghai');
+  const [retries, setRetries] = useState(3);
   const [missed, setMissed] = useState<'merge' | 'replay' | 'skip'>('merge');
   const [steps, setSteps] = useState<StepDraft[]>(() => [defaultStep(0, nodes, repos)]);
   const [selectedStepId, setSelectedStepId] = useState<string>('capture');
@@ -96,7 +99,7 @@ export default function FlowDualEditor({ nodes, repos, flows, onSaved, onTrigger
   const toFlowSpec = () => ({
     schema: 1,
     name: flowName,
-    defaults: { timezone, missed, retries: 3 },
+    defaults: { timezone, missed, retries },
     steps: steps.map((st) => {
       const cfg: Record<string, any> =
         st.op === 'capture'
@@ -114,9 +117,10 @@ export default function FlowDualEditor({ nodes, repos, flows, onSaved, onTrigger
         sourceId: st.sourceId || undefined,
         targetId: st.targetId || undefined,
         requires: st.requires,
-        config: cfg,
+        config: { ...st.originalConfig, ...cfg },
         schedule: {
           trigger: st.trigger,
+          anchor: st.anchor,
           seconds: st.trigger === 'interval' || st.trigger === 'calendar' ? st.seconds : undefined,
           expr: st.trigger === 'cron' ? st.expr : undefined,
           selectionWindow: st.selectionWindow || undefined,
@@ -130,7 +134,11 @@ export default function FlowDualEditor({ nodes, repos, flows, onSaved, onTrigger
     setEditingFlowId(f.id);
     setEditingRev(f.activeRev);
     setFlowName(f.name);
-    const loadedSteps: StepDraft[] = f.steps.map((st: any) => ({
+    setTimezone(f.defaults?.timezone || 'Asia/Shanghai');
+    setMissed(f.defaults?.missed || 'merge');
+    setRetries(f.defaults?.retries ?? 0);
+    setPreviewResult(null);
+    const loadedSteps: StepDraft[] = f.steps.map((st) => ({
       id: st.id,
       op: st.op,
       runnerId: st.runnerId,
@@ -142,11 +150,13 @@ export default function FlowDualEditor({ nodes, repos, flows, onSaved, onTrigger
       sqliteText: (st.config?.sqlite || []).join('\n'),
       consistency: st.config?.consistency || 'online',
       obligation: st.config?.obligation || 'every',
-      trigger: 'manual',
-      seconds: 21600,
-      expr: '0 1 * * *',
-      selectionWindow: 'previous_day',
-      select: 'all',
+      originalConfig: st.config,
+      trigger: st.schedule.trigger,
+      seconds: st.schedule.seconds ?? (st.schedule.trigger === 'calendar' ? 86400 : 21600),
+      expr: st.schedule.expr ?? '0 1 * * *',
+      anchor: st.schedule.anchor,
+      selectionWindow: st.schedule.selectionWindow ?? '',
+      select: st.schedule.select ?? '',
     }));
     setSteps(loadedSteps);
     if (loadedSteps.length > 0) setSelectedStepId(loadedSteps[0].id);
@@ -212,7 +222,7 @@ export default function FlowDualEditor({ nodes, repos, flows, onSaved, onTrigger
       await apiFetch('/flows/preview', { method: 'POST', body: spec });
       let flowId = editingFlowId;
       if (editingFlowId) {
-        const res = await apiFetch(`/flows/${editingFlowId}`, { method: 'PUT', body: spec });
+        const res = await apiFetch(`/flows/${editingFlowId}`, { method: 'PUT', body: spec, ifMatch: `"v${editingRev}"` });
         setEditingRev(res.rev);
       } else {
         const res = await apiFetch('/flows', { method: 'POST', body: spec });
@@ -228,7 +238,7 @@ export default function FlowDualEditor({ nodes, repos, flows, onSaved, onTrigger
         setLayoutRev(lres.layoutRev);
       }
       await onSaved();
-      onFlash('ok', `流程已发布（执行版本 rev ${editingFlowId ? editingRev + 1 : 1}）`);
+      onFlash('ok', `流程已发布（执行版本 rev ${editingFlowId ? editingRev + 1 : 1}），请核对后启用调度`);
     } catch (err: any) {
       onFlash('danger', err.message);
     }
@@ -548,6 +558,7 @@ export default function FlowDualEditor({ nodes, repos, flows, onSaved, onTrigger
 
       <div className="card">
         <h3>已发布流程列表</h3>
+        <p>定时运行支持本机单步在线采集，错过多次时合并采集一次。发布新版本会暂停调度，仅保存布局不影响计划。</p>
         {flows.length === 0 ? (
           <p style={{ color: 'var(--muted)' }}>尚无已发布流程。</p>
         ) : (
@@ -562,6 +573,8 @@ export default function FlowDualEditor({ nodes, repos, flows, onSaved, onTrigger
                   <td>
                     <span className="badge">rev {f.activeRev}</span>{' '}
                     <span className={`badge ${f.enabled ? 'ok' : 'warn'}`}>{f.enabled ? '调度启用' : '已暂停'}</span>
+                    {f.enabled && f.steps[0]?.nextAt && <div>计划时间：{new Date(f.steps[0].nextAt).toLocaleString()}（浏览器时区）</div>}
+                    {f.enabled && f.steps[0]?.dispatchError && <div className="badge warn">{f.steps[0].dispatchError}</div>}
                   </td>
                   <td>{f.steps.length}</td>
                   <td>
@@ -570,9 +583,13 @@ export default function FlowDualEditor({ nodes, repos, flows, onSaved, onTrigger
                       <button
                         className="btn secondary"
                         onClick={async () => {
-                          await apiFetch(`/flows/${f.id}/state`, { method: 'PATCH', body: { enabled: !f.enabled } });
-                          await onSaved();
-                          onFlash('ok', f.enabled ? '流程已暂停（运行中任务不受影响）' : '流程定时调度已启用');
+                          try {
+                            await apiFetch(`/flows/${f.id}/state`, { method: 'PATCH', body: { enabled: !f.enabled }, ifMatch: `"v${f.activeRev}"` });
+                            await onSaved();
+                            onFlash('ok', f.enabled ? '流程已暂停（运行中任务不受影响）' : '流程定时调度已启用');
+                          } catch (err: any) {
+                            onFlash('danger', err.message);
+                          }
                         }}
                       >
                         {f.enabled ? '暂停调度' : '启用调度'}

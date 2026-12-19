@@ -15,26 +15,7 @@ func (s *Server) protectedLocalPaths(ctx context.Context) ([]string, error) {
 }
 
 func (s *Server) localExclusions(ctx context.Context, chainID, receiverID string) ([]string, error) {
-	cfg := s.agentCfg
-	paths := append([]string{cfg.StateDir, cfg.WorkDir, cfg.BinaryPath, s.db.Path}, cfg.ProtectedPaths...)
-	rows, err := s.db.SQL.QueryContext(ctx, `
-		SELECT locator FROM repositories
-		UNION ALL SELECT data_dir FROM managed_receivers WHERE id<>?
-		UNION ALL SELECT base_dir FROM archive_chains WHERE id<>?`, receiverID, chainID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var p string
-		if err := rows.Scan(&p); err != nil {
-			return nil, err
-		}
-		if filepath.IsAbs(p) {
-			paths = append(paths, p)
-		}
-	}
-	return paths, rows.Err()
+	return s.db.LocalExclusions(ctx, chainID, receiverID, s.agentCfg.LocalExclusions())
 }
 
 func (s *Server) localPath(ctx context.Context, path string, roots []string) (string, error) {

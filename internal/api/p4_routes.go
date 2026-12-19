@@ -62,15 +62,16 @@ func (s *Server) registerP4Routes() {
 }
 
 // SetPaused persists disaster-recovery pause mode in system_state.
-func (s *Server) SetPaused(ctx context.Context, paused bool, reason string) {
+func (s *Server) SetPaused(ctx context.Context, paused bool, reason string) error {
 	p := 0
 	if paused {
 		p = 1
 	}
-	_, _ = s.db.SQL.ExecContext(ctx, `
+	_, err := s.db.SQL.ExecContext(ctx, `
 		INSERT INTO system_state(id, paused, pause_reason, updated_at) VALUES(1, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET paused=excluded.paused, pause_reason=excluded.pause_reason, updated_at=excluded.updated_at
 	`, p, reason, store.NowMillis())
+	return err
 }
 
 // SystemPauseState returns whether scheduling/dispatches are currently paused.
@@ -78,7 +79,7 @@ func (s *Server) SystemPauseState(ctx context.Context) (bool, string) {
 	var p int
 	var reason string
 	if err := s.db.SQL.QueryRowContext(ctx, `SELECT paused, pause_reason FROM system_state WHERE id=1`).Scan(&p, &reason); err != nil {
-		return false, ""
+		return true, "pause_state_unavailable"
 	}
 	return p == 1, reason
 }
@@ -92,14 +93,20 @@ func (s *Server) handleSystemPause(w http.ResponseWriter, r *http.Request) {
 	if req.Reason == "" {
 		req.Reason = "paused_by_operator"
 	}
-	s.SetPaused(r.Context(), true, req.Reason)
+	if err := s.SetPaused(r.Context(), true, req.Reason); err != nil {
+		writeErr(w, r, http.StatusInternalServerError, "DB_ERROR", "暂停状态保存失败", "", "", false)
+		return
+	}
 	_ = s.db.RecordAudit(r.Context(), sess.UserID, "system.pause", "system", "allow", getReqID(r.Context()))
 	writeJSON(w, http.StatusOK, map[string]any{"paused": true, "reason": req.Reason})
 }
 
 func (s *Server) handleSystemResume(w http.ResponseWriter, r *http.Request) {
 	sess := getSession(r.Context())
-	s.SetPaused(r.Context(), false, "")
+	if err := s.SetPaused(r.Context(), false, ""); err != nil {
+		writeErr(w, r, http.StatusInternalServerError, "DB_ERROR", "恢复状态保存失败", "", "", false)
+		return
+	}
 	_ = s.db.RecordAudit(r.Context(), sess.UserID, "system.resume", "system", "allow", getReqID(r.Context()))
 	writeJSON(w, http.StatusOK, map[string]any{"paused": false})
 }

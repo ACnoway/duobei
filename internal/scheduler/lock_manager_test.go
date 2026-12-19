@@ -24,7 +24,7 @@ func TestPhysicalRepoLockingWriterPriorityAndNodeQuota(t *testing.T) {
 	_, _ = db.SQL.ExecContext(ctx, `INSERT INTO endpoints(id,owner_id,kind,node_id,config_json) VALUES('e1','u1','node_local','n1','{}')`)
 	_, _ = db.SQL.ExecContext(ctx, `INSERT INTO repositories(id,endpoint_id,locator,physical_key,origin) VALUES('r1','e1','/pool/r1','local:/pool/r1','managed')`)
 	_, _ = db.SQL.ExecContext(ctx, `INSERT INTO flows(id,owner_id,name) VALUES('f1','u1','F')`)
-	_, _ = db.SQL.ExecContext(ctx, `INSERT INTO flow_versions VALUES('f1',1,'d',0,'u1')`)
+	_, _ = db.SQL.ExecContext(ctx, `INSERT INTO flow_versions(flow_id,rev,digest,created_at,author_id) VALUES('f1',1,'d',0,'u1')`)
 	_, _ = db.SQL.ExecContext(ctx, `INSERT INTO flow_steps VALUES('f1',1,'s1','capture','n1',NULL,'r1','{}')`)
 	_, _ = db.SQL.ExecContext(ctx, `INSERT INTO flow_runs VALUES('run1','f1',1,'k1','running',0,NULL)`)
 	_, _ = db.SQL.ExecContext(ctx, `INSERT INTO step_runs VALUES('sr1','run1','f1',1,'s1','running',0,NULL)`)

@@ -107,16 +107,26 @@ export interface FlowItem {
   name: string;
   enabled: boolean;
   activeRev: number;
+  defaults?: { timezone?: string; missed?: 'merge' | 'replay' | 'skip'; retries?: number };
   steps: Array<{
     id: string;
-    op: string;
+    op: 'capture' | 'replicate' | 'verify' | 'evict';
     runnerId: string;
+    sourceId?: string;
     targetId?: string;
+    requires: string[];
+    schedule: {
+      trigger: 'manual' | 'on_success' | 'interval' | 'calendar' | 'cron';
+      seconds?: number; expr?: string; anchor?: string; selectionWindow?: string; select?: string;
+    };
+    nextAt?: number;
+    dispatchError?: string;
     config: {
       paths?: string[];
       excludes?: string[];
       sqlite?: string[];
-      consistency?: string;
+      consistency?: 'online' | 'maintenance';
+      obligation?: 'every' | 'selected' | 'extra';
     };
   }>;
 }
@@ -167,10 +177,11 @@ export function newIdempotencyKey(): string {
 
 export async function apiFetch<T = any>(
   path: string,
-  options: { method?: string; body?: any; idempotencyKey?: string } = {}
+  options: { method?: string; body?: any; idempotencyKey?: string; ifMatch?: string } = {}
 ): Promise<T> {
   const method = options.method || 'GET';
   const headers: Record<string, string> = {};
+  if (options.ifMatch) headers['If-Match'] = options.ifMatch;
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
   }

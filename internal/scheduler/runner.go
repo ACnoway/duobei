@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,8 +26,11 @@ type Runner struct {
 	restic   *engine.ResticEngine
 	agentCfg agent.Config
 
-	mu      sync.Mutex
-	cancels map[string]context.CancelFunc
+	mu        sync.Mutex
+	cancels   map[string]context.CancelFunc
+	locks     *LockManager
+	scheduled sync.WaitGroup
+	changed   func()
 }
 
 func NewRunner(db *store.DB, v *vault.Vault, restic *engine.ResticEngine, cfg agent.Config) *Runner {
@@ -36,6 +40,19 @@ func NewRunner(db *store.DB, v *vault.Vault, restic *engine.ResticEngine, cfg ag
 		restic:   restic,
 		agentCfg: cfg,
 		cancels:  make(map[string]context.CancelFunc),
+		locks:    NewLockManager(),
+	}
+}
+
+// SetCaptureNotifier is configured once before serving requests. The event is
+// an invalidation hint; clients re-fetch only data they are authorized to see.
+func (r *Runner) SetCaptureNotifier(fn func()) {
+	r.changed = fn
+}
+
+func (r *Runner) notifyCapture() {
+	if r.changed != nil {
+		r.changed()
 	}
 }
 
@@ -56,6 +73,13 @@ type RestoreRequest struct {
 
 // TriggerManualCapture starts a P1 single-step local capture run against the pinned flow revision.
 func (r *Runner) TriggerManualCapture(ctx context.Context, actorID, flowID, triggerKey, requestID string) (*RunTriggerResult, error) {
+	if strings.HasPrefix(triggerKey, "schedule:") {
+		return nil, errors.New("reserved schedule trigger key")
+	}
+	return r.triggerCapture(ctx, actorID, flowID, triggerKey, requestID, nil)
+}
+
+func (r *Runner) triggerCapture(ctx context.Context, actorID, flowID, triggerKey, requestID string, due *captureDue) (*RunTriggerResult, error) {
 	if !r.vault.IsUnlocked() {
 		return nil, vault.ErrVaultLocked
 	}
@@ -77,6 +101,9 @@ func (r *Runner) TriggerManualCapture(ctx context.Context, actorID, flowID, trig
 		return nil, errors.New("flow has no active version")
 	}
 	rev := int(activeRev.Int64)
+	if due != nil && rev != due.rev {
+		return nil, store.ErrConflict
+	}
 
 	// Load capture step for this pinned revision.
 	var (
@@ -125,17 +152,14 @@ func (r *Runner) TriggerManualCapture(ctx context.Context, actorID, flowID, trig
 		return nil, fmt.Errorf("parse capture config: %w", err)
 	}
 
-	// Pre-flight path whitelist and overlap checks.
-	for _, p := range capCfg.Paths {
-		if _, err := agent.ValidateAllowedPath(p, r.agentCfg.AllowedSources); err != nil {
-			return nil, fmt.Errorf("source path denied: %w", err)
-		}
+	if due != nil && (stepID != due.stepID || !onlineCapture(capCfg)) {
+		return nil, errUnsupportedSchedule
 	}
-	if _, err := agent.ValidateAllowedPath(repoLocator, r.agentCfg.AllowedRepos); err != nil {
-		return nil, fmt.Errorf("repository path denied: %w", err)
-	}
-	if err := agent.CheckNoOverlap(capCfg.Paths, []string{repoLocator, r.agentCfg.WorkDir, r.agentCfg.StateDir}); err != nil {
+	if err := r.validateCapturePaths(ctx, capCfg, repoLocator); err != nil {
 		return nil, err
+	}
+	if !r.vault.IsUnlocked() {
+		return nil, vault.ErrVaultLocked
 	}
 
 	if triggerKey == "" {
@@ -149,6 +173,26 @@ func (r *Runner) TriggerManualCapture(ctx context.Context, actorID, flowID, trig
 	now := store.NowMillis()
 
 	err = r.db.WithTx(ctx, func(tx *sql.Tx) error {
+		// Recheck the exact runner, repository and credential at the write boundary.
+		var allowed bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM flows f
+			JOIN nodes n ON n.owner_id=f.owner_id AND n.id=? AND n.is_local=1 AND n.revoked_at IS NULL
+			JOIN endpoints e ON e.owner_id=f.owner_id AND e.kind='node_local' AND e.node_id=n.id
+			JOIN repositories r ON r.endpoint_id=e.id AND r.id=? AND r.locator=? AND r.secret_ref=?
+			JOIN credentials c ON c.id=r.secret_ref AND c.owner_id=f.owner_id AND c.revoked_at IS NULL
+			WHERE f.id=? AND f.owner_id=? AND f.active_rev=? AND r.can_write=1 AND r.detached_at IS NULL
+			AND (SELECT paused FROM system_state WHERE id=1)=0)`, runnerID, targetID.String, repoLocator,
+			secretRef.String, flowID, actorID, rev).Scan(&allowed); err != nil {
+			return err
+		}
+		if !allowed {
+			return errors.New("forbidden: local capture resources unavailable or dispatch paused")
+		}
+		if due != nil {
+			if err := due.claim(ctx, tx); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO flow_runs(id, flow_id, rev, trigger_key, state, started_at)
 			VALUES(?,?,?,?, 'running', ?)
@@ -167,7 +211,7 @@ func (r *Runner) TriggerManualCapture(ctx context.Context, actorID, flowID, trig
 		`, attemptID, stepRunID, runnerID, now+90_000); err != nil {
 			return err
 		}
-		if err := store.AcquireRepoHoldsTx(ctx, tx, attemptID, map[string]string{targetID.String: "W"}); err != nil {
+		if err := r.locks.AcquireOrderedTx(ctx, tx, attemptID, runnerID, map[string]string{targetID.String: "W"}); err != nil {
 			return err
 		}
 		payload, _ := json.Marshal(map[string]any{"runId": runID, "stepRunId": stepRunID, "attemptId": attemptID, "flowRev": rev})
@@ -191,12 +235,24 @@ func (r *Runner) TriggerManualCapture(ctx context.Context, actorID, flowID, trig
 
 	_ = r.db.RecordAudit(ctx, actorID, "flow.run", runID, "allow", requestID)
 
-	runCtx, cancel := context.WithCancel(context.Background())
+	parent := context.Background()
+	if due != nil {
+		parent = ctx
+		r.scheduled.Add(1)
+	}
+	runCtx, cancel := context.WithCancel(parent)
 	r.mu.Lock()
 	r.cancels[attemptID] = cancel
 	r.mu.Unlock()
 
-	go r.executeCapture(runCtx, jobID, flowID, runID, stepRunID, attemptID, targetID.String, repoLocator, secretRef.String, capCfg)
+	r.notifyCapture()
+	go func() {
+		if due != nil {
+			defer r.scheduled.Done()
+		}
+		defer r.notifyCapture()
+		r.executeCapture(runCtx, jobID, flowID, runID, stepRunID, attemptID, targetID.String, repoLocator, secretRef.String, capCfg)
+	}()
 
 	return &RunTriggerResult{
 		JobID:     jobID,

@@ -23,7 +23,7 @@ func maintenanceStore(t *testing.T) *store.DB {
 		INSERT INTO repositories(id,endpoint_id,locator,physical_key,origin) VALUES
 			('r','e','/r','local:/r','managed'), ('s','e','/s','local:/s','managed');
 		INSERT INTO flows(id,owner_id,name) VALUES('f','u','F');
-		INSERT INTO flow_versions VALUES('f',1,'d',0,'u');
+		INSERT INTO flow_versions(flow_id,rev,digest,created_at,author_id) VALUES('f',1,'d',0,'u');
 		INSERT INTO flow_steps VALUES('f',1,'s','capture','n',NULL,'r','{}');
 		INSERT INTO flow_runs VALUES('run','f',1,'k','running',0,NULL);
 		INSERT INTO step_runs VALUES('sr','run','f',1,'s','running',0,NULL);

@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -311,4 +312,174 @@ func TestP1EndToEndBackupAndReadOnlyImport(t *testing.T) {
 	if !foundDB || !foundCN {
 		t.Fatalf("restored artifacts missing: foundDB=%v foundCN=%v", foundDB, foundCN)
 	}
+
+	t.Run("ScheduledCaptureAndRestore", func(t *testing.T) {
+		id := flowResp.Flow.ID
+		path := "/api/v1/flows/" + id
+		state := func(enabled bool, rev int, want int) {
+			t.Helper()
+			resp := doReq("PATCH", path+"/state", map[string]bool{"enabled": enabled}, map[string]string{"If-Match": fmt.Sprintf(`"v%d"`, rev)})
+			if resp.Code != want {
+				t.Fatalf("state %v: %d %s", enabled, resp.Code, resp.Body)
+			}
+		}
+		state(true, 1, 422) // manual is not a clock
+		spec := map[string]any{
+			"name": "Website Backup", "defaults": map[string]any{"timezone": "Asia/Kolkata", "missed": "merge"},
+			"steps": []map[string]any{{
+				"id": "capture", "op": "capture", "runnerId": node1.ID, "targetId": managedRepo.ID,
+				"config":   map[string]any{"paths": []string{srcDir}, "sqlite": []string{dbPath}},
+				"schedule": map[string]any{"trigger": "interval", "seconds": 60},
+			}},
+		}
+		publish := func() {
+			t.Helper()
+			if resp := doReq("PUT", path, spec, nil); resp.Code != 200 {
+				t.Fatalf("publish: %d %s", resp.Code, resp.Body)
+			}
+		}
+		publish()
+		state(true, 1, 412)
+		state(true, 2, 200)
+		var details struct {
+			Flow struct {
+				Enabled  bool
+				Defaults struct{ Timezone string }
+			}
+			Steps []store.FlowStep
+		}
+		resp := doReq("GET", path, nil, nil)
+		if err := json.Unmarshal(resp.Body.Bytes(), &details); err != nil || !details.Flow.Enabled || details.Flow.Defaults.Timezone != "Asia/Kolkata" || len(details.Steps) != 1 || details.Steps[0].NextAt == nil || !bytes.Contains(details.Steps[0].Schedule, []byte(`"seconds":60`)) {
+			t.Fatalf("schedule not returned: %s", resp.Body)
+		}
+		at := *details.Steps[0].NextAt
+		state(true, 2, 200)
+		checkClock := func(want int64, blocked bool) {
+			t.Helper()
+			var next int64
+			var hasError bool
+			if err := db.SQL.QueryRow(`SELECT next_at, dispatch_error IS NOT NULL FROM step_schedules WHERE flow_id=? AND rev=2`, id).Scan(&next, &hasError); err != nil || next != want || hasError != blocked {
+				t.Fatalf("next=%d blocked=%v err=%v, want %d/%v", next, hasError, err, want, blocked)
+			}
+		}
+		tick := func(ms int64) {
+			t.Helper()
+			if err := runner.DispatchDueCaptures(ctx, time.UnixMilli(ms)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		tick(at - 1)
+		checkClock(at, false)
+		if err := srv.SetPaused(ctx, true, "test"); err != nil {
+			t.Fatal(err)
+		}
+		tick(at)
+		checkClock(at, false)
+		if err := srv.SetPaused(ctx, false, ""); err != nil {
+			t.Fatal(err)
+		}
+		v.Lock()
+		tick(at)
+		checkClock(at, false)
+		if err := v.LoadAndTryUnlock(ctx); err != nil || !v.IsUnlocked() {
+			t.Fatalf("reopen vault: %v", err)
+		}
+		for _, change := range []struct {
+			deny, allow string
+			args        []any
+		}{
+			{`UPDATE repositories SET can_write=0 WHERE id=?`, `UPDATE repositories SET can_write=1 WHERE id=?`, []any{managedRepo.ID}},
+			{`UPDATE nodes SET is_local=0 WHERE id=?`, `UPDATE nodes SET is_local=1 WHERE id=?`, []any{node1.ID}},
+			{`INSERT INTO maintenance_holds VALUES(?,'test',0)`, `DELETE FROM maintenance_holds WHERE repo_id=?`, []any{managedRepo.ID}},
+			{`CREATE TRIGGER fail_capture BEFORE INSERT ON jobs WHEN NEW.kind='capture' BEGIN SELECT RAISE(ABORT,'injected'); END`, `DROP TRIGGER fail_capture`, nil},
+		} {
+			apply := func(query string) {
+				if _, err := db.SQL.Exec(query, change.args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			apply(change.deny)
+			tick(at)
+			checkClock(at, true)
+			apply(change.allow)
+		}
+		if err := os.WriteFile(filepath.Join(srcDir, "scheduled.txt"), []byte("second version"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		// Two simultaneous scans after an outage must produce a single real snapshot.
+		cutoff := time.UnixMilli(at + 100*60_000 + 777)
+		errs := make(chan error, 2)
+		for range 2 {
+			go func() { errs <- runner.DispatchDueCaptures(ctx, cutoff) }()
+		}
+		for range 2 {
+			if err := <-errs; err != nil {
+				t.Fatal(err)
+			}
+		}
+		checkClock(at+101*60_000, false)
+		var jobID string
+		if err := db.SQL.QueryRow(`SELECT j.id FROM jobs j JOIN flow_runs f ON f.id=j.ref_id WHERE f.flow_id=? AND f.trigger_key=?`, id, fmt.Sprintf("schedule:2:%d", at)).Scan(&jobID); err != nil {
+			t.Fatal(err)
+		}
+		state(false, 2, 200)
+		tick(at + 102*60_000)
+		if j := waitJob(jobID); j.State != "succeeded" {
+			t.Fatalf("scheduled backup: %s", j.ErrorJSON)
+		}
+		var replica string
+		var count int
+		if err := db.SQL.QueryRow(`SELECT count(*),min(r.id) FROM replicas r JOIN batches b ON b.id=r.batch_id JOIN step_runs s ON s.id=b.capture_run WHERE s.flow_id=? AND s.rev=2 AND b.complete=1`, id).Scan(&count, &replica); err != nil || count != 1 {
+			t.Fatalf("scheduled replicas=%d: %v", count, err)
+		}
+		dest := filepath.Join(restoreRoot, "scheduled")
+		resp = doReq("POST", "/api/v1/restores", map[string]any{"repoId": managedRepo.ID, "replicaId": replica, "targetDir": dest}, nil)
+		var restore struct{ JobID string }
+		if resp.Code != 202 || json.Unmarshal(resp.Body.Bytes(), &restore) != nil || waitJob(restore.JobID).State != "succeeded" {
+			t.Fatalf("scheduled restore: %s", resp.Body)
+		}
+		found := false
+		err := filepath.Walk(dest, func(p string, info os.FileInfo, err error) error {
+			if err == nil && info.Name() == "scheduled.txt" {
+				data, readErr := os.ReadFile(p)
+				found = string(data) == "second version"
+				return readErr
+			}
+			return err
+		})
+		if err != nil || !found {
+			t.Fatalf("scheduled file missing: %v", err)
+		}
+		state(true, 2, 200)
+		publish()
+		var enabled bool
+		if err := db.SQL.QueryRow(`SELECT enabled FROM flows WHERE id=?`, id).Scan(&enabled); err != nil || enabled {
+			t.Fatalf("new version inherited activation: %v", err)
+		}
+
+		// A fresh runner must discover an overdue persisted schedule without a manual tick.
+		state(true, 3, 200)
+		if _, err := db.SQL.Exec(`UPDATE step_schedules SET next_at=? WHERE flow_id=? AND rev=3`, store.NowMillis()-1000, id); err != nil {
+			t.Fatal(err)
+		}
+		restarted := scheduler.NewRunner(db, v, resticEng, agentCfg)
+		clockCtx, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); restarted.RunCaptureClock(clockCtx) }()
+		defer func() { stop(); <-done }()
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			err := db.SQL.QueryRow(`SELECT j.id FROM jobs j JOIN flow_runs f ON f.id=j.ref_id WHERE f.flow_id=? AND f.rev=3`, id).Scan(&jobID)
+			if err == nil {
+				break
+			}
+			if err != sql.ErrNoRows || time.Now().After(deadline) {
+				t.Fatalf("restart dispatch: %v", err)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if j := waitJob(jobID); j.State != "succeeded" {
+			t.Fatalf("restart capture: %s", j.ErrorJSON)
+		}
+	})
 }

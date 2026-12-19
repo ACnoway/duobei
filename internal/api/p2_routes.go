@@ -476,12 +476,16 @@ func (s *Server) handlePatchFlowState(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", "", false)
 		return
 	}
-	enInt := 0
-	if req.Enabled {
-		enInt = 1
+	if tag := r.Header.Get("If-Match"); tag != "" && tag != fmtETag(int(activeRev.Int64)) {
+		writeErr(w, r, http.StatusPreconditionFailed, "VERSION_CONFLICT", "流程版本已变更，请刷新", "", "", false)
+		return
 	}
-	if _, err := s.db.SQL.ExecContext(r.Context(), `UPDATE flows SET enabled=? WHERE id=?`, enInt, flowID); err != nil {
-		writeErr(w, r, http.StatusInternalServerError, "DB_ERROR", err.Error(), "", "", false)
+	if err := s.runner.SetCaptureEnabled(r.Context(), sess.UserID, flowID, int(activeRev.Int64), req.Enabled, time.Now()); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeErr(w, r, http.StatusPreconditionFailed, "VERSION_CONFLICT", "流程版本已变更，请刷新", "", "", false)
+		} else {
+			writeErr(w, r, http.StatusUnprocessableEntity, "SCHEDULE_UNAVAILABLE", err.Error(), "schedule", "", false)
+		}
 		return
 	}
 

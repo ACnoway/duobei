@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/ACnoway/duobei/internal/hooks"
 	"github.com/ACnoway/duobei/internal/store"
@@ -42,10 +43,10 @@ type ScheduleSpec struct {
 }
 
 type CaptureConfig struct {
-	Paths             []string                `json:"paths"`
-	Excludes          []string                `json:"excludes,omitempty"`
-	SQLite            []string                `json:"sqlite,omitempty"`
-	Consistency       string                  `json:"consistency,omitempty"` // online | maintenance
+	Paths             []string                 `json:"paths"`
+	Excludes          []string                 `json:"excludes,omitempty"`
+	SQLite            []string                 `json:"sqlite,omitempty"`
+	Consistency       string                   `json:"consistency,omitempty"` // online | maintenance
 	MaintenanceWindow *hooks.MaintenanceWindow `json:"maintenanceWindow,omitempty"`
 }
 
@@ -85,6 +86,12 @@ func Compile(spec FlowSpec) (*CompiledFlow, error) {
 	}
 	if spec.Schema == 0 {
 		spec.Schema = 1
+	}
+	if spec.Defaults.Timezone == "" {
+		spec.Defaults.Timezone = "Asia/Shanghai"
+	}
+	if _, err := ParseTimezone(spec.Defaults.Timezone); err != nil {
+		return nil, &ValidationError{Code: "INVALID_TIMEZONE", Message: "无效的 IANA 时区", Field: "defaults.timezone"}
 	}
 
 	stepByID := make(map[string]StepSpec, len(spec.Steps))
@@ -142,6 +149,9 @@ func Compile(spec FlowSpec) (*CompiledFlow, error) {
 		}
 		if st.Schedule.Trigger == "" {
 			st.Schedule.Trigger = "manual"
+		}
+		if _, err := NextTriggers(st.Schedule, spec.Defaults.Timezone, time.Now(), 1); err != nil {
+			return nil, &ValidationError{Code: "INVALID_SCHEDULE", Message: err.Error(), Field: fmt.Sprintf("steps[%d].schedule", i), StepID: st.ID}
 		}
 		if st.Requires == nil {
 			st.Requires = []string{}
@@ -261,9 +271,13 @@ func PublishFlow(ctx context.Context, db *store.DB, flowID, ownerID string, expe
 			}
 		}
 
+		defaults, err := json.Marshal(compiled.Spec.Defaults)
+		if err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO flow_versions(flow_id, rev, digest, created_at, author_id) VALUES(?,?,?,?,?)
-		`, flowID, newRev, compiled.Digest, now, ownerID); err != nil {
+			INSERT INTO flow_versions(flow_id, rev, digest, created_at, author_id, defaults_json) VALUES(?,?,?,?,?,?)
+		`, flowID, newRev, compiled.Digest, now, ownerID, string(defaults)); err != nil {
 			return err
 		}
 
@@ -300,7 +314,10 @@ func PublishFlow(ctx context.Context, db *store.DB, flowID, ownerID string, expe
 			}
 		}
 
-		if _, err := tx.ExecContext(ctx, `UPDATE flows SET active_rev=? WHERE id=?`, newRev, flowID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE step_schedules SET next_at=NULL WHERE flow_id=? AND next_at IS NOT NULL`, flowID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE flows SET active_rev=?, enabled=0 WHERE id=?`, newRev, flowID); err != nil {
 			return err
 		}
 
@@ -310,6 +327,7 @@ func PublishFlow(ctx context.Context, db *store.DB, flowID, ownerID string, expe
 			Name:      compiled.Spec.Name,
 			Enabled:   false,
 			ActiveRev: newRev,
+			Defaults:  defaults,
 		}
 		return nil
 	})

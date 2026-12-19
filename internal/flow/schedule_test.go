@@ -8,6 +8,34 @@ import (
 	"github.com/ACnoway/duobei/internal/flow"
 )
 
+func TestCronAcrossFractionalOffsetsAndRepeatedHour(t *testing.T) {
+	for _, tc := range []struct{ zone, after, want string }{
+		{"Asia/Kolkata", "2026-12-19T00:45:00+05:30", "2026-12-19T01:00:00+05:30"},
+		{"Asia/Kathmandu", "2026-12-19T00:50:00+05:45", "2026-12-19T01:00:00+05:45"},
+		{"America/New_York", "2026-11-01T01:00:00-04:00", "2026-11-02T01:00:00-05:00"},
+	} {
+		after, err := time.Parse(time.RFC3339, tc.after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := flow.NextTriggers(flow.ScheduleSpec{Trigger: "cron", Expr: "0 1 * * *"}, tc.zone, after, 1)
+		if err != nil || len(got) != 1 || got[0].FireAt != tc.want {
+			t.Fatalf("%s: got %v, %v, want %s", tc.zone, got, err, tc.want)
+		}
+	}
+}
+
+func TestInvalidClockRules(t *testing.T) {
+	for _, rule := range []flow.ScheduleSpec{
+		{Trigger: "interval"}, {Trigger: "cron", Expr: "0, 1 * * *"},
+		{Trigger: "cron", Expr: "1/9223372036854775807 1 * * *"},
+	} {
+		if _, err := flow.NextTriggers(rule, "UTC", time.Now(), 1); err == nil {
+			t.Fatalf("accepted %+v", rule)
+		}
+	}
+}
+
 func TestSevenDay28Vs1AndCrossMonthCatchup(t *testing.T) {
 	loc, _ := time.LoadLocation("Asia/Shanghai")
 

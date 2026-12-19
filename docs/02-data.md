@@ -2,6 +2,12 @@
 
 [设计目录](README.md) · [可执行核心 DDL](reference/core.sql) · [调度规则](03-scheduler.md)
 
+## v8 升级：本机采集时钟
+
+`0008_capture_clock.sql` 在 `flow_versions` 增加 `defaults_json`，随版本保存时区、错过窗口策略和重试配置；`step_schedules.dispatch_error` 保存脱敏的派发阻塞原因。旧版未存默认值，迁移不猜测原时区，保留规则和历史游标，清空计划时间并暂停流程。旧流程需确认并重新发布后才能启用。`system_state` 缺省时补入未暂停行，已有灾备暂停不变；运行时无法读取该行则禁止派发。
+
+`next_at`、`cursor_at` 为 UTC 毫秒。派发以版本、步骤和原 `next_at` 条件更新，和运行记录、尝试、仓库写锁、事件、作业一起提交；`cursor_at` 指上次已派发时点，不表示备份成功。真实结果看作业及完整快照。升级前保留数据库与配套密钥，旧程序不可直接打开 v8 数据库。
+
 ## 实体和关系
 
 ```mermaid

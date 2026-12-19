@@ -16,16 +16,20 @@ import (
 )
 
 type Config struct {
-	StateDir         string
-	Name             string
-	AllowedSources   []string
-	AllowedRepos     []string
-	AllowedRestores  []string
-	WorkDir          string
-	EnableDocker     bool
-	EnableScripts    bool
-	BinaryPath       string
-	ProtectedPaths   []string `json:"-"`
+	StateDir        string
+	Name            string
+	AllowedSources  []string
+	AllowedRepos    []string
+	AllowedRestores []string
+	WorkDir         string
+	EnableDocker    bool
+	EnableScripts   bool
+	BinaryPath      string
+	ProtectedPaths  []string `json:"-"`
+}
+
+func (cfg Config) LocalExclusions() []string {
+	return append([]string{cfg.StateDir, cfg.WorkDir, cfg.BinaryPath}, cfg.ProtectedPaths...)
 }
 
 type Identity struct {
@@ -44,19 +48,19 @@ type ToolInfo struct {
 }
 
 type Capabilities struct {
-	Roles            []string            `json:"roles"`
-	OS               string              `json:"os"`
-	Arch             string              `json:"arch"`
-	Tools            map[string]ToolInfo `json:"tools"`
-	AllowedSources   []string            `json:"allowedSources"`
-	AllowedRepos     []string            `json:"allowedRepos"`
-	AllowedRestores  []string            `json:"allowedRestores"`
-	WorkDir          string              `json:"workDir"`
-	DockerEnabled    bool                `json:"dockerEnabled"`
-	DockerAvailable  bool                `json:"dockerAvailable"`
-	ScriptsEnabled   bool                `json:"scriptsEnabled"`
-	WatchdogReady    bool                `json:"watchdogReady"`
-	ProbedAt         string              `json:"probedAt"`
+	Roles           []string            `json:"roles"`
+	OS              string              `json:"os"`
+	Arch            string              `json:"arch"`
+	Tools           map[string]ToolInfo `json:"tools"`
+	AllowedSources  []string            `json:"allowedSources"`
+	AllowedRepos    []string            `json:"allowedRepos"`
+	AllowedRestores []string            `json:"allowedRestores"`
+	WorkDir         string              `json:"workDir"`
+	DockerEnabled   bool                `json:"dockerEnabled"`
+	DockerAvailable bool                `json:"dockerAvailable"`
+	ScriptsEnabled  bool                `json:"scriptsEnabled"`
+	WatchdogReady   bool                `json:"watchdogReady"`
+	ProbedAt        string              `json:"probedAt"`
 }
 
 // LoadOrCreateIdentity loads a persistent Ed25519 device identity or creates one on first run.

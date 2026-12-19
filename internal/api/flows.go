@@ -77,7 +77,8 @@ func (s *Server) handleCreateFlow(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListFlows(w http.ResponseWriter, r *http.Request) {
 	sess := getSession(r.Context())
 	rows, err := s.db.SQL.QueryContext(r.Context(), `
-		SELECT id, owner_id, name, enabled, COALESCE(active_rev, 0) FROM flows WHERE owner_id=? ORDER BY id DESC
+		SELECT f.id, f.owner_id, f.name, f.enabled, f.active_rev, v.defaults_json FROM flows f
+		JOIN flow_versions v ON v.flow_id=f.id AND v.rev=f.active_rev WHERE f.owner_id=? ORDER BY f.id DESC
 	`, sess.UserID)
 	if err != nil {
 		writeErr(w, r, http.StatusInternalServerError, "DB_ERROR", err.Error(), "", "", false)
@@ -92,9 +93,12 @@ func (s *Server) handleListFlows(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var f store.Flow
 		var enabled int
-		if err := rows.Scan(&f.ID, &f.OwnerID, &f.Name, &enabled, &f.ActiveRev); err != nil {
-			continue
+		var defaults string
+		if err := rows.Scan(&f.ID, &f.OwnerID, &f.Name, &enabled, &f.ActiveRev, &defaults); err != nil {
+			writeErr(w, r, http.StatusInternalServerError, "DB_ERROR", "读取流程失败", "", "", false)
+			return
 		}
+		f.Defaults = json.RawMessage(defaults)
 		f.Enabled = enabled == 1
 		rawFlows = append(rawFlows, f)
 	}
@@ -102,7 +106,11 @@ func (s *Server) handleListFlows(w http.ResponseWriter, r *http.Request) {
 
 	items := make([]flowItem, 0, len(rawFlows))
 	for _, f := range rawFlows {
-		steps, _ := s.loadFlowSteps(r.Context(), f.ID, f.ActiveRev)
+		steps, err := s.loadFlowSteps(r.Context(), f.ID, f.ActiveRev)
+		if err != nil {
+			writeErr(w, r, http.StatusInternalServerError, "DB_ERROR", "读取步骤失败", "", "", false)
+			return
+		}
 		items = append(items, flowItem{Flow: f, Steps: steps})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
@@ -113,9 +121,11 @@ func (s *Server) handleGetFlow(w http.ResponseWriter, r *http.Request) {
 	flowID := r.PathValue("id")
 	var f store.Flow
 	var enabled int
+	var defaults string
 	err := s.db.SQL.QueryRowContext(r.Context(), `
-		SELECT id, owner_id, name, enabled, COALESCE(active_rev, 0) FROM flows WHERE id=?
-	`, flowID).Scan(&f.ID, &f.OwnerID, &f.Name, &enabled, &f.ActiveRev)
+		SELECT f.id, f.owner_id, f.name, f.enabled, f.active_rev, v.defaults_json FROM flows f
+		JOIN flow_versions v ON v.flow_id=f.id AND v.rev=f.active_rev WHERE f.id=?
+	`, flowID).Scan(&f.ID, &f.OwnerID, &f.Name, &enabled, &f.ActiveRev, &defaults)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "流程不存在", "", "", false)
 		return
@@ -129,7 +139,12 @@ func (s *Server) handleGetFlow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.Enabled = enabled == 1
-	steps, _ := s.loadFlowSteps(r.Context(), f.ID, f.ActiveRev)
+	f.Defaults = json.RawMessage(defaults)
+	steps, err := s.loadFlowSteps(r.Context(), f.ID, f.ActiveRev)
+	if err != nil {
+		writeErr(w, r, http.StatusInternalServerError, "DB_ERROR", "读取步骤失败", "", "", false)
+		return
+	}
 	w.Header().Set("ETag", fmtETag(f.ActiveRev))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"flow":  f,
@@ -222,7 +237,7 @@ func (s *Server) handleTriggerFlowRun(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, r, http.StatusLocked, "VAULT_LOCKED", "凭据库已锁定，禁止派发任务", "", "", false)
 		case errors.Is(err, store.ErrNotFound):
 			writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "流程不存在", "", "", false)
-		case errors.Is(err, store.ErrConflict):
+		case errors.Is(err, store.ErrConflict), errors.Is(err, scheduler.ErrNodeSlotExhausted):
 			writeErr(w, r, http.StatusConflict, "REPO_BUSY", err.Error(), "", "", true)
 		case strings.Contains(err.Error(), "forbidden"):
 			writeErr(w, r, http.StatusForbidden, "FORBIDDEN", err.Error(), "", "", false)
@@ -469,8 +484,10 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) loadFlowSteps(ctx context.Context, flowID string, rev int) ([]store.FlowStep, error) {
 	rows, err := s.db.SQL.QueryContext(ctx, `
-		SELECT flow_id, rev, step_id, op, runner_id, source_id, target_id, config_json
-		FROM flow_steps WHERE flow_id=? AND rev=? ORDER BY step_id ASC
+		SELECT flow_id, rev, step_id, op, runner_id, source_id, target_id, config_json,
+		       COALESCE(rule_json,'{"trigger":"manual"}'), next_at, COALESCE(dispatch_error,'')
+		FROM flow_steps LEFT JOIN step_schedules USING(flow_id,rev,step_id)
+		WHERE flow_id=? AND rev=? ORDER BY step_id ASC
 	`, flowID, rev)
 	if err != nil {
 		return nil, err
@@ -480,10 +497,11 @@ func (s *Server) loadFlowSteps(ctx context.Context, flowID string, rev int) ([]s
 	for rows.Next() {
 		var st store.FlowStep
 		var src, tgt sql.NullString
-		var cfg string
-		if err := rows.Scan(&st.FlowID, &st.Rev, &st.StepID, &st.Op, &st.RunnerID, &src, &tgt, &cfg); err != nil {
-			continue
+		var cfg, rule string
+		if err := rows.Scan(&st.FlowID, &st.Rev, &st.StepID, &st.Op, &st.RunnerID, &src, &tgt, &cfg, &rule, &st.NextAt, &st.DispatchError); err != nil {
+			return nil, err
 		}
+		st.Schedule = json.RawMessage(rule)
 		if src.Valid {
 			v := src.String
 			st.SourceID = &v
@@ -496,21 +514,27 @@ func (s *Server) loadFlowSteps(ctx context.Context, flowID string, rev int) ([]s
 		st.Requires = []string{}
 		steps = append(steps, st)
 	}
-	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	for i := range steps {
 		drows, err := s.db.SQL.QueryContext(ctx, `
 			SELECT requires_id FROM step_dependencies WHERE flow_id=? AND rev=? AND step_id=?
 		`, flowID, rev, steps[i].StepID)
 		if err != nil {
-			continue
+			return nil, err
 		}
 		for drows.Next() {
 			var req string
-			if err := drows.Scan(&req); err == nil {
-				steps[i].Requires = append(steps[i].Requires, req)
+			if err := drows.Scan(&req); err != nil {
+				_ = drows.Close()
+				return nil, err
 			}
+			steps[i].Requires = append(steps[i].Requires, req)
 		}
-		_ = drows.Close()
+		if err := drows.Err(); err != nil {
+			return nil, err
+		}
 	}
 	return steps, nil
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -107,8 +108,11 @@ func RunServer(ctx context.Context, cfg ServerConfig) error {
 	}
 
 	apiSrv := api.NewServer(db, authSvc, v, resticEng, runner, agentCfg, webFS)
+	runner.SetCaptureNotifier(func() { apiSrv.Broker().Publish("capture.changed", nil) })
 	if cfg.Paused {
-		apiSrv.SetPaused(ctx, true, "disaster_recovery_rebuild_mode")
+		if err := apiSrv.SetPaused(ctx, true, "disaster_recovery_rebuild_mode"); err != nil {
+			return fmt.Errorf("persist recovery pause: %w", err)
+		}
 	}
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -116,13 +120,20 @@ func RunServer(ctx context.Context, cfg ServerConfig) error {
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	listener, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		return err
+	}
+	serverCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	clockDone := make(chan struct{})
 	go func() {
-		select {
-		case <-sigCh:
-		case <-ctx.Done():
-		}
+		defer close(clockDone)
+		runner.RunCaptureClock(serverCtx)
+	}()
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		<-serverCtx.Done()
 		log.Printf("[duobei] shutting down server...")
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -132,7 +143,11 @@ func RunServer(ctx context.Context, cfg ServerConfig) error {
 	vs := v.Status()
 	log.Printf("[duobei] server %s listening on %s (vault initialized=%v mode=%s locked=%v)",
 		version.Current().Version, cfg.ListenAddr, vs.Initialized, vs.Mode, vs.Locked)
-	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	err = httpSrv.Serve(listener)
+	stop()
+	<-shutdownDone
+	<-clockDone
+	if err != nil && err != http.ErrServerClosed {
 		return err
 	}
 	return nil

@@ -204,8 +204,8 @@ func EvaluateCatchup(windows []TriggerPreview, selectMode, missedPolicy, tzName 
 }
 
 func nextIntervalTriggers(rule ScheduleSpec, loc *time.Location, after time.Time, count int) ([]TriggerPreview, error) {
-	if rule.Seconds <= 0 {
-		return nil, errors.New("interval schedule requires seconds > 0")
+	if rule.Seconds <= 0 || int64(rule.Seconds) > int64((1<<63-1)/time.Second) {
+		return nil, errors.New("interval seconds outside supported range")
 	}
 	step := time.Duration(rule.Seconds) * time.Second
 	anchor := after
@@ -221,8 +221,10 @@ func nextIntervalTriggers(rule ScheduleSpec, loc *time.Location, after time.Time
 		cur = anchor
 	} else {
 		elapsed := after.Sub(anchor)
-		k := elapsed/step + 1
-		cur = anchor.Add(k * step)
+		if elapsed == time.Duration(1<<63-1) {
+			return nil, errors.New("interval anchor too far in the past")
+		}
+		cur = after.Add(step - elapsed%step)
 	}
 	out := make([]TriggerPreview, 0, count)
 	for i := 0; i < count; i++ {
@@ -237,6 +239,9 @@ func nextIntervalTriggers(rule ScheduleSpec, loc *time.Location, after time.Time
 // nextCalendarTriggers advances by rule.Seconds/86400 days (or every N days encoded in Seconds/86400, default 1 day)
 // continuously from anchor across month boundaries, handling DST safely.
 func nextCalendarTriggers(rule ScheduleSpec, loc *time.Location, after time.Time, count int) ([]TriggerPreview, error) {
+	if rule.Seconds < 0 || int64(rule.Seconds) > int64((1<<63-1)/time.Second) {
+		return nil, errors.New("calendar seconds outside supported range")
+	}
 	everyDays := 1
 	if rule.Seconds >= 86400 {
 		everyDays = rule.Seconds / 86400
@@ -346,10 +351,13 @@ func parseCron(expr string) (*cronMatcher, error) {
 func fillCronField(spec string, minVal, maxVal int, dst []bool) error {
 	for _, part := range strings.Split(spec, ",") {
 		part = strings.TrimSpace(part)
+		if part == "" || strings.HasPrefix(part, "/") {
+			return errors.New("empty cron field")
+		}
 		step := 1
 		if idx := strings.Index(part, "/"); idx != -1 {
 			n, err := strconv.Atoi(part[idx+1:])
-			if err != nil || n <= 0 {
+			if err != nil || n <= 0 || n > maxVal+1 {
 				return fmt.Errorf("invalid cron step %q", part)
 			}
 			step = n
@@ -394,36 +402,37 @@ func nextCronTriggers(rule ScheduleSpec, loc *time.Location, after time.Time, co
 	cur := after.In(loc).Truncate(time.Minute).Add(time.Minute)
 	limit := cur.AddDate(2, 0, 0)
 	out := make([]TriggerPreview, 0, count)
-	seenLocalWall := make(map[string]bool) // prevents duplicate fire on DST fall-back repeated hour
 
 	var prevFire time.Time
 	for cur.Before(limit) && len(out) < count {
-		if !cm.month[int(cur.Month())] {
-			cur = time.Date(cur.Year(), cur.Month()+1, 1, 0, 0, 0, 0, loc)
-			continue
-		}
-		if !cm.dom[cur.Day()] || !cm.dow[int(cur.Weekday())] {
-			cur = time.Date(cur.Year(), cur.Month(), cur.Day()+1, 0, 0, 0, 0, loc)
-			continue
-		}
-		if !cm.hour[cur.Hour()] {
-			cur = cur.Add(time.Hour).Truncate(time.Hour)
+		if !cm.month[int(cur.Month())] || !cm.dom[cur.Day()] || !cm.dow[int(cur.Weekday())] || !cm.hour[cur.Hour()] {
+			// Truncate(time.Hour) rounds in UTC and skips :00 in fractional zones.
+			next := cur.Add(time.Duration(60-cur.Minute()) * time.Minute)
+			if _, end := cur.ZoneBounds(); !end.IsZero() && end.Before(next) {
+				next = end
+			}
+			cur = next
 			continue
 		}
 		if !cm.min[cur.Minute()] {
 			cur = cur.Add(time.Minute)
 			continue
 		}
-		wallKey := cur.Format("2006-01-02 15:04")
-		if !seenLocalWall[wallKey] {
-			seenLocalWall[wallKey] = true
-			pf := prevFire
-			if pf.IsZero() {
-				pf = cur.Add(-24 * time.Hour)
+		// Suppress the second occurrence even across separate calls/restarts.
+		if start, _ := cur.ZoneBounds(); !start.IsZero() {
+			_, before := start.Add(-time.Second).Zone()
+			_, now := cur.Zone()
+			if before > now && cur.Sub(start) < time.Duration(before-now)*time.Second {
+				cur = cur.Add(time.Minute)
+				continue
 			}
-			out = append(out, buildPreview(rule, loc, cur, pf))
-			prevFire = cur
 		}
+		pf := prevFire
+		if pf.IsZero() {
+			pf = cur.Add(-24 * time.Hour)
+		}
+		out = append(out, buildPreview(rule, loc, cur, pf))
+		prevFire = cur
 		cur = cur.Add(time.Minute)
 	}
 	return out, nil

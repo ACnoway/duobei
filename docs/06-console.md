@@ -2,6 +2,12 @@
 
 [设计目录](README.md) · [流程请求体](reference/flow.json) · [调度合同](03-scheduler.md)
 
+## 本机定时采集接口
+
+- `GET /api/v1/flows` 的每项及详情中的 `flow` 包含 `defaults`。列表与详情的 `steps[]` 返回 `schedule`、可选 `nextAt`（UTC 毫秒）和 `dispatchError`。编辑器回填时区、补跑策略、锚点、表达式、周期及选版字段。
+- `PATCH /api/v1/flows/{id}/state` 提交 `{"enabled":true}` 或 `{"enabled":false}`，控制台携带当前版本 `If-Match: "v2"`（示例）。版本过期返回 412；超出[本机时钟范围](03-scheduler.md#local-clock)返回 422 `SCHEDULE_UNAVAILABLE`。升级前的版本缺少时区，需重新发布。
+- `schedule:<版本>:<原计划毫秒>` 为系统保留的触发键，手动请求不能指定。`capture.changed` SSE 不携带业务内容，收到后重新查询流程和运行列表。`dispatchError` 表示还未派发；已派发的运行失败查对应作业与日志。
+
 ## 通用约定
 
 首版同源部署，基址 `/api/v1`。除初始化、登录、最小存活探针外均需认证。浏览器采用安全会话 Cookie，变更操作校验来源与 CSRF 令牌。敏感操作要求近期再次认证。节点注册和控制通道使用独立的 /agent/v1 路径和设备身份。权限判断始终在服务端与 Agent 复核。

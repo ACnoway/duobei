@@ -24,14 +24,20 @@ function fmtTime(ms?: number) {
   return new Date(ms).toLocaleString('zh-CN');
 }
 
+const stateNames: Record<string, string> = {
+  success: '成功', succeeded: '成功', verified: '已验证', verified_upload: '上传已验证',
+  imported_readonly: '只读导入', running: '运行中', queued: '排队中', offered: '已派发',
+  incomplete: '不完整', failed: '失败', partial_failed: '部分失败', cancelled: '已取消',
+};
+
 function stateBadge(state: string) {
   if (['success', 'succeeded', 'verified', 'verified_upload', 'imported_readonly'].includes(state)) {
-    return <span className="badge ok">{state}</span>;
+    return <span className="badge ok">{stateNames[state] ?? state}</span>;
   }
   if (['running', 'queued', 'offered', 'incomplete'].includes(state)) {
-    return <span className="badge warn">{state}</span>;
+    return <span className="badge warn">{stateNames[state] ?? state}</span>;
   }
-  return <span className="badge danger">{state}</span>;
+  return <span className="badge danger">{stateNames[state] ?? state}</span>;
 }
 
 export default function App() {
@@ -133,52 +139,74 @@ export default function App() {
     return info;
   }, []);
 
-  const loadAllData = useCallback(async () => {
-    const [n, ep, r, f, hk, rn, au, nt, ov, sb, ptl, rcv, clp, chn, dbc, syn, sshs, ftpl, pmat, rrt] = await Promise.all([
-      apiFetch<{ items: NodeItem[] }>('/nodes'),
-      apiFetch<{ items: EndpointItem[] }>('/endpoints'),
-      apiFetch<{ items: RepoItem[] }>('/repositories'),
-      apiFetch<{ items: FlowItem[] }>('/flows'),
-      apiFetch<{ items: HookItem[] }>('/hooks'),
-      apiFetch<{ items: RunItem[] }>('/runs'),
-      apiFetch<{ items: AuditItem[] }>('/audit?limit=30'),
-      apiFetch<{ items: any[] }>('/notifications'),
-      apiFetch<{ destinations: any[] }>('/overview/summary'),
-      apiFetch<{ items: any[] }>('/self-backups'),
-      apiFetch<{ items: any[] }>('/patrols'),
-      apiFetch<{ items: any[] }>('/receivers'),
-      apiFetch<{ items: any[] }>('/cleanup-policies'),
-      apiFetch<{ items: any[]; duplicityProbe: any }>('/archive-chains'),
-      apiFetch<{ templates: any[] }>('/db-templates/compat'),
-      apiFetch<{ items: any[] }>('/sync-jobs'),
-      apiFetch<{ items: any[] }>('/ssh-sources'),
-      apiFetch<{ items: any[] }>('/flow-templates'),
-      apiFetch<{ platforms: any[] }>('/platforms/matrix'),
-      apiFetch<{ items: any[] }>('/relay/routes'),
-    ]);
-    setNodes(n.items);
-    setEndpoints(ep.items);
-    setRepos(r.items);
-    setFlows(f.items);
-    setHooksList(hk.items);
-    setRuns(rn.items);
-    setAudit(au.items);
-    setNotifications(nt.items);
-    setOverviewSummary(ov.destinations || []);
-    setSelfBackups(sb.items || []);
-    setPatrols(ptl.items || []);
-    setReceivers(rcv.items || []);
-    setCleanupPolicies(clp.items || []);
-    setArchiveChains(chn.items || []);
-    setDuplicityProbe(chn.duplicityProbe || null);
-    setDbCompat(dbc.templates || []);
-    setSyncJobs(syn.items || []);
-    setSshSources(sshs.items || []);
-    setFlowTemplates(ftpl.items || []);
-    setPlatformMatrix(pmat.platforms || []);
-    setRelayRoutes(rrt.items || []);
-    if (!hookNodeId && n.items.length > 0) setHookNodeId(n.items[0].id);
-  }, [hookNodeId]);
+  const [refreshKey, refresh] = React.useReducer((n: number) => n + 1, 0);
+  const [loadedTab, setLoadedTab] = useState<Tab>();
+  const [loadError, setLoadError] = useState('');
+  const [initialRepoId, setInitialRepoId] = useState('');
+  const [draft, setDraft] = useState<FlowItem | 'new' | null>(null);
+  const [busy, setBusy] = useState('');
+  const [snapshotBusy, setSnapshotBusy] = useState(false);
+  const [repoBusy, setRepoBusy] = useState(false);
+  const [runId, setRunId] = useState('');
+  const [runError, setRunError] = useState('');
+
+  // Navigation and live updates only reload the resources visible on this page.
+  useEffect(() => {
+    if (!user) return;
+    let active = true;
+    setLoadError('');
+    const requests: Promise<void>[] = [];
+    function load<T>(path: string, apply: (data: T) => void) {
+      requests.push(apiFetch<T>(path).then(data => { if (active) apply(data); }));
+    }
+    function list<T>(path: string, set: (items: T[]) => void) {
+      load<{ items: T[] }>(path, data => set(data.items ?? []));
+    }
+    if (['overview', 'nodes', 'flows', 'hooks', 'repos'].includes(tab)) {
+      list<NodeItem>('/nodes', items => {
+        setNodes(items);
+        setHookNodeId(id => id || items[0]?.id || '');
+      });
+    }
+    if (['overview', 'repos', 'flows', 'restore'].includes(tab)) list('/repositories', setRepos);
+    if (tab === 'overview' || tab === 'flows') list('/flows', setFlows);
+    if (tab === 'overview' || tab === 'runs') list('/runs', setRuns);
+    if (tab === 'overview') load<{ destinations: any[] }>('/overview/summary', data => setOverviewSummary(data.destinations ?? []));
+    if (tab === 'repos') list('/endpoints', setEndpoints);
+    if (tab === 'hooks') list('/hooks', setHooksList);
+    if (tab === 'settings') {
+      list('/audit?limit=30', setAudit);
+      list('/notifications', setNotifications);
+      list('/self-backups', setSelfBackups);
+      list('/patrols', setPatrols);
+      list('/receivers', setReceivers);
+      list('/cleanup-policies', setCleanupPolicies);
+    }
+    if (tab === 'engines') {
+      load<{ items: any[]; duplicityProbe: any }>('/archive-chains', data => {
+        setArchiveChains(data.items ?? []);
+        setDuplicityProbe(data.duplicityProbe);
+      });
+      load<{ templates: any[] }>('/db-templates/compat', data => setDbCompat(data.templates ?? []));
+      list('/sync-jobs', setSyncJobs);
+      list('/ssh-sources', setSshSources);
+      list('/flow-templates', setFlowTemplates);
+      load<{ platforms: any[] }>('/platforms/matrix', data => setPlatformMatrix(data.platforms ?? []));
+      list('/relay/routes', setRelayRoutes);
+    }
+    Promise.allSettled(requests).then(results => {
+      if (!active) return;
+      const failure = results.find(result => result.status === 'rejected');
+      if (failure?.status === 'rejected') setLoadError(failure.reason.message);
+      setLoadedTab(tab);
+    });
+    return () => { active = false; };
+  }, [user, tab, refreshKey]);
+
+  useEffect(() => {
+    window.scrollTo(0, 0);
+    document.querySelector('.nav-btn.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [tab, draft, runId]);
 
   useEffect(() => {
     (async () => {
@@ -189,7 +217,6 @@ export default function App() {
             const me = await apiFetch<{ user: { id: string; login: string }; csrfToken: string }>('/auth/me');
             setUser(me.user);
             setCsrfToken(me.csrfToken);
-            await loadAllData();
           } catch {
             setUser(null);
           }
@@ -200,7 +227,7 @@ export default function App() {
         setLoading(false);
       }
     })();
-  }, [loadSystem, loadAllData]);
+  }, [loadSystem]);
 
   // Live SSE subscription when authenticated
   useEffect(() => {
@@ -208,25 +235,31 @@ export default function App() {
     const es = new EventSource('/api/v1/events', { withCredentials: true });
     es.onopen = () => setSseConnected(true);
     es.onerror = () => setSseConnected(false);
-    const refresh = () => {
-      loadAllData().catch(() => {});
-    };
-    es.addEventListener('node.online', refresh);
-    es.addEventListener('node.offline', refresh);
-    es.addEventListener('node.revoked', refresh);
-    es.addEventListener('task.result', refresh);
-    es.addEventListener('capture.changed', () => {
-      Promise.all([apiFetch<{ items: FlowItem[] }>('/flows'), apiFetch<{ items: RunItem[] }>('/runs')])
-        .then(([f, rn]) => { setFlows(f.items); setRuns(rn.items); })
-        .catch(() => {});
-    });
-    es.addEventListener('flow.state', refresh);
-    es.addEventListener('reset', refresh);
+    for (const name of ['node.online', 'node.offline', 'node.revoked', 'task.result', 'capture.changed', 'flow.state', 'reset']) {
+      es.addEventListener(name, () => refresh());
+    }
     return () => {
       es.close();
       setSseConnected(false);
     };
-  }, [user, loadAllData]);
+  }, [user]);
+
+  const selectedRunState = runs.find(run => run.id === runId)?.state;
+  useEffect(() => {
+    if (tab !== 'runs' || !runId) return;
+    let active = true;
+    setRunError('');
+    apiFetch(`/runs/${runId}`)
+      .then(data => { if (active) setRunDetail(data); })
+      .catch(err => { if (active) setRunError(err.message); });
+    return () => { active = false; };
+  }, [runId, tab, selectedRunState, refreshKey]);
+
+  useEffect(() => {
+    if (notice?.type !== 'ok') return;
+    const timer = window.setTimeout(() => setNotice(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
 
   const handleSetup = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -245,7 +278,9 @@ export default function App() {
       setUser(res.user);
       setCsrfToken(res.csrfToken);
       await loadSystem();
-      await loadAllData();
+      setSetupToken('');
+      setVaultPass('');
+      setPassword('');
       flash('ok', '管理员与凭据库初始化完成');
     } catch (err: any) {
       flash('danger', err.message);
@@ -260,16 +295,23 @@ export default function App() {
       setUser(res.user);
       setCsrfToken(res.csrfToken);
       await loadSystem();
-      await loadAllData();
+      setPassword('');
     } catch (err: any) {
       flash('danger', err.message);
     }
   };
 
   const handleLogout = async () => {
-    await apiFetch('/sessions/current', { method: 'DELETE' }).catch(() => {});
-    setUser(null);
-    setCsrfToken('');
+    if (draft && !window.confirm('退出后将丢失未发布的流程草稿，确认退出？')) return;
+    try {
+      await apiFetch('/sessions/current', { method: 'DELETE' });
+      setDraft(null);
+      setUser(null);
+      setCsrfToken('');
+      window.setTimeout(() => window.location.reload(), 0);
+    } catch (err: any) {
+      flash('danger', err.message);
+    }
   };
 
   const handleUnlockVault = async (e: React.FormEvent) => {
@@ -288,12 +330,15 @@ export default function App() {
   };
 
   const handleEnableLocalNode = async () => {
+    setBusy('node');
     try {
       await apiFetch('/nodes/local', { method: 'POST' });
-      await loadAllData();
-      flash('ok', '本机节点已启用并同步工具与目录能力（重复点击不会重复注册）');
+      refresh();
+      flash('ok', '本机节点已就绪');
     } catch (err: any) {
       flash('danger', err.message);
+    } finally {
+      setBusy('');
     }
   };
 
@@ -315,7 +360,7 @@ export default function App() {
     if (!window.confirm(`确认吊销节点「${node.name}」？吊销后将立即断开 WSS 连接并拒绝后续认证。`)) return;
     try {
       await apiFetch(`/nodes/${node.id}/revoke`, { method: 'POST' });
-      await loadAllData();
+      refresh();
       flash('warn', `节点 ${node.name} 已吊销`);
     } catch (err: any) {
       flash('danger', err.message);
@@ -331,7 +376,7 @@ export default function App() {
       });
       setEpName('');
       setEpUrl('');
-      await loadAllData();
+      refresh();
       flash('ok', '远程存储端点已创建，可点击能力探测验证连通性');
     } catch (err: any) {
       flash('danger', err.message);
@@ -341,16 +386,25 @@ export default function App() {
   const handleProbeEndpoint = async (epId: string) => {
     try {
       const res = await apiFetch(`/endpoints/${epId}/probes`, { method: 'POST' });
-      await loadAllData();
+      refresh();
       flash(res.reachable ? 'ok' : 'warn', `探测结果：${res.hopDiagnosis} · 建议模式: ${res.recommendedMode}`);
     } catch (err: any) {
       flash('danger', err.message);
     }
   };
 
+  const openRepoForm = (action: typeof repoAction) => {
+    setRepoAction(action);
+    setRepoPassword('');
+    setRepoName('');
+    setRepoLocator('');
+    setTab('repos');
+  };
+
   const handleSubmitRepo = async (e: React.FormEvent) => {
     e.preventDefault();
     setNotice(null);
+    setRepoBusy(true);
     try {
       const endpoint = repoAction === 'import' ? '/repositories/imports' : '/repositories';
       await apiFetch(endpoint, {
@@ -358,27 +412,32 @@ export default function App() {
         idempotencyKey: newIdempotencyKey(),
         body: { name: repoName, locator: repoLocator, password: repoPassword },
       });
-      setRepoAction('none');
-      setRepoName('');
-      setRepoLocator('');
-      setRepoPassword('');
-      await loadAllData();
+      openRepoForm('none');
+      refresh();
       flash('ok', repoAction === 'import' ? '已有仓库已按默认只读方式导入（零写入）' : '新托管仓库已初始化');
     } catch (err: any) {
       flash('danger', err.message);
+    } finally {
+      setRepoBusy(false);
     }
   };
 
-  const loadRepoSnapshots = async (repoId: string, refresh = false) => {
+  const loadRepoSnapshots = async (repoId: string, refreshIndex = false) => {
+    setSnapshotBusy(true);
+    setSnapshots([]);
     setSelectedRepoId(repoId);
     try {
       const res = await apiFetch<{ items: SnapshotReplica[] }>(
-        `/repositories/${repoId}/snapshots${refresh ? '?refresh=true' : ''}`
+        `/repositories/${repoId}/snapshots${refreshIndex ? '/refresh' : ''}`,
+        { method: refreshIndex ? 'POST' : 'GET' }
       );
       setSnapshots(res.items);
-      if (refresh) flash('ok', `已刷新快照列表，共 ${res.items.length} 条`);
+      if (refreshIndex) flash('ok', `已刷新快照列表，共 ${res.items.length} 条`);
     } catch (err: any) {
+      setSelectedRepoId('');
       flash('danger', err.message);
+    } finally {
+      setSnapshotBusy(false);
     }
   };
 
@@ -388,7 +447,7 @@ export default function App() {
         method: 'PATCH',
         body: { [field]: !repo[field] },
       });
-      await loadAllData();
+      refresh();
       flash('ok', `已更新仓库 ${repo.name} 授权开关`);
     } catch (err: any) {
       flash('danger', err.message);
@@ -403,7 +462,7 @@ export default function App() {
         setSelectedRepoId('');
         setSnapshots([]);
       }
-      await loadAllData();
+      refresh();
       flash('ok', '已解除绑定（未修改或删除底层仓库文件）');
     } catch (err: any) {
       flash('danger', err.message);
@@ -417,7 +476,7 @@ export default function App() {
         method: 'POST',
         body: { name: hookName, nodeId: hookNodeId, phase: hookPhase, body: hookBody, timeoutSeconds: 30 },
       });
-      await loadAllData();
+      refresh();
       flash('ok', '版本化脚本已加密保存（仅节点本机显式开启脚本权限后方可执行）');
     } catch (err: any) {
       flash('danger', err.message);
@@ -434,6 +493,7 @@ export default function App() {
   };
 
   const handleTriggerRun = async (flowId: string) => {
+    setBusy(flowId);
     setNotice(null);
     try {
       const res = await apiFetch<{ jobId: string; runId: string }>(`/flows/${flowId}/runs`, {
@@ -442,21 +502,20 @@ export default function App() {
         body: {},
       });
       flash('ok', `已启动备份运行 ${res.runId}`);
-      setTab('runs');
-      await loadAllData();
       openRunDetail(res.runId);
     } catch (err: any) {
       flash('danger', err.message);
+    } finally {
+      setBusy('');
     }
   };
 
-  const openRunDetail = async (runId: string) => {
-    try {
-      const data = await apiFetch(`/runs/${runId}`);
-      setRunDetail(data);
-    } catch (err: any) {
-      flash('danger', err.message);
-    }
+  const openRunDetail = (id: string) => {
+    setRunReplay(null);
+    setRunDetail(null);
+    setRunId(id);
+    if (tab === 'runs' && id === runId) refresh();
+    setTab('runs');
   };
 
   const handleSelectRestoreRepo = async (repoId: string) => {
@@ -604,6 +663,26 @@ export default function App() {
     );
   }
 
+  const localNode = nodes.find(n => n.isLocal && !n.revokedAt);
+  const writableCount = repos.filter(r => r.canWrite).length;
+  const ready = loadedTab === tab && !loadError;
+  const blocked = sys?.paused || sys?.vault.locked;
+  const newFlow = (repoId = '') => {
+    setNotice(null);
+    if (!draft) {
+      setInitialRepoId(repoId);
+      setDraft('new');
+    }
+    setTab('flows');
+  };
+  const setupAction = !localNode ? (
+    <button className="btn" disabled={!!busy} onClick={handleEnableLocalNode}>{busy === 'node' ? '正在启用…' : '启用本机节点'}</button>
+  ) : !writableCount ? (
+    <button className="btn" onClick={() => openRepoForm('create')}>新建托管仓库</button>
+  ) : (
+    <button className="btn" onClick={() => newFlow()}>{draft ? '继续编辑备份' : '新建备份'}</button>
+  );
+
   return (
     <div className="layout">
       <aside className="sidebar">
@@ -612,27 +691,22 @@ export default function App() {
           <span>Duobei {sys?.version.version}</span>
           {sourceLink}
         </div>
-        {([
-          ['overview', '概览'],
-          ['nodes', '节点与接入'],
-          ['repos', '存储与端点'],
-          ['flows', '流程双视图'],
-          ['hooks', '脚本钩子'],
-          ['runs', '运行记录'],
-          ['restore', '快照恢复'],
-          ['engines', '扩展引擎'],
-          ['settings', '设置与告警'],
-        ] as [Tab, string][]).map(([key, label]) => (
-          <button key={key} className={`nav-btn ${tab === key ? 'active' : ''}`} onClick={() => setTab(key)}>
-            {label}
-          </button>
-        ))}
-        <div style={{ marginTop: 'auto', paddingTop: 14, borderTop: '1px solid var(--border)' }}>
+        <nav aria-label="主导航">
+          {([
+            ['overview', '概览'], ['flows', '备份流程'], ['runs', '运行记录'], ['restore', '快照恢复'],
+            ['repos', '存储仓库'], ['nodes', '节点'], ['hooks', '脚本'], ['engines', '扩展引擎'], ['settings', '设置'],
+          ] as [Tab, string][]).map(([key, label]) => (
+            <button key={key} className={`nav-btn ${tab === key ? 'active' : ''}`} aria-current={tab === key ? 'page' : undefined} onClick={() => { setTab(key); setNotice(null); }}>
+              {label}
+            </button>
+          ))}
+        </nav>
+        <div className="account">
           <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 6 }}>
             实时通道：<span className={`badge ${sseConnected ? 'ok' : 'warn'}`}>{sseConnected ? 'SSE 在线' : '重连中'}</span>
           </div>
           <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 8 }}>当前用户：{user.login}</div>
-          <button className="btn secondary" style={{ width: '100%' }} onClick={handleLogout}>退出登录</button>
+          <button className="btn secondary" onClick={handleLogout}>退出登录</button>
         </div>
       </aside>
 
@@ -672,49 +746,83 @@ export default function App() {
         )}
 
         {notice && (
-          <div className={`banner ${notice.type} space-between`}>
+          <div role={notice.type === 'danger' ? 'alert' : 'status'} className={`banner feedback ${notice.type} space-between`}>
             <span>{notice.text}</span>
             <button className="btn secondary" style={{ padding: '2px 8px' }} onClick={() => setNotice(null)}>关闭</button>
           </div>
         )}
 
-        {tab === 'overview' && (
-          <div className="card">
-            <div className="space-between">
-              <div>
-                <h2 style={{ marginBottom: 4 }}>控制台概览</h2>
-                <div style={{ color: 'var(--muted)', fontSize: 13 }}>
-                  查看节点连接、流程运行记录和存储状态。远端任务执行与后台定时派发尚未接通。
-                </div>
-              </div>
-              <button className="btn secondary" onClick={() => { loadSystem(); loadAllData(); }}>刷新状态</button>
-            </div>
-            <div className="grid-4" style={{ marginTop: 16 }}>
-              <div className="stat">
-                <div className="label">凭据库状态</div>
-                <div className="value">{sys?.vault.locked ? '已锁定' : '已解锁'}</div>
-                <div className="label">模式: {sys?.vault.mode} · Key v{sys?.vault.activeKeyVersion}</div>
-              </div>
-              <div className="stat">
-                <div className="label">已接入节点</div>
-                <div className="value">{nodes.length}</div>
-                <div className="label">在线: {nodes.filter((n) => n.online && !n.revokedAt).length}</div>
-              </div>
-              <div className="stat">
-                <div className="label">端点 / 仓库</div>
-                <div className="value">{endpoints.length} / {repos.length}</div>
-                <div className="label">只读导入: {repos.filter((r) => r.origin === 'imported').length}</div>
-              </div>
-              <div className="stat">
-                <div className="label">流程 / 运行 / 脚本</div>
-                <div className="value">{flows.length} / {runs.length} / {hooksList.length}</div>
-                <div className="label">Schema v{sys?.schemaVersion}</div>
-              </div>
-            </div>
+        {loadError && (
+          <div className="banner warn space-between" role="alert">
+            部分数据未更新：{loadError}
+            <button className="btn secondary" onClick={refresh}>重试</button>
+          </div>
+        )}
+        {loadedTab !== tab && <p role="status" className="muted">正在加载…</p>}
 
+        {tab === 'overview' && (
+          <>
+            <div className="page-title space-between">
+              <h2>备份概览</h2>
+              <button className="btn secondary" onClick={() => { refresh(); loadSystem().catch(err => flash('danger', err.message)); }}>刷新状态</button>
+            </div>
+            {ready && !flows.length && (
+              <section className="card setup space-between">
+                <div>
+                  <h3>设置第一次本机备份</h3>
+                  <div className="muted">{!localNode ? '先启用本机节点，检查备份工具和允许的目录。' : !writableCount ? '本机节点已就绪，接下来需要一个可写仓库。' : '仓库已就绪，选择源目录和备份时间即可。'}</div>
+                </div>
+                <div className="row">
+                  {setupAction}
+                  {localNode && !repos.length && <button className="btn secondary" onClick={() => openRepoForm('import')}>只读导入已有仓库</button>}
+                </div>
+              </section>
+            )}
+            <div className="grid-4 metrics">
+              <button className="stat" onClick={() => setTab('flows')}>
+                <span className="label">定时备份</span>
+                <strong>{flows.filter(f => f.enabled).length} / {flows.length} 已启用</strong>
+              </button>
+              <button className="stat" onClick={() => setTab('repos')}>
+                <span className="label">存储仓库 · {repos.length}</span>
+                <strong>{writableCount} 个可写</strong>
+              </button>
+              <button className="stat" onClick={() => setTab('nodes')}>
+                <span className="label">节点 · {nodes.length}</span>
+                <strong>{nodes.filter(n => n.online && !n.revokedAt).length} 个在线</strong>
+              </button>
+              <button className="stat" onClick={() => setTab('settings')}>
+                <span className="label">凭据库 · {sys?.vault.mode === 'manual' ? '手动' : '自动'}</span>
+                <strong>{sys?.vault.locked ? '已锁定' : '已解锁'}</strong>
+              </button>
+            </div>
+            {flows.length > 0 && (
+              <section className="card">
+                <div className="space-between">
+                  <h3>备份流程</h3>
+                  <button className="btn secondary" onClick={() => setTab('flows')}>管理流程</button>
+                </div>
+                {flows.slice(0, 4).map(f => {
+                  const last = runs.find(r => r.flowId === f.id);
+                  return (
+                    <div key={f.id} className="list-entry space-between">
+                      <div>
+                        <strong>{f.name}</strong>
+                        <div className="muted">{!f.enabled ? '调度未启用' : f.steps[0]?.dispatchError || `下次运行：${fmtTime(f.steps[0]?.nextAt)}`}</div>
+                      </div>
+                      <div className="row">
+                        {last && <button className="text-btn" onClick={() => openRunDetail(last.id)}>上次 {fmtTime(last.startedAt)} {stateBadge(last.state)}</button>}
+                        <button className="btn" disabled={blocked || !!busy} onClick={() => handleTriggerRun(f.id)}>{busy === f.id ? '启动中…' : '立即运行'}</button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </section>
+            )}
             {overviewSummary.length > 0 && (
-              <div style={{ marginTop: 18 }}>
-                <h3>各目的地最新可恢复源数据时间（按源采集时点统计，旧批补传不虚增）</h3>
+              <section className="card">
+                <h3>可恢复版本</h3>
+                <p className="muted">按源数据采集时间计算，不受补传时间影响。</p>
                 <table>
                   <thead>
                     <tr><th>目的地仓库</th><th>已验证副本</th><th>待验证副本</th><th>最新可恢复源时点</th><th>RPO 差距</th></tr>
@@ -722,7 +830,7 @@ export default function App() {
                   <tbody>
                     {overviewSummary.map((d) => (
                       <tr key={d.repoId}>
-                        <td><strong>{d.name}</strong> <code>{d.repoId}</code></td>
+                        <td><strong>{d.name}</strong></td>
                         <td><span className="badge ok">{d.verifiedReplicas}</span></td>
                         <td><span className={`badge ${d.unverifiedReplicas > 0 ? 'warn' : ''}`}>{d.unverifiedReplicas}</span></td>
                         <td>{d.latestRestorableCapturedAt ? fmtTime(d.latestRestorableCapturedAt) : '尚无可用版本'}</td>
@@ -731,17 +839,17 @@ export default function App() {
                     ))}
                   </tbody>
                 </table>
-              </div>
+              </section>
             )}
-          </div>
+          </>
         )}
 
         {tab === 'nodes' && (
           <>
             <div className="card">
               <div className="space-between" style={{ marginBottom: 14 }}>
-                <h2 style={{ margin: 0 }}>节点管理与主动 WSS 接入</h2>
-                <button className="btn" onClick={handleEnableLocalNode}>一键启用 / 刷新本机节点</button>
+                <h2>节点管理</h2>
+                <button className="btn" disabled={!!busy} onClick={handleEnableLocalNode}>{localNode ? '刷新本机节点' : '启用本机节点'}</button>
               </div>
               <form onSubmit={handleCreateEnrollment} className="row" style={{ marginBottom: 12 }}>
                 <input
@@ -799,7 +907,176 @@ export default function App() {
         {tab === 'repos' && (
           <>
             <div className="card">
-              <h2>存储端点（S3/R2、rest-server、Rclone/OneDrive、WebDAV/OpenList）</h2>
+              <div className="space-between" style={{ marginBottom: 14 }}>
+                <h2>存储仓库</h2>
+                {repoAction === 'none' && (
+                  <div className="row">
+                    <button className="btn secondary" onClick={() => openRepoForm('import')}>只读导入</button>
+                    <button className="btn" onClick={() => openRepoForm('create')}>新建托管仓库</button>
+                  </div>
+                )}
+              </div>
+
+              {repoAction !== 'none' && (
+                <form onSubmit={handleSubmitRepo} className="card" style={{ background: 'var(--surface-2)' }}>
+                  <h3>{repoAction === 'import' ? '导入已有仓库（零写入探测）' : '新建空白托管仓库'}</h3>
+                  <fieldset disabled={repoBusy}>
+                    <p className="muted">{repoAction === 'import' ? '读取已有 Restic 仓库，不创建或修改快照。' : '请使用空目录，并将仓库密码单独保管。'}</p>
+                    {localNode?.capabilities?.allowedRepos?.length ? <p className="muted">允许的仓库目录：{localNode.capabilities.allowedRepos.join('、')}</p> : null}
+                    <div className="grid-2">
+                      <label>
+                        仓库名称
+                        <input value={repoName} onChange={(e) => setRepoName(e.target.value)} required />
+                      </label>
+                      <label>
+                        仓库本地路径
+                        <input value={repoLocator} onChange={(e) => setRepoLocator(e.target.value)} required />
+                      </label>
+                    </div>
+                    <label>仓库密码
+                      <input type="password" value={repoPassword} onChange={(e) => setRepoPassword(e.target.value)} required />
+                    </label>
+                    <div className="row">
+                      <button className="btn" type="submit">{repoBusy ? '处理中…' : repoAction === 'import' ? '验证并只读导入' : '初始化新仓库'}</button>
+                      <button className="btn secondary" type="button" onClick={() => openRepoForm('none')}>取消</button>
+                    </div>
+                  </fieldset>
+                </form>
+              )}
+
+              {ready && !repos.length && repoAction === 'none' && <p className="muted">还没有仓库。备份到新目录请选择新建，已有数据请选择只读导入。</p>}
+              {repos.map(r => (
+                <section className="list-entry" key={r.id}>
+                  <div className="space-between">
+                    <div>
+                      <div className="row">
+                        <strong>{r.name}</strong>
+                        <span className="badge">{r.origin === 'imported' ? '外部导入' : '托管'}</span>
+                        <span className={`badge ${r.canWrite ? 'ok' : 'warn'}`}>{r.canWrite ? '可写' : '只读'}</span>
+                        {r.canMaintain && <span className="badge warn">维护已开启</span>}
+                      </div>
+                      <code>{r.locator}</code>
+                    </div>
+                    <div className="row">
+                      {r.canWrite && <button className="btn secondary" onClick={() => newFlow(r.id)}>{draft ? '继续编辑备份' : '新建备份'}</button>}
+                      <button className="btn" disabled={snapshotBusy} aria-expanded={selectedRepoId === r.id} onClick={() => selectedRepoId === r.id ? setSelectedRepoId('') : loadRepoSnapshots(r.id)}>
+                        {selectedRepoId === r.id ? '收起快照' : '查看快照'}
+                      </button>
+                    </div>
+                  </div>
+                  <details>
+                    <summary>权限与维护</summary>
+                    <div className="row">
+                      <code>{r.id}</code>
+                      <button className="btn secondary" style={{ padding: '3px 8px', fontSize: 12 }} onClick={() => toggleGrant(r, 'canWrite')}>写入: {r.canWrite ? '开' : '关'}</button>
+                      <button className="btn secondary" style={{ padding: '3px 8px', fontSize: 12 }} onClick={() => toggleGrant(r, 'canMaintain')}>维护: {r.canMaintain ? '开' : '关'}</button>
+                      <button
+                        className="btn secondary"
+                        onClick={async () => {
+                          const adminPassword = window.prompt('导出加密恢复包需再次验证管理员密码：');
+                          if (!adminPassword) return;
+                          const kitPassphrase = window.prompt('请输入独立恢复包加密口令（至少 8 位，请与恢复包分开保管）：');
+                          if (!kitPassphrase) return;
+                          try {
+                            const res = await apiFetch(`/repositories/${r.id}/kits`, {
+                              method: 'POST',
+                              body: { adminPassword, kitPassphrase },
+                            });
+                            setKitResult(res);
+                            flash('ok', '独立口令加密 Recovery Kit 已生成（限时单次下载）');
+                          } catch (err: any) {
+                            flash('danger', err.message);
+                          }
+                        }}
+                      >
+                        导出恢复包
+                      </button>
+                      <button
+                        className="btn secondary"
+                        onClick={async () => {
+                          try {
+                            const res = await apiFetch('/maintenance/previews', {
+                              method: 'POST',
+                              body: { repoId: r.id, includeImported: false, requireVerifiedRemote: 0 },
+                            });
+                            setMaintPreview(res);
+                            flash('ok', '维护预览已生成，执行前需再次验证管理员密码');
+                          } catch (err: any) {
+                            flash('danger', err.message);
+                          }
+                        }}
+                      >
+                        维护预览
+                      </button>
+                      <button className="btn danger" onClick={() => detachRepo(r)}>解绑</button>
+                    </div>
+                  </details>
+                  {selectedRepoId === r.id && (
+                    <div className="inset">
+                      <div className="space-between">
+                        <strong>快照历史</strong>
+                        <button className="btn secondary" disabled={snapshotBusy} onClick={() => loadRepoSnapshots(r.id, true)}>刷新快照</button>
+                      </div>
+                      {snapshotBusy ? <p role="status">正在读取快照…</p> : snapshots.length === 0 ? <p className="muted">暂无快照</p> : (
+                        <table>
+                          <thead><tr><th>完整快照 ID</th><th>采集时间</th><th>完整性</th><th>状态</th></tr></thead>
+                          <tbody>
+                            {snapshots.map((s) => (
+                              <tr key={s.id}>
+                                <td><code>{s.locator}</code></td>
+                                <td>{fmtTime(s.capturedAt)}</td>
+                                <td><span className={`badge ${s.complete ? 'ok' : 'danger'}`}>{s.complete ? '完整' : '不完整'}</span></td>
+                                <td>{stateBadge(s.state)}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
+                  )}
+                </section>
+              ))}
+
+              {kitResult && (
+                <div className="banner ok" style={{ marginTop: 12 }}>
+                  <strong>Recovery Kit 就绪 ({kitResult.id})</strong>（有效期至 {fmtTime(kitResult.expiresAt)}，仅允许下载一次）：{' '}
+                  <a href={kitResult.downloadUrl} style={{ color: '#fff', textDecoration: 'underline' }}>点击立即下载 .duobei-kit.enc</a>
+                </div>
+              )}
+
+              {maintPreview && (
+                <div className="card" style={{ background: 'var(--surface-2)', marginTop: 12 }}>
+                  <div className="space-between">
+                    <strong>手动维护预览 ({maintPreview.planId}) · 摘要 <code>{maintPreview.digest.slice(0, 12)}</code></strong>
+                    <button
+                      className="btn danger"
+                      onClick={async () => {
+                        const adminPassword = window.prompt('执行手动 forget 需再次验证管理员密码：');
+                        if (!adminPassword) return;
+                        try {
+                          const res = await apiFetch('/maintenance/executions', {
+                            method: 'POST',
+                            body: { planId: maintPreview.planId, digest: maintPreview.digest, adminPassword, runPrune: false },
+                          });
+                          setMaintPreview(null);
+                          refresh();
+                          flash('ok', `手动维护执行完成：${res.forgetResult?.forgetMessage}`);
+                        } catch (err: any) {
+                          flash('danger', err.message);
+                        }
+                      }}
+                    >
+                      二次认证并执行手动 Forget
+                    </button>
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 8 }}>
+                    预计移除：{maintPreview.payload.willForget.length} 个精确快照 · 受保护跳过：{maintPreview.payload.protected.length} 个（外部导入、未关闭窗口或缺少远端验证副本均受保护）
+                  </div>
+                </div>
+              )}
+            </div>
+            <details className="card">
+              <summary>存储端点 · {endpoints.length}</summary>
               <form onSubmit={handleCreateEndpoint} className="row" style={{ marginBottom: 14 }}>
                 <input style={{ maxWidth: 180, marginBottom: 0 }} placeholder="端点名称" value={epName} onChange={(e) => setEpName(e.target.value)} required />
                 <select style={{ maxWidth: 180, marginBottom: 0 }} value={epKind} onChange={(e) => setEpKind(e.target.value as any)}>
@@ -838,213 +1115,29 @@ export default function App() {
                   ))}
                 </tbody>
               </table>
-
-              {kitResult && (
-                <div className="banner ok" style={{ marginTop: 12 }}>
-                  <strong>Recovery Kit 就绪 ({kitResult.id})</strong>（有效期至 {fmtTime(kitResult.expiresAt)}，仅允许下载一次）：{' '}
-                  <a href={kitResult.downloadUrl} style={{ color: '#fff', textDecoration: 'underline' }}>点击立即下载 .duobei-kit.enc</a>
-                </div>
-              )}
-
-              {maintPreview && (
-                <div className="card" style={{ background: 'var(--surface-2)', marginTop: 12 }}>
-                  <div className="space-between">
-                    <strong>手动维护预览 ({maintPreview.planId}) · 摘要 <code>{maintPreview.digest.slice(0, 12)}</code></strong>
-                    <button
-                      className="btn danger"
-                      onClick={async () => {
-                        const adminPassword = window.prompt('执行手动 forget 需再次验证管理员密码：');
-                        if (!adminPassword) return;
-                        try {
-                          const res = await apiFetch('/maintenance/executions', {
-                            method: 'POST',
-                            body: { planId: maintPreview.planId, digest: maintPreview.digest, adminPassword, runPrune: false },
-                          });
-                          setMaintPreview(null);
-                          await loadAllData();
-                          flash('ok', `手动维护执行完成：${res.forgetResult?.forgetMessage}`);
-                        } catch (err: any) {
-                          flash('danger', err.message);
-                        }
-                      }}
-                    >
-                      二次认证并执行手动 Forget
-                    </button>
-                  </div>
-                  <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 8 }}>
-                    预计移除：{maintPreview.payload.willForget.length} 个精确快照 · 受保护跳过：{maintPreview.payload.protected.length} 个（外部导入、未关闭窗口或缺少远端验证副本均受保护）
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <div className="card">
-              <div className="space-between" style={{ marginBottom: 14 }}>
-                <h2 style={{ margin: 0 }}>Restic 仓库（只读导入 / 新建分离）</h2>
-                <div className="row">
-                  <button className="btn secondary" onClick={() => setRepoAction('import')}>导入已有仓库（只读）</button>
-                  <button className="btn" onClick={() => setRepoAction('create')}>新建托管仓库</button>
-                </div>
-              </div>
-
-              {repoAction !== 'none' && (
-                <form onSubmit={handleSubmitRepo} className="card" style={{ background: 'var(--surface-2)' }}>
-                  <h3>{repoAction === 'import' ? '导入已有仓库（零写入探测）' : '新建空白托管仓库'}</h3>
-                  <div className="grid-2">
-                    <div>
-                      <label>仓库名称</label>
-                      <input value={repoName} onChange={(e) => setRepoName(e.target.value)} required />
-                    </div>
-                    <div>
-                      <label>仓库本地路径</label>
-                      <input value={repoLocator} onChange={(e) => setRepoLocator(e.target.value)} required />
-                    </div>
-                  </div>
-                  <label>仓库密码</label>
-                  <input type="password" value={repoPassword} onChange={(e) => setRepoPassword(e.target.value)} required />
-                  <div className="row">
-                    <button className="btn" type="submit">{repoAction === 'import' ? '验证并只读导入' : '初始化新仓库'}</button>
-                    <button className="btn secondary" type="button" onClick={() => setRepoAction('none')}>取消</button>
-                  </div>
-                </form>
-              )}
-
-              <table>
-                <thead>
-                  <tr><th>仓库名称 / ID</th><th>路径</th><th>来源</th><th>权限边界</th><th>操作</th></tr>
-                </thead>
-                <tbody>
-                  {repos.map((r) => (
-                    <tr key={r.id}>
-                      <td><strong>{r.name}</strong><div><code>{r.id}</code></div></td>
-                      <td><code>{r.locator}</code></td>
-                      <td><span className={`badge ${r.origin === 'imported' ? 'warn' : 'ok'}`}>{r.origin === 'imported' ? '外部导入' : '托管'}</span></td>
-                      <td>
-                        <div className="row">
-                          <span className="badge ok">只读: 开</span>
-                          <button className="btn secondary" style={{ padding: '3px 8px', fontSize: 12 }} onClick={() => toggleGrant(r, 'canWrite')}>写入: {r.canWrite ? '开' : '关'}</button>
-                          <button className="btn secondary" style={{ padding: '3px 8px', fontSize: 12 }} onClick={() => toggleGrant(r, 'canMaintain')}>维护: {r.canMaintain ? '开' : '关'}</button>
-                        </div>
-                      </td>
-                      <td>
-                        <div className="row">
-                          <button className="btn secondary" onClick={() => loadRepoSnapshots(r.id, false)}>快照</button>
-                          <button className="btn secondary" onClick={() => loadRepoSnapshots(r.id, true)}>刷新</button>
-                          <button
-                            className="btn secondary"
-                            onClick={async () => {
-                              const adminPassword = window.prompt('导出加密恢复包需再次验证管理员密码：');
-                              if (!adminPassword) return;
-                              const kitPassphrase = window.prompt('请输入独立恢复包加密口令（至少 8 位，请与恢复包分开保管）：');
-                              if (!kitPassphrase) return;
-                              try {
-                                const res = await apiFetch(`/repositories/${r.id}/kits`, {
-                                  method: 'POST',
-                                  body: { adminPassword, kitPassphrase },
-                                });
-                                setKitResult(res);
-                                flash('ok', '独立口令加密 Recovery Kit 已生成（限时单次下载）');
-                              } catch (err: any) {
-                                flash('danger', err.message);
-                              }
-                            }}
-                          >
-                            导出恢复包
-                          </button>
-                          <button
-                            className="btn secondary"
-                            onClick={async () => {
-                              try {
-                                const res = await apiFetch('/maintenance/previews', {
-                                  method: 'POST',
-                                  body: { repoId: r.id, includeImported: false, requireVerifiedRemote: 0 },
-                                });
-                                setMaintPreview(res);
-                                flash('ok', `维护预览已生成 (${res.planId})，v0.1 自动清理关闭，仅支持二次确认手动执行`);
-                              } catch (err: any) {
-                                flash('danger', err.message);
-                              }
-                            }}
-                          >
-                            维护预览
-                          </button>
-                          <button className="btn danger" onClick={() => detachRepo(r)}>解绑</button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-
-              {kitResult && (
-                <div className="banner ok" style={{ marginTop: 12 }}>
-                  <strong>Recovery Kit 就绪 ({kitResult.id})</strong>（有效期至 {fmtTime(kitResult.expiresAt)}，仅允许下载一次）：{' '}
-                  <a href={kitResult.downloadUrl} style={{ color: '#fff', textDecoration: 'underline' }}>点击立即下载 .duobei-kit.enc</a>
-                </div>
-              )}
-
-              {maintPreview && (
-                <div className="card" style={{ background: 'var(--surface-2)', marginTop: 12 }}>
-                  <div className="space-between">
-                    <strong>手动维护预览 ({maintPreview.planId}) · 摘要 <code>{maintPreview.digest.slice(0, 12)}</code></strong>
-                    <button
-                      className="btn danger"
-                      onClick={async () => {
-                        const adminPassword = window.prompt('执行手动 forget 需再次验证管理员密码：');
-                        if (!adminPassword) return;
-                        try {
-                          const res = await apiFetch('/maintenance/executions', {
-                            method: 'POST',
-                            body: { planId: maintPreview.planId, digest: maintPreview.digest, adminPassword, runPrune: false },
-                          });
-                          setMaintPreview(null);
-                          await loadAllData();
-                          flash('ok', `手动维护执行完成：${res.forgetResult?.forgetMessage}`);
-                        } catch (err: any) {
-                          flash('danger', err.message);
-                        }
-                      }}
-                    >
-                      二次认证并执行手动 Forget
-                    </button>
-                  </div>
-                  <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 8 }}>
-                    预计移除：{maintPreview.payload.willForget.length} 个精确快照 · 受保护跳过：{maintPreview.payload.protected.length} 个（外部导入、未关闭窗口或缺少远端验证副本均受保护）
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {selectedRepoId && (
-              <div className="card">
-                <h3>快照历史（<code>{selectedRepoId}</code>）</h3>
-                <table>
-                  <thead><tr><th>完整快照 ID</th><th>采集时间</th><th>完整性</th><th>状态</th></tr></thead>
-                  <tbody>
-                    {snapshots.map((s) => (
-                      <tr key={s.id}>
-                        <td><code>{s.locator}</code></td>
-                        <td>{fmtTime(s.capturedAt)}</td>
-                        <td><span className={`badge ${s.complete ? 'ok' : 'danger'}`}>{s.complete ? '完整' : '不完整'}</span></td>
-                        <td>{stateBadge(s.state)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+            </details>
           </>
         )}
 
-        {tab === 'flows' && (
-          <FlowDualEditor
-            nodes={nodes}
-            repos={repos}
-            flows={flows}
-            onSaved={loadAllData}
-            onTriggerRun={handleTriggerRun}
-            onFlash={flash}
-          />
+        {(tab === 'flows' || draft) && (
+          <div hidden={tab !== 'flows'}>
+            <FlowDualEditor
+              key={draft === 'new' ? 'new' : draft?.id || 'list'}
+              draft={draft}
+              initialRepoId={initialRepoId}
+              nodes={nodes}
+              repos={repos}
+              flows={flows}
+              ready={ready}
+              blocked={!!blocked}
+              running={busy}
+              onNew={() => newFlow()}
+              onEdit={setDraft}
+              onSaved={refresh}
+              onTriggerRun={handleTriggerRun}
+              onFlash={flash}
+            />
+          </div>
         )}
 
         {tab === 'hooks' && (
@@ -1102,32 +1195,22 @@ export default function App() {
           <div className="card">
             <div className="space-between" style={{ marginBottom: 12 }}>
               <h2 style={{ margin: 0 }}>运行记录与脱敏日志</h2>
-              <button className="btn secondary" onClick={loadAllData}>刷新列表</button>
+              <button className="btn secondary" onClick={refresh}>刷新记录</button>
             </div>
-            <table>
-              <thead><tr><th>运行 ID</th><th>流程 / 版本</th><th>状态</th><th>开始时间</th><th>操作</th></tr></thead>
-              <tbody>
-                {runs.map((rn) => (
-                  <tr key={rn.id}>
-                    <td><code>{rn.id}</code></td>
-                    <td>{rn.flowName} <span className="badge">rev {rn.flowRev}</span>
-                      {rn.triggerKey.startsWith('schedule:') && <span className="badge">定时采集</span>}
-                    </td>
-                    <td>{stateBadge(rn.state)}</td>
-                    <td>{fmtTime(rn.startedAt)}</td>
-                    <td>
-                      <button className="btn secondary" onClick={() => openRunDetail(rn.id)}>详情与日志</button>{' '}
-                      <button className="btn secondary" onClick={async () => {
-                        try {
-                          const rp = await apiFetch<any>(`/runs/${rn.id}/replay`);
-                          setRunReplay(rp);
-                        } catch (e: any) { flash('danger', e.message); }
-                      }}>只读回放</button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            {runId && (
+              <section className="inset">
+                <div className="space-between">
+                  <strong>{runDetail?.flowName || '运行详情'} · <code>{runId}</code> {runDetail && stateBadge(runDetail.run.state)}</strong>
+                  <div className="row">
+                    <button className="btn secondary" onClick={refresh}>刷新日志</button>
+                    <button className="btn secondary" onClick={() => setRunId('')}>关闭</button>
+                  </div>
+                </div>
+                <div className="log-box" style={{ marginTop: 10 }}>
+                  {runError || (!runDetail ? '正在读取…' : !runDetail.logs?.length ? '暂无日志' : runDetail.logs.map((l: any) => `[#${l.seq}][${l.level}] ${l.message}`).join('\n'))}
+                </div>
+              </section>
+            )}
             {runReplay && (
               <div className="card" style={{ background: 'var(--surface-2)', marginTop: 16 }}>
                 <div className="space-between">
@@ -1145,18 +1228,32 @@ export default function App() {
                 </pre>
               </div>
             )}
-            {runDetail && (
-              <div className="card" style={{ background: 'var(--surface-2)', marginTop: 16 }}>
-                <div className="space-between">
-                  <h3 style={{ margin: 0 }}>运行详情：{runDetail.run.id} ({runDetail.flowName})</h3>
-                  <button className="btn secondary" onClick={() => openRunDetail(runDetail.run.id)}>刷新日志</button>
-                </div>
-                <div className="log-box" style={{ marginTop: 10 }}>
-                  {(runDetail.logs || []).length === 0
-                    ? '暂无日志输出...'
-                    : runDetail.logs.map((l: any) => `[#${l.seq}][${l.level}] ${l.message}`).join('\n')}
-                </div>
-              </div>
+            {ready && !runs.length ? <p className="muted">暂无运行记录。发布流程后可手动运行或启用定时备份。</p> : (
+              <table>
+                <thead><tr><th>运行 ID</th><th>流程 / 版本</th><th>状态</th><th>开始时间</th><th>操作</th></tr></thead>
+                <tbody>
+                  {runs.map((rn) => (
+                    <tr key={rn.id}>
+                      <td><code>{rn.id}</code></td>
+                      <td>{rn.flowName} <span className="badge">rev {rn.flowRev}</span>
+                        {rn.triggerKey.startsWith('schedule:') && <span className="badge">定时采集</span>}
+                      </td>
+                      <td>{stateBadge(rn.state)}</td>
+                      <td>{fmtTime(rn.startedAt)}</td>
+                      <td>
+                        <button className="btn secondary" onClick={() => openRunDetail(rn.id)}>详情与日志</button>{' '}
+                        <button className="btn secondary" onClick={async () => {
+                          try {
+                            const rp = await apiFetch<any>(`/runs/${rn.id}/replay`);
+                            setRunId('');
+                            setRunReplay(rp);
+                          } catch (e: any) { flash('danger', e.message); }
+                        }}>只读回放</button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             )}
           </div>
         )}
@@ -1164,7 +1261,7 @@ export default function App() {
         {tab === 'restore' && (
           <>
             <div className="card">
-              <h2>快照恢复与在线文件树单文件下载</h2>
+              <h2>快照恢复</h2>
               <form onSubmit={handleStartRestore}>
                 <label>选择源仓库</label>
                 <select value={restoreRepoId} onChange={(e) => handleSelectRestoreRepo(e.target.value)} required>
@@ -1195,12 +1292,12 @@ export default function App() {
                     disabled={!restoreReplicaId}
                     onClick={() => loadReplicaTree(restoreReplicaId, '/', 0)}
                   >
-                    懒加载浏览文件树
+                    浏览文件
                   </button>
                 </div>
                 <label>整份恢复目标空目录路径</label>
                 <input value={restoreTargetDir} onChange={(e) => setRestoreTargetDir(e.target.value)} required placeholder="/var/lib/duobei/restores/site-v1" />
-                <button className="btn" type="submit">执行空目录完整恢复</button>
+                <button className="btn" type="submit">恢复到空目录</button>
               </form>
               {restoreJob && (
                 <div className="card" style={{ background: 'var(--surface-2)', marginTop: 14 }}>
@@ -1229,7 +1326,7 @@ export default function App() {
                         <td>
                           {en.type === 'file' ? (
                             <button className="btn secondary" style={{ padding: '3px 8px', fontSize: 12 }} onClick={() => downloadSingleFile(restoreReplicaId, en.path)}>
-                              流式下载
+                              下载
                             </button>
                           ) : (
                             <button className="btn secondary" style={{ padding: '3px 8px', fontSize: 12 }} onClick={() => loadReplicaTree(restoreReplicaId, en.path, 0)}>
@@ -1249,7 +1346,7 @@ export default function App() {
         {tab === 'engines' && (
           <>
             <div className="card">
-              <h2>增量归档链与清理依赖保护 (P5.01 / 5.02)</h2>
+              <h2>增量归档链与清理依赖保护</h2>
               {duplicityProbe && (
                 <div className="banner ok" style={{ marginBottom: 12 }}>
                   <strong>增量引擎探测：</strong> {duplicityProbe.note} {duplicityProbe.version ? `(${duplicityProbe.version})` : ''}
@@ -1276,7 +1373,7 @@ export default function App() {
             </div>
 
             <div className="card">
-              <h2>数据库导出 / 隔离验证模板兼容矩阵 (P5.03)</h2>
+              <h2>数据库导出 / 隔离验证模板兼容矩阵</h2>
               <table>
                 <thead><tr><th>引擎</th><th>兼容版本</th><th>导出工具</th><th>导入验证工具</th><th>一致性参数</th></tr></thead>
                 <tbody>
@@ -1294,7 +1391,7 @@ export default function App() {
             </div>
 
             <div className="card">
-              <h2>原文件复制 / 镜像预览 (Rclone / Rsync · P5.04)</h2>
+              <h2>原文件复制 / 镜像预览 (Rclone / Rsync)</h2>
               <p style={{ fontSize: 12, color: 'var(--muted)' }}>
                 默认复制不删除目标文件；镜像模式执行前必须生成并核验差异删除预览摘要；已注册快照仓库路径严格禁止作为裸文件同步目录。
               </p>
@@ -1331,7 +1428,7 @@ export default function App() {
                       try {
                         await apiFetch(`/sync-jobs/${syncPreview.jobId}/execute`, { method: 'POST', body: { confirmedDigest: syncPreview.digest } });
                         setSyncPreview(null);
-                        await loadAllData();
+                        refresh();
                         flash('ok', '原文件同步已按确认预览执行完成');
                       } catch (e: any) { flash('danger', e.message); }
                     }}>按预览摘要执行</button>
@@ -1340,9 +1437,9 @@ export default function App() {
               )}
             </div>
 
-            <div className="grid-2" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: 16 }}>
+            <div className="grid-2">
               <div className="card">
-                <h2>受限无 Agent SSH 采集源 (P5.06)</h2>
+                <h2>受限无 Agent SSH 采集源</h2>
                 <p style={{ fontSize: 12, color: 'var(--muted)' }}>
                   固定主机公钥 SHA-256 指纹与允许源目录，仅执行固定只读采集模板，主机身份变化立即暂停，禁止扩展为任意远程脚本。
                 </p>
@@ -1366,7 +1463,7 @@ export default function App() {
               </div>
 
               <div className="card">
-                <h2>无秘密多级流程模板 (P5.05)</h2>
+                <h2>无秘密多级流程模板</h2>
                 <p style={{ fontSize: 12, color: 'var(--muted)' }}>
                   模板自动剥离全部凭据与秘密字段，支持三跳级联、源机直传与局部重试不重复上游。
                 </p>
@@ -1382,7 +1479,7 @@ export default function App() {
               </div>
             </div>
             <div className="card">
-              <h2>跨平台桌面 Agent 差异矩阵与可选加密中继 (P6.01–6.04)</h2>
+              <h2>跨平台桌面 Agent 差异矩阵与可选加密中继</h2>
               <table>
                 <thead><tr><th>平台</th><th>服务管理</th><th>长路径 / 中文</th><th>休眠唤醒对账</th><th>不支持项说明</th></tr></thead>
                 <tbody>
@@ -1439,7 +1536,7 @@ export default function App() {
                 <button className="btn secondary" onClick={async () => {
                   try {
                     const res = await apiFetch('/self-backups', { method: 'POST' });
-                    await loadAllData();
+                    refresh();
                     flash('ok', `面板 SQLite 一致性自备已导出：${res.id} (SHA-256 ${res.sha256.slice(0, 12)})`);
                   } catch (e: any) { flash('danger', e.message); }
                 }}>导出面板一致性自备</button>
@@ -1470,7 +1567,7 @@ export default function App() {
                 try {
                   await apiFetch('/notifications', { method: 'POST', body: { name: webhookName, targetUrl: webhookUrl } });
                   setWebhookUrl('');
-                  await loadAllData();
+                  refresh();
                   flash('ok', 'Webhook 通知目标已添加');
                 } catch (err: any) { flash('danger', err.message); }
               }}>
@@ -1529,44 +1626,6 @@ export default function App() {
                   ))}
                 </tbody>
               </table>
-
-              {kitResult && (
-                <div className="banner ok" style={{ marginTop: 12 }}>
-                  <strong>Recovery Kit 就绪 ({kitResult.id})</strong>（有效期至 {fmtTime(kitResult.expiresAt)}，仅允许下载一次）：{' '}
-                  <a href={kitResult.downloadUrl} style={{ color: '#fff', textDecoration: 'underline' }}>点击立即下载 .duobei-kit.enc</a>
-                </div>
-              )}
-
-              {maintPreview && (
-                <div className="card" style={{ background: 'var(--surface-2)', marginTop: 12 }}>
-                  <div className="space-between">
-                    <strong>手动维护预览 ({maintPreview.planId}) · 摘要 <code>{maintPreview.digest.slice(0, 12)}</code></strong>
-                    <button
-                      className="btn danger"
-                      onClick={async () => {
-                        const adminPassword = window.prompt('执行手动 forget 需再次验证管理员密码：');
-                        if (!adminPassword) return;
-                        try {
-                          const res = await apiFetch('/maintenance/executions', {
-                            method: 'POST',
-                            body: { planId: maintPreview.planId, digest: maintPreview.digest, adminPassword, runPrune: false },
-                          });
-                          setMaintPreview(null);
-                          await loadAllData();
-                          flash('ok', `手动维护执行完成：${res.forgetResult?.forgetMessage}`);
-                        } catch (err: any) {
-                          flash('danger', err.message);
-                        }
-                      }}
-                    >
-                      二次认证并执行手动 Forget
-                    </button>
-                  </div>
-                  <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 8 }}>
-                    预计移除：{maintPreview.payload.willForget.length} 个精确快照 · 受保护跳过：{maintPreview.payload.protected.length} 个（外部导入、未关闭窗口或缺少远端验证副本均受保护）
-                  </div>
-                </div>
-              )}
             </div>
           </>
         )}

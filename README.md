@@ -128,6 +128,14 @@ go test ./...
 
 首次初始化请从服务端数据目录读取 `setup.token`。升级前请查看[发布前整改记录](docs/audit-progress.md)，核对路径、数据库格式、卷助手镜像与同步策略的变化。请勿将对其他用户可写的临时目录作为允许根。
 
+### 第一次本机备份
+
+1. 在「概览」按提示启用本机节点，然后新建托管仓库，使用允许范围内的空目录。已有 Restic 仓库请选「只读导入」，不要重新初始化。
+2. 在可写仓库旁点「新建备份」，填写实际源目录，核对时区和频率，点「发布流程」。发布会自动校验，但不会自动开始备份。
+3. 点「立即运行」查看日志。确认结果后，在「备份流程」中单独点「启用调度」。建议再从「快照恢复」恢复到独立空目录验证数据。
+
+日常可从概览直接运行备份或点击上次运行结果查看日志。详见[控制台操作](docs/06-console.md)和[定时采集限制](docs/03-scheduler.md#local-clock)。
+
 ## 部署模板索引
 
 - Linux：从源码构建目录或解压后的发布包根目录执行 `bash deploy/install.sh check`，确认文件后执行 `sudo bash deploy/install.sh install`。检查 `/etc/duobei/server.env` 后自行启用 `duobei-server`。主密钥默认在 `/etc/duobei/keys/master.key`，控制面本地节点使用 `/var/lib/duobei/local-agent`；独立 `duobei-agent` 使用 `/var/lib/duobei/agent`。旧安装须先停服并备份，核对旧密钥、节点身份归属和 `/etc/systemd/system` 中的旧单元再迁移。Nginx 模板适用 1.25.1+，请先替换域名和证书路径。

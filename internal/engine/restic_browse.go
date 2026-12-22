@@ -143,6 +143,9 @@ func (r *ResticEngine) StreamSnapshotFile(ctx context.Context, repoPath, passwor
 	runCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 
+	if err := r.CheckRemote(repoPath); err != nil {
+		return err
+	}
 	cmd := exec.CommandContext(runCtx, r.bin(), args...)
 	setupProcessGroup(cmd)
 	cmd.Env = resticEnv(repoPath, password, cacheDir)
@@ -164,6 +167,9 @@ func (r *ResticEngine) StreamSnapshotFile(ctx context.Context, repoPath, passwor
 	waitErr := cmd.Wait()
 	close(done)
 	if waitErr != nil {
+		if IsRclone(repoPath) {
+			return errors.New("网盘文件下载失败")
+		}
 		_, msg := classifyResticError(-1, stderr.Bytes(), nil, password)
 		return errors.New(msg)
 	}

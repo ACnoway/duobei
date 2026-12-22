@@ -605,8 +605,17 @@ code {
   .run-tools input[type=search] { max-width: none; }
 }
 
+.repo-dialog { width: min(610px, calc(100% - 24px)); }
+.repo-dialog .agent-platforms button { min-width: 0; }
+.repo-dialog .agent-method { grid-template-columns: 1fr 1fr; }
+.repo-dialog .repo-preview { display: grid; gap: 5px; margin: 0 0 14px; padding: 12px; font-size: 13px; }
+.repo-preview code { white-space: pre-wrap; }
+.repo-dialog .agent-footer { margin-top: 10px; }
+.repo-dialog .agent-verify { margin: 0 0 12px; }
+.repo-dialog select { text-overflow: ellipsis; }
+.repo-dialog select, .repo-dialog input { min-width: 0; }
 .agent-dialog { width: min(680px, calc(100% - 24px)); }
-.agent-dialog, .run-dialog {
+.agent-dialog, .run-dialog, .repo-dialog {
   max-height: 90dvh;
   padding: clamp(16px, 3vw, 24px);
   background: var(--surface);
@@ -617,7 +626,7 @@ code {
   overflow-wrap: anywhere;
   overscroll-behavior: contain;
 }
-.agent-dialog::backdrop, .run-dialog::backdrop { background: rgb(3 8 20 / 76%); }
+.agent-dialog::backdrop, .run-dialog::backdrop, .repo-dialog::backdrop { background: rgb(3 8 20 / 76%); }
 .agent-dialog h2:focus { outline: none; }
 .agent-dialog h3 { margin: 0 0 6px; }
 .agent-dialog a:not(.btn) { color: #93c5fd; font-size: 13px; }

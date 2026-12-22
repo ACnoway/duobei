@@ -1,0 +1,104 @@
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright-core';
+import { preview } from 'vite';
+
+const executablePath = process.env.BROWSER_PATH || (process.platform === 'linux' ? '/usr/bin/chromium' : '');
+const browser = await chromium.launch(executablePath ? { executablePath } : { channel: process.platform === 'win32' ? 'msedge' : 'chromium' });
+let server;
+try {
+  server = await preview({ preview: { host: '127.0.0.1', port: 0 } });
+  const page = await browser.newPage();
+  page.setDefaultTimeout(6000);
+  const button = name => page.getByRole('button', { name, exact: true });
+  const dialog = page.getByRole('dialog');
+  const field = name => dialog.getByLabel(name, { exact: true });
+  const cloud = dialog.getByRole('button', { name: /远端网盘/ });
+  const errors = [], writes = [], repos = [];
+  page.on('pageerror', err => errors.push(err.message));
+  let roots = [], reject = true;
+  await page.route('**/api/v1/**', route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname.slice('/api/v1'.length);
+    const reply = (json, status = 200) => route.fulfill({ json, status });
+    if (path === '/system') return reply({ initialized: true, version: {}, vault: { locked: false } });
+    if (path === '/auth/me') return reply({ user: { login: 'test' }, csrfToken: 'test' });
+    if (path === '/events') return route.fulfill({ status: 204 });
+    if (path === '/nodes') return reply({ items: [
+      { id: 'n', name: '本机', isLocal: true, capabilities: { allowedRepos: ['/old'] } },
+      { id: 'remote', name: '独立设备', capabilities: { allowedRepos: ['/remote'] } },
+    ] });
+    if (path === '/repository-locations') return reply({ localRoots: ['/mnt/a', '/mnt/b'], rcloneRoots: roots, rcloneAvailable: true });
+    if (req.method() === 'POST') {
+      const { name, locator } = req.postDataJSON();
+      writes.push([path, locator, req.headers()['x-csrf-token'], !!req.headers()['idempotency-key']]);
+      if (reject) { reject = false; return reply({ message: '目标目录非空' }, 409); }
+      const importing = path.endsWith('/imports');
+      const repository = { name, locator, id: 'r' + repos.length, canWrite: !importing, origin: importing ? 'imported' : 'managed' };
+      repos.unshift(repository);
+      return reply(importing ? { repository, importedSnapshots: 3 } : repository, 201);
+    }
+    if (path === '/repositories') return reply({ items: repos });
+    return reply({ items: [] });
+  });
+  await page.goto(server.resolvedUrls.local[0]);
+  await button('添加仓库').click();
+  await cloud.click();
+  await dialog.getByText(/还没有授权/).waitFor();
+  assert.equal(await button('创建仓库').count(), 0);
+  await dialog.getByRole('button', { name: /设备硬盘/ }).click();
+  const disk = dialog.getByLabel('硬盘目录');
+  assert.deepEqual(await disk.locator('option').allTextContents(), ['/mnt/a', '/mnt/b']);
+  await disk.selectOption('/mnt/b');
+  await field('仓库名称').fill('移动硬盘');
+  await field('仓库子目录').fill('../outside');
+  assert.ok(await button('创建仓库').isDisabled());
+  await field('仓库子目录').fill('sites/blog');
+  await dialog.getByText('/mnt/b/sites/blog', { exact: true }).waitFor();
+  await field('仓库密码（至少 8 位）').fill('fixture-only');
+  await field('确认仓库密码').fill('different');
+  await button('创建仓库').click();
+  await dialog.getByText(/不一致/).waitFor();
+  assert.equal(writes.length, 0);
+  await field('确认仓库密码').fill('fixture-only');
+  await button('创建仓库').click();
+  await dialog.getByText('目标目录非空').waitFor();
+  await button('导入已有仓库').click();
+  assert.equal(await field('原仓库密码').inputValue(), '');
+  await field('原仓库密码').fill('old');
+  await button('只读导入').click();
+  await page.getByText('移动硬盘', { exact: true }).waitFor();
+  await page.getByText('只读', { exact: true }).waitFor();
+
+  roots = ['drive:backups', 'other:bucket/backups'];
+  await page.setViewportSize({ width: 360, height: 740 });
+  await button('添加仓库').click();
+  await cloud.click();
+  await dialog.getByLabel('已授权网盘').selectOption(roots[1]);
+  await field('仓库名称').fill('异地');
+  await field('仓库子目录').fill('sub/path');
+  assert.ok(await button('创建仓库').isDisabled());
+  await field('仓库子目录').fill('网站');
+  await field('仓库密码（至少 8 位）').fill('fixture-only');
+  await field('确认仓库密码').fill('fixture-only');
+  assert.ok(await dialog.evaluate(d => d.scrollWidth <= d.clientWidth));
+  await button('创建仓库').click();
+  await page.getByText('网盘 · other', { exact: true }).waitFor();
+  await button('添加仓库').click();
+  await cloud.click();
+  await dialog.getByLabel('已授权网盘').selectOption(roots[1]);
+  await field('仓库子目录').fill('网站');
+  await dialog.getByText(/该位置已添加/).waitFor();
+  await page.keyboard.press('Escape');
+  await button('新建备份').click();
+  assert.equal(await page.getByLabel('保存到哪个仓库').inputValue(), 'r1');
+  assert.deepEqual(writes, [
+    ['/repositories', '/mnt/b/sites/blog', 'test', true],
+    ['/repositories/imports', '/mnt/b/sites/blog', 'test', true],
+    ['/repositories', 'rclone:other:bucket/backups/网站', 'test', true],
+  ]);
+  assert.deepEqual(errors, []);
+  console.log('Repositories: disk selection, read-only import, cloud setup, guards, mobile and flow handoff passed');
+} finally {
+  await browser.close();
+  await server?.close();
+}

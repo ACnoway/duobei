@@ -31,6 +31,8 @@ tar -xzf "$work/kit.tar.gz" -C "$work/kit"
 `kit/` 中的 `endpoint.json` 描述端点，`repo_credentials.json` 含仓库凭据，`batches_index.json` 记录快照和分卷索引，`manifest_verify_pubkeys.json` 保存验签公钥，`README_RECOVERY.md` 提供参考步骤。先检查仓库位置和快照身份，不要把文件内容作为 shell 脚本执行。**解密后的 tar.gz 和展开文件都含明文凭据**，仅在隔离环境中保留，恢复完成后按组织策略清理。
 
 ## 场景一：仅剩在线 Restic 仓库（例如 C / R2）
+
+如果 `resticRepository` 是 `rclone:drive:backups/site` 这样的网盘位置，先在恢复机安装 Rclone，并用单独保管的配置或重新授权恢复同名连接，确认它仍指向原来的网盘和目录。恢复包不含服务账户的 Rclone 配置、OAuth 令牌或网盘密码。不要为找不到的仓库执行 `restic init`。
 1. 按上节解密并展开，核对 `batches_index.json` 中的快照 ID 与捕获时间。
 2. 校验仓库并按明确快照 ID（禁止盲目使用 `latest`）恢复至空目录：
 

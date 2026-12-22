@@ -104,7 +104,8 @@ type RestoreResult struct {
 }
 
 type ResticEngine struct {
-	Binary string
+	Binary      string
+	RcloneRoots []string
 }
 
 func NewResticEngine() *ResticEngine {
@@ -120,12 +121,14 @@ func (r *ResticEngine) bin() string {
 
 // ProbeReadOnly inspects an existing Restic repository without ever writing or creating lock files.
 func (r *ResticEngine) ProbeReadOnly(ctx context.Context, repoPath, password, cacheDir string) (*ResticConfig, error) {
-	info, err := os.Stat(repoPath)
-	if err != nil {
-		return nil, fmt.Errorf("repository path inaccessible: %w", err)
-	}
-	if !info.IsDir() {
-		return nil, errors.New("repository path is not a directory")
+	if !IsRclone(repoPath) {
+		info, err := os.Stat(repoPath)
+		if err != nil {
+			return nil, fmt.Errorf("repository path inaccessible: %w", err)
+		}
+		if !info.IsDir() {
+			return nil, errors.New("repository path is not a directory")
+		}
 	}
 	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
 		return nil, fmt.Errorf("prepare external cache dir: %w", err)
@@ -149,11 +152,20 @@ func (r *ResticEngine) ProbeReadOnly(ctx context.Context, repoPath, password, ca
 
 // InitManaged initializes a brand-new Restic repository after verifying target directory is empty.
 func (r *ResticEngine) InitManaged(ctx context.Context, repoPath, password, cacheDir string) (*ResticConfig, error) {
-	if err := agent.CheckEmptyDir(repoPath); err != nil {
-		return nil, fmt.Errorf("new repository target must be empty: %w", err)
-	}
-	if err := os.MkdirAll(repoPath, 0o750); err != nil {
-		return nil, err
+	if IsRclone(repoPath) {
+		if err := r.CheckRemote(repoPath); err != nil {
+			return nil, err
+		}
+		if err := checkRemoteEmpty(ctx, repoPath); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := agent.CheckEmptyDir(repoPath); err != nil {
+			return nil, fmt.Errorf("new repository target must be empty: %w", err)
+		}
+		if err := os.MkdirAll(repoPath, 0o750); err != nil {
+			return nil, err
+		}
 	}
 	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
 		return nil, err
@@ -195,6 +207,9 @@ func (r *ResticEngine) ListSnapshots(ctx context.Context, repoPath, password, ca
 
 // Backup runs restic backup with argument arrays, optional SQLite online export staging, and strict exit-code handling.
 func (r *ResticEngine) Backup(ctx context.Context, spec BackupSpec, emit func(Progress)) (*BackupResult, error) {
+	if err := r.CheckRemote(spec.RepoPath); err != nil {
+		return nil, err
+	}
 	if len(spec.Paths) == 0 {
 		return nil, errors.New("at least one backup source path is required")
 	}
@@ -301,6 +316,11 @@ func (r *ResticEngine) Backup(ctx context.Context, spec BackupSpec, emit func(Pr
 	errReadDone := make(chan struct{})
 	go func() {
 		defer close(errReadDone)
+		if IsRclone(spec.RepoPath) {
+			// A provider error may contain a signed URL or account details.
+			_, _ = io.Copy(io.Discard, stderrPipe)
+			return
+		}
 		scanner := bufio.NewScanner(io.LimitReader(stderrPipe, 1<<20))
 		scanner.Buffer(make([]byte, 4096), 64*1024)
 		for scanner.Scan() {
@@ -358,6 +378,9 @@ func (r *ResticEngine) Backup(ctx context.Context, spec BackupSpec, emit func(Pr
 				totalBytes = int64(v)
 			}
 		case "error":
+			if IsRclone(spec.RepoPath) {
+				continue
+			}
 			if errObj, ok := msg["error"].(map[string]any); ok {
 				if m, ok := errObj["message"].(string); ok {
 					lastErrorLine = Redact(m, []string{spec.Password})
@@ -508,6 +531,9 @@ func (r *ResticEngine) runCaptured(ctx context.Context, repoPath, password strin
 
 	cmd := exec.CommandContext(runCtx, r.bin(), args...)
 	setupProcessGroup(cmd)
+	if err := r.CheckRemote(repoPath); err != nil {
+		return nil, nil, -1, err
+	}
 	cmd.Env = resticEnv(repoPath, password, "")
 
 	var stdout, stderr bytes.Buffer
@@ -536,6 +562,13 @@ func (r *ResticEngine) runCaptured(ctx context.Context, repoPath, password strin
 		} else {
 			code = -1
 		}
+	}
+	if err != nil && IsRclone(repoPath) {
+		class, msg := classifyResticError(code, stderr.Bytes(), stdout.Bytes(), password)
+		if class == "tool_error" {
+			msg = "网盘访问失败，请核对 Rclone 授权、路径和仓库密码"
+		}
+		return nil, []byte(msg), code, err
 	}
 	return stdout.Bytes(), stderr.Bytes(), code, err
 }
@@ -590,8 +623,11 @@ func classifyResticError(exitCode int, stderr, stdout []byte, password string) (
 	}
 }
 
-// PhysicalKey computes a normalized physical identifier for a local repository path.
+// PhysicalKey computes a normalized physical identifier for a repository locator.
 func PhysicalKey(endpointID, locator string) (string, error) {
+	if IsRclone(locator) {
+		return locator, nil
+	}
 	canon, err := agent.CanonicalPath(locator)
 	if err != nil {
 		return "", err

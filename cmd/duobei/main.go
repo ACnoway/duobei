@@ -30,6 +30,7 @@ func main() {
 		workDir := fs.String("work-dir", cli.EnvOr("DUOBEI_WORK_DIR", ""), "Working/cache/staging directory")
 		sources := fs.String("allowed-sources", cli.EnvOr("DUOBEI_ALLOWED_SOURCES", "/srv,/var/www,/data"), "Comma-separated allowed source roots")
 		repos := fs.String("allowed-repos", cli.EnvOr("DUOBEI_ALLOWED_REPOS", "/var/lib/duobei/repos,/srv/backups"), "Comma-separated allowed repository roots")
+		cloud := fs.String("rclone-roots", cli.EnvOr("DUOBEI_RCLONE_ROOTS", ""), "Comma-separated Rclone roots (remote:folder) for cloud repositories")
 		restores := fs.String("allowed-restores", cli.EnvOr("DUOBEI_ALLOWED_RESTORES", "/var/lib/duobei/restores"), "Comma-separated allowed restore target roots")
 		enableDocker := fs.Bool("enable-docker", cli.EnvBool("DUOBEI_ENABLE_DOCKER"), "Allow Docker container stop/start in maintenance window")
 		enableScripts := fs.Bool("enable-scripts", cli.EnvBool("DUOBEI_ENABLE_SCRIPTS"), "Explicitly enable custom scripts on local node (default off)")
@@ -44,6 +45,7 @@ func main() {
 			WorkDir:         *workDir,
 			AllowedSources:  cli.SplitCSV(*sources),
 			AllowedRepos:    cli.SplitCSV(*repos),
+			RcloneRoots:     cli.SplitCSV(*cloud),
 			AllowedRestores: cli.SplitCSV(*restores),
 			EnableDocker:    *enableDocker,
 			EnableScripts:   *enableScripts,

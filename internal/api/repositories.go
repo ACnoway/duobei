@@ -76,9 +76,9 @@ func (s *Server) handleImportRepository(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, r, http.StatusUnprocessableEntity, "MISSING_LOCATOR", "仓库路径不能为空", "locator", "", false)
 		return
 	}
-	canonPath, err := agent.ValidateAllowedPath(req.Locator, s.agentCfg.AllowedRepos)
+	canonPath, err := s.repositoryLocator(req.Locator)
 	if err != nil {
-		writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "仓库路径不在本机允许的目录里："+err.Error(), "locator", "", false)
+		writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "仓库位置未获授权，请选择允许的硬盘目录或网盘子目录", "locator", "", false)
 		return
 	}
 	epID, secretRef, password, ok := s.resolveRepoAccess(w, r, req)
@@ -211,12 +211,12 @@ func (s *Server) handleCreateRepository(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, r, http.StatusUnprocessableEntity, "MISSING_LOCATOR", "仓库路径不能为空", "locator", "", false)
 		return
 	}
-	canonPath, err := agent.ValidateAllowedPath(req.Locator, s.agentCfg.AllowedRepos)
+	canonPath, err := s.repositoryLocator(req.Locator)
 	if err != nil {
-		writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "仓库路径不在允许的目录里："+err.Error(), "locator", "", false)
+		writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "仓库位置未获授权，请选择允许的硬盘目录或网盘子目录", "locator", "", false)
 		return
 	}
-	if err := agent.CheckEmptyDir(canonPath); err != nil {
+	if !engine.IsRclone(canonPath) && agent.CheckEmptyDir(canonPath) != nil {
 		writeErr(w, r, http.StatusConflict, "TARGET_NOT_EMPTY", "新建仓库请选空目录；想接入已有仓库请点「导入已有仓库」", "locator", "", false)
 		return
 	}
@@ -233,6 +233,10 @@ func (s *Server) handleCreateRepository(w http.ResponseWriter, r *http.Request) 
 	repoID := store.NewID("rep")
 	cacheDir := filepath.Join(s.agentCfg.WorkDir, "cache", repoID)
 	cfg, err := s.restic.InitManaged(r.Context(), canonPath, password, cacheDir)
+	if errors.Is(err, agent.ErrTargetNotEmpty) {
+		writeErr(w, r, http.StatusConflict, "TARGET_NOT_EMPTY", "新建仓库请选空目录；接入已有仓库请改用只读导入", "locator", "", false)
+		return
+	}
 	if err != nil {
 		writeErr(w, r, http.StatusUnprocessableEntity, "REPO_INIT_FAILED", err.Error(), "locator", "", false)
 		return
@@ -414,6 +418,10 @@ func (s *Server) handlePatchRepoGrants(w http.ResponseWriter, r *http.Request) {
 	newMaint := repo.CanMaintain
 	if req.CanMaintain != nil {
 		newMaint = *req.CanMaintain
+	}
+	if newMaint && engine.IsRclone(repo.Locator) {
+		writeErr(w, r, http.StatusUnprocessableEntity, "REMOTE_MAINTENANCE_UNAVAILABLE", "暂不支持清理网盘仓库", "canMaintain", "", false)
+		return
 	}
 	writeInt := 0
 	if newWrite {

@@ -31,6 +31,7 @@ type ServerConfig struct {
 	AgentStateDir   string
 	AllowedSources  []string
 	AllowedRepos    []string
+	RcloneRoots     []string
 	AllowedRestores []string
 	WorkDir         string
 	EnableDocker    bool
@@ -39,6 +40,9 @@ type ServerConfig struct {
 }
 
 func RunServer(ctx context.Context, cfg ServerConfig) error {
+	if err := engine.ValidateRcloneRoots(cfg.RcloneRoots); err != nil {
+		return err
+	}
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = "127.0.0.1:8090"
 	}
@@ -98,7 +102,11 @@ func RunServer(ctx context.Context, cfg ServerConfig) error {
 		ProtectedPaths:  []string{cfg.DataDir, cfg.KeyFile, cfg.KeyFile + ".next", cfg.KeyFile + ".retiring"},
 	}
 
+	if config := os.Getenv("RCLONE_CONFIG"); len(cfg.RcloneRoots) > 0 && config != "" {
+		agentCfg.ProtectedPaths = append(agentCfg.ProtectedPaths, config)
+	}
 	resticEng := engine.NewResticEngine()
+	resticEng.RcloneRoots = cfg.RcloneRoots
 	runner := scheduler.NewRunner(db, v, resticEng, agentCfg)
 	webFS, err := web.DistFS()
 	if err != nil {

@@ -667,7 +667,15 @@ func (r *Runner) StartRestoreJob(ctx context.Context, actorID string, req Restor
 	if err != nil {
 		return nil, fmt.Errorf("restore target path denied: %w", err)
 	}
-	if err := agent.CheckNoOverlap([]string{canonTarget}, []string{repoLocator, r.agentCfg.StateDir}); err != nil {
+	protected := []string{r.agentCfg.StateDir}
+	if engine.IsRclone(repoLocator) {
+		if err := r.restic.CheckRemote(repoLocator); err != nil {
+			return nil, err
+		}
+	} else {
+		protected = append(protected, repoLocator)
+	}
+	if err := agent.CheckNoOverlap([]string{canonTarget}, protected); err != nil {
 		return nil, fmt.Errorf("restore target overlaps protected path: %w", err)
 	}
 	if err := agent.CheckEmptyDir(canonTarget); err != nil {

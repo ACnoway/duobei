@@ -15,6 +15,10 @@ services:
       # Explicit container-visible path whitelists
       DUOBEI_ALLOWED_SOURCES: "/mnt/sources"
       DUOBEI_ALLOWED_REPOS: "/var/lib/duobei/repos"
+      # Optional: mount a dedicated rclone config directory below, then enable
+      # existing storage roots (comma-separated remote:folder, not URLs).
+      # RCLONE_CONFIG: "/etc/duobei/rclone/rclone.conf"
+      # DUOBEI_RCLONE_ROOTS: "drive:backups,r2:bucket/backups"
       DUOBEI_ALLOWED_RESTORES: "/var/lib/duobei/restores"
       # Docker maintenance stop/start is disabled unless docker.sock is explicitly mounted
       DUOBEI_ENABLE_DOCKER: "false"
@@ -24,6 +28,8 @@ services:
       - duobei_server_data:/var/lib/duobei/server
       - duobei_agent_data:/var/lib/duobei/agent
       - duobei_repos:/var/lib/duobei/repos
+      # Keep this directory private; OAuth refresh may require write access by UID 10001.
+      # - /srv/duobei-rclone:/etc/duobei/rclone
       - duobei_restores:/var/lib/duobei/restores
       # Explicitly mount host source directories read-only when only reading files:
       # - /srv/my-site:/mnt/sources/my-site:ro

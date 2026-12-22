@@ -10,7 +10,8 @@
     "test:restore": "node tests/restore.mjs",
     "test:hooks": "node tests/task-hooks.mjs",
     "test:devices": "node tests/devices.mjs",
-    "test:runs": "node tests/runs.mjs"
+    "test:runs": "node tests/runs.mjs",
+    "test:repos": "node tests/repositories.mjs"
   },
   "dependencies": {
     "@xyflow/react": "^12.3.5",

@@ -202,6 +202,9 @@ func (r *ResticEngine) runDualCaptured(ctx context.Context, dstRepo, dstPass, sr
 
 	cmd := exec.CommandContext(runCtx, r.bin(), args...)
 	setupProcessGroup(cmd)
+	if IsRclone(srcRepo) || IsRclone(dstRepo) {
+		return nil, nil, -1, errors.New("暂不支持网盘跨仓复制")
+	}
 	env := resticEnv(dstRepo, dstPass, "")
 	env = append(env, "RESTIC_FROM_REPOSITORY="+srcRepo, "RESTIC_FROM_PASSWORD="+srcPass)
 	cmd.Env = env

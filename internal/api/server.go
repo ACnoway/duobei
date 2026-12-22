@@ -144,6 +144,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/v1/endpoints", s.requireAuth(false, http.HandlerFunc(s.handleListEndpoints)))
 
 	// Repositories
+	s.mux.Handle("GET /api/v1/repository-locations", s.requireAuth(false, http.HandlerFunc(s.handleRepositoryLocations)))
 	s.mux.Handle("POST /api/v1/repositories/imports", s.requireAuth(true, http.HandlerFunc(s.handleImportRepository)))
 	s.mux.Handle("POST /api/v1/repositories", s.requireAuth(true, http.HandlerFunc(s.handleCreateRepository)))
 	s.mux.Handle("GET /api/v1/repositories", s.requireAuth(false, http.HandlerFunc(s.handleListRepositories)))

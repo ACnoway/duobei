@@ -96,6 +96,10 @@ export function hookPhaseLabel(phase: string): string {
   }
 }
 
+export function storageLabel(locator: string) {
+  return locator?.startsWith('rclone:') ? `网盘 · ${locator.slice(7).split(':')[0]}` : '设备硬盘';
+}
+
 export function endpointKindLabel(kind: string): string {
   switch (kind) {
     case 'rest_server': return 'rest-server';

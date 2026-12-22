@@ -26,6 +26,17 @@ import (
 )
 
 func TestP1EndToEndBackupAndReadOnlyImport(t *testing.T) {
+	testRepositoryRoundTrip(t, false)
+}
+
+func TestRcloneRepositoryRoundTrip(t *testing.T) {
+	if _, err := exec.LookPath("rclone"); err != nil {
+		t.Skip("rclone not installed")
+	}
+	testRepositoryRoundTrip(t, true)
+}
+
+func testRepositoryRoundTrip(t *testing.T, cloud bool) {
 	if _, err := exec.LookPath("restic"); err != nil {
 		t.Skip("restic not installed in this environment")
 	}
@@ -88,6 +99,20 @@ func TestP1EndToEndBackupAndReadOnlyImport(t *testing.T) {
 		AllowedRestores: []string{restoreRoot},
 	}
 	resticEng := engine.NewResticEngine()
+	managedRepoPath := filepath.Join(repoRoot, "managed-repo")
+	legacyLocator := legacyRepo
+	if cloud {
+		// A private alias exercises Restic's real Rclone subprocess, without a cloud account.
+		config := filepath.Join(root, "rclone.conf")
+		if err := os.WriteFile(config, []byte("[duobeifixture]\ntype = alias\nremote = "+root+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("RCLONE_CONFIG", config)
+		resticEng.RcloneRoots = []string{"duobeifixture:repos"}
+		agentCfg.AllowedRepos = nil
+		legacyLocator = "rclone:duobeifixture:repos/legacy-repo"
+		managedRepoPath = "rclone:duobeifixture:repos/managed-repo"
+	}
 	runner := scheduler.NewRunner(db, v, resticEng, agentCfg)
 	srv := api.NewServer(db, authSvc, v, resticEng, runner, agentCfg, nil)
 
@@ -156,11 +181,28 @@ func TestP1EndToEndBackupAndReadOnlyImport(t *testing.T) {
 		t.Fatalf("expected idempotent node ID, got %s vs %s", node1.ID, node2.ID)
 	}
 
+	if cloud {
+		locations := doReq("GET", "/api/v1/repository-locations", nil, nil)
+		if locations.Code != 200 || !bytes.Contains(locations.Body.Bytes(), []byte(`"duobeifixture:repos"`)) {
+			t.Fatalf("missing configured remote: %s", locations.Body)
+		}
+		missing := doReq("POST", "/api/v1/repositories/imports", map[string]string{"locator": managedRepoPath, "password": "fixture-only"}, nil)
+		if _, err := os.Stat(filepath.Join(repoRoot, "managed-repo")); missing.Code != 422 || !os.IsNotExist(err) {
+			t.Fatalf("missing repository import must not create a directory: %d, %v", missing.Code, err)
+		}
+		for target, want := range map[string]int{legacyLocator: 409, "rclone:other:repos/new": 403, "rclone:duobeifixture:repos/../other": 403} {
+			resp := doReq("POST", "/api/v1/repositories", map[string]string{"locator": target, "password": "fixture-only"}, nil)
+			if resp.Code != want {
+				t.Fatalf("%s: want %d, got %d: %s", target, want, resp.Code, resp.Body)
+			}
+		}
+	}
+
 	// 3. Import legacy repo strictly read-only
 	importLegacy := func() *httptest.ResponseRecorder {
 		return doReq("POST", "/api/v1/repositories/imports", map[string]any{
 			"name":     "Legacy Repo",
-			"locator":  legacyRepo,
+			"locator":  legacyLocator,
 			"password": "legacy-pass-123",
 		}, map[string]string{"Idempotency-Key": "imp-1"})
 	}
@@ -237,7 +279,6 @@ func TestP1EndToEndBackupAndReadOnlyImport(t *testing.T) {
 	})
 
 	// 4. Create managed repo
-	managedRepoPath := filepath.Join(repoRoot, "managed-repo")
 	rrNew := doReq("POST", "/api/v1/repositories", map[string]any{
 		"name":     "Managed Repo",
 		"locator":  managedRepoPath,
@@ -373,6 +414,37 @@ func TestP1EndToEndBackupAndReadOnlyImport(t *testing.T) {
 	})
 	if !foundDB || !foundCN {
 		t.Fatalf("restored artifacts missing: foundDB=%v foundCN=%v", foundDB, foundCN)
+	}
+
+	if cloud {
+		if resp := doReq("PATCH", "/api/v1/repositories/"+managedRepo.ID+"/grants", map[string]bool{"canMaintain": true}, nil); resp.Code != 422 {
+			t.Fatalf("unexpected remote maintenance grant: %d", resp.Code)
+		}
+		entries := doReq("GET", "/api/v1/replicas/"+snapList.Items[0].ID+"/entries", nil, nil)
+		var listing engine.EntriesPage
+		if entries.Code != 200 || json.Unmarshal(entries.Body.Bytes(), &listing) != nil {
+			t.Fatalf("browse remote snapshot: %d %s", entries.Code, entries.Body)
+		}
+		var filePath string
+		for _, item := range listing.Items {
+			if item.Name == "说明.txt" {
+				filePath = item.Path
+			}
+		}
+		download := func() *httptest.ResponseRecorder {
+			return doReq("POST", "/api/v1/downloads", map[string]string{"replicaId": snapList.Items[0].ID, "filePath": filePath}, nil)
+		}
+		if resp := download(); resp.Code != 200 || resp.Body.String() != "中文备份测试\n" {
+			t.Fatalf("remote file mismatch: %d %s", resp.Code, resp.Body)
+		}
+		resticEng.RcloneRoots = nil
+		if resp := download(); resp.Code != 403 {
+			t.Fatalf("download after removing authorization: %d", resp.Code)
+		}
+		if resp := doReq("POST", "/api/v1/repositories/"+managedRepo.ID+"/snapshots/refresh", nil, nil); resp.Code != 403 {
+			t.Fatalf("removed remote still available: %d", resp.Code)
+		}
+		return
 	}
 
 	t.Run("PinnedTaskScripts", func(t *testing.T) {

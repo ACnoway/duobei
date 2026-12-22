@@ -15,6 +15,7 @@ import {
 import AgentInstall from './AgentInstall';
 import RecoveryOverview, { Destination } from './RecoveryOverview';
 import RunHistory, { RunSelection } from './RunHistory';
+import RepositoryDialog from './RepositoryDialog';
 import SnapshotList from './SnapshotList';
 import RestorePage, { RestoreSource } from './RestorePage';
 import FlowDualEditor from './FlowDualEditor';
@@ -31,6 +32,7 @@ import {
   recommendedModeLabel,
   serviceManagerLabel,
   StateBadge,
+  storageLabel,
   syncModeLabel,
   unsupportedItemLabel,
   vaultModeLabel,
@@ -88,14 +90,11 @@ export default function App() {
 
   // Endpoint creation
   const [epName, setEpName] = useState('');
-  const [epKind, setEpKind] = useState<'rest_server' | 's3' | 'rclone' | 'webdav'>('rest_server');
+  const [epKind, setEpKind] = useState<'rest_server' | 's3' | 'webdav'>('rest_server');
   const [epUrl, setEpUrl] = useState('');
 
   // Repo forms & snapshot viewer
-  const [repoAction, setRepoAction] = useState<'none' | 'import' | 'create'>('none');
-  const [repoName, setRepoName] = useState('');
-  const [repoLocator, setRepoLocator] = useState('');
-  const [repoPassword, setRepoPassword] = useState('');
+  const [addingRepo, setAddingRepo] = useState(false);
   const [selectedRepoId, setSelectedRepoId] = useState('');
 
   // Hook form
@@ -143,7 +142,6 @@ export default function App() {
   const [initialRepoId, setInitialRepoId] = useState('');
   const [draft, setDraft] = useState<FlowItem | 'new' | null>(null);
   const [busy, setBusy] = useState('');
-  const [repoBusy, setRepoBusy] = useState(false);
   const [selection, setSelection] = useState<RunSelection>();
 
   // Only load data needed by the active page.
@@ -168,7 +166,7 @@ export default function App() {
     if (tab === 'overview' || tab === 'flows') list('/flows', setFlows);
     if (tab === 'overview' || tab === 'runs') list('/runs', setRuns);
     if (tab === 'overview') load<{ destinations: Destination[] }>('/overview/summary', data => setOverviewSummary(data.destinations ?? []));
-    if (tab === 'repos') list('/endpoints', setEndpoints);
+    if (tab === 'engines') list<EndpointItem>('/endpoints', items => setEndpoints(items.filter(ep => ep.kind !== 'node_local')));
     if (tab === 'hooks' || tab === 'flows') list('/hooks', setHooksList);
     if (tab === 'settings') {
       list('/audit?limit=30', setAudit);
@@ -365,33 +363,9 @@ export default function App() {
     }
   };
 
-  const openRepoForm = (action: typeof repoAction) => {
-    setRepoAction(action);
-    setRepoPassword('');
-    setRepoName('');
-    setRepoLocator('');
+  const openRepoForm = () => {
+    setAddingRepo(true);
     setTab('repos');
-  };
-
-  const handleSubmitRepo = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setNotice(null);
-    setRepoBusy(true);
-    try {
-      const endpoint = repoAction === 'import' ? '/repositories/imports' : '/repositories';
-      await apiFetch(endpoint, {
-        method: 'POST',
-        idempotencyKey: newIdempotencyKey(),
-        body: { name: repoName, locator: repoLocator, password: repoPassword },
-      });
-      openRepoForm('none');
-      refresh();
-      flash('ok', repoAction === 'import' ? '已按只读方式导入，不会改动原有文件' : '新仓库已创建');
-    } catch (err: any) {
-      flash('danger', err.message);
-    } finally {
-      setRepoBusy(false);
-    }
   };
 
   const openRestore = (repoId: string, replicaId?: string) => {
@@ -414,7 +388,7 @@ export default function App() {
   };
 
   const detachRepo = async (repo: RepoItem) => {
-    if (!window.confirm(`确定将「${repo.name}」从面板中移除吗？硬盘上的仓库文件和备份数据不会被删除。`)) return;
+    if (!window.confirm(`确定将「${repo.name}」从面板中移除吗？存储位置的仓库文件和备份数据不会被删除。`)) return;
     try {
       await apiFetch(`/repositories/${repo.id}/detach`, { method: 'POST' });
       if (selectedRepoId === repo.id) setSelectedRepoId('');
@@ -613,7 +587,7 @@ export default function App() {
   const setupAction = !localNode ? (
     <button className="btn" disabled={!!busy} onClick={handleEnableLocalNode}>{busy === 'node' ? '正在启用…' : '启用本机'}</button>
   ) : !writableCount ? (
-    <button className="btn" onClick={() => openRepoForm('create')}>新建仓库</button>
+    <button className="btn" disabled={!!sys?.vault.locked} onClick={openRepoForm}>添加仓库</button>
   ) : (
     <button className="btn" onClick={() => newFlow()}>{draft ? '继续编辑备份' : '新建备份'}</button>
   );
@@ -721,13 +695,12 @@ export default function App() {
                     <h3>三步开始第一次本机备份</h3>
                     <div className="muted mt-8">
                       {setupStep === 1 && '先启用本机，自动检查备份工具和允许读写的目录。'}
-                      {setupStep === 2 && '本机已就绪，接下来新建一个空仓库，或只读导入已有的 Restic 仓库。'}
+                      {setupStep === 2 && '本机已就绪，选择设备硬盘或远端网盘来存放备份。'}
                       {setupStep === 3 && '仓库已就绪，挑好要备份的目录和时间就行。'}
                     </div>
                   </div>
                   <div className="row">
                     {setupAction}
-                    {localNode && !repos.length && <button className="btn secondary" onClick={() => openRepoForm('import')}>导入已有仓库</button>}
                   </div>
                 </div>
                 <div className="steps-bar">
@@ -858,53 +831,15 @@ export default function App() {
               <div className="space-between section-head">
                 <div>
                   <h2>存储仓库</h2>
-                  <p className="page-subtitle">存放备份快照的地方。已有 Restic 仓库建议用只读导入，避免误改数据。</p>
+                  <p className="page-subtitle">选择设备硬盘或远端网盘。每个仓库使用独立的目录和加密密码。</p>
                 </div>
-                {repoAction === 'none' && (
-                  <div className="row">
-                    <button className="btn secondary" onClick={() => openRepoForm('import')}>导入已有仓库</button>
-                    <button className="btn" onClick={() => openRepoForm('create')}>新建仓库</button>
-                  </div>
-                )}
+                {localNode ? <button className="btn" disabled={!!sys?.vault.locked} onClick={openRepoForm}>添加仓库</button>
+                  : ready && <button className="btn" disabled={!!busy} onClick={handleEnableLocalNode}>启用本机</button>}
               </div>
-
-              {repoAction !== 'none' && (
-                <form onSubmit={handleSubmitRepo} className="inset-card mb-12">
-                  <h3>{repoAction === 'import' ? '导入已有仓库（只读）' : '新建仓库'}</h3>
-                  <fieldset disabled={repoBusy}>
-                    <p className="hint">
-                      {repoAction === 'import'
-                        ? '只读取已有 Restic 仓库的信息，不会新建、修改或删除里面的文件。'
-                        : '请填写一个空目录。仓库密码丢失后数据无法恢复，记得另外妥善保存。'}
-                    </p>
-                    {localNode?.capabilities?.allowedRepos?.length ? (
-                      <p className="hint">允许的仓库目录：{localNode.capabilities.allowedRepos.join('、')}</p>
-                    ) : null}
-                    <div className="grid-2">
-                      <label>
-                        仓库名称
-                        <input value={repoName} onChange={(e) => setRepoName(e.target.value)} placeholder="比如：本机备份盘" required />
-                      </label>
-                      <label>
-                        仓库目录路径
-                        <input value={repoLocator} onChange={(e) => setRepoLocator(e.target.value)} placeholder="比如：/var/lib/duobei/repos/main" required />
-                      </label>
-                    </div>
-                    <label>
-                      仓库密码
-                      <input type="password" value={repoPassword} onChange={(e) => setRepoPassword(e.target.value)} required />
-                    </label>
-                    <div className="row">
-                      <button className="btn" type="submit">{repoBusy ? '处理中…' : repoAction === 'import' ? '检查并导入' : '创建仓库'}</button>
-                      <button className="btn secondary" type="button" onClick={() => openRepoForm('none')}>取消</button>
-                    </div>
-                  </fieldset>
-                </form>
-              )}
-
-              {ready && !repos.length && repoAction === 'none' && (
-                <div className="empty-state">还没有仓库。想备份到新目录就点「新建仓库」，已有数据就点「导入已有仓库」。</div>
-              )}
+              {ready && !localNode && <p className="hint">请先启用面板本机，由它读写硬盘和已授权网盘。</p>}
+              {addingRepo && localNode && <RepositoryDialog local={localNode} repos={repos} onClose={() => setAddingRepo(false)}
+                onSaved={message => { setAddingRepo(false); refresh(); flash('ok', message); }} />}
+              {ready && !repos.length && localNode && <div className="empty-state">还没有仓库。点「添加仓库」选择存储位置，新建或只读导入已有备份。</div>}
 
               {repos.map(r => (
                 <section className="list-entry" key={r.id}>
@@ -912,11 +847,12 @@ export default function App() {
                     <div>
                       <div className="row">
                         <strong>{r.name}</strong>
+                        <span className="badge">{storageLabel(r.locator)}</span>
                         <span className="badge">{r.origin === 'imported' ? '外部导入' : '新建'}</span>
                         <span className={`badge ${r.canWrite ? 'ok' : 'warn'}`}>{r.canWrite ? '可写' : '只读'}</span>
                         {r.canMaintain && <span className="badge warn">允许清理</span>}
                       </div>
-                      <code>{r.locator}</code>
+                      <code>{r.locator?.replace(/^rclone:/, '')}</code>
                     </div>
                     <div className="row">
                       {r.canWrite && <button className="btn secondary" onClick={() => newFlow(r.id)}>{draft ? '继续编辑' : '新建备份'}</button>}
@@ -929,7 +865,7 @@ export default function App() {
                     <summary>权限与更多操作</summary>
                     <div className="row">
                       <button className="btn secondary sm" onClick={() => toggleGrant(r, 'canWrite')}>允许写入：{r.canWrite ? '开' : '关'}</button>
-                      <button className="btn secondary sm" onClick={() => toggleGrant(r, 'canMaintain')}>允许清理：{r.canMaintain ? '开' : '关'}</button>
+                      {!r.locator?.startsWith('rclone:') && <button className="btn secondary sm" onClick={() => toggleGrant(r, 'canMaintain')}>允许清理：{r.canMaintain ? '开' : '关'}</button>}
                       <button
                         className="btn secondary sm"
                         onClick={() => {
@@ -940,7 +876,7 @@ export default function App() {
                       >
                         导出恢复包
                       </button>
-                      <button
+                      {!r.locator?.startsWith('rclone:') && <button
                         className="btn secondary sm"
                         onClick={async () => {
                           try {
@@ -957,7 +893,7 @@ export default function App() {
                         }}
                       >
                         预览可清理快照
-                      </button>
+                      </button>}
                       <button className="btn danger sm" onClick={() => detachRepo(r)}>移除绑定</button>
                       <span className="mono-id">编号：{r.id}</span>
                     </div>
@@ -1019,53 +955,6 @@ export default function App() {
               )}
             </div>
 
-            <details className="card">
-              <summary>远程存储地址（{endpoints.length}）</summary>
-              <form onSubmit={handleCreateEndpoint} className="row mb-12">
-                <input className="compact w-180" placeholder="起个名字" value={epName} onChange={(e) => setEpName(e.target.value)} required />
-                <select className="compact w-220" value={epKind} onChange={(e) => setEpKind(e.target.value as any)}>
-                  <option value="rest_server">rest-server（备份机）</option>
-                  <option value="s3">S3 / Cloudflare R2</option>
-                  <option value="rclone">Rclone（OneDrive 等）</option>
-                  <option value="webdav">WebDAV / OpenList</option>
-                </select>
-                <input className="compact w-320" placeholder="地址，如 https://backup.example.com:8443" value={epUrl} onChange={(e) => setEpUrl(e.target.value)} required />
-                <button className="btn secondary" type="submit">添加地址</button>
-              </form>
-              {endpoints.length === 0 ? (
-                <div className="empty-state">还没有添加远程存储地址。</div>
-              ) : (
-                <div className="table-wrap">
-                  <table>
-                    <thead>
-                      <tr><th>名称</th><th>类型</th><th>地址</th><th>连接状态</th><th>操作</th></tr>
-                    </thead>
-                    <tbody>
-                      {endpoints.map((ep) => (
-                        <tr key={ep.id}>
-                          <td><strong>{ep.name || ep.id}</strong><div className="mono-id">{ep.id}</div></td>
-                          <td><span className="badge">{endpointKindLabel(ep.kind)}</span></td>
-                          <td><code>{ep.config?.url || ep.config?.type || '—'}</code></td>
-                          <td>
-                            {ep.probe ? (
-                              <div>
-                                <span className={`badge ${ep.probe.reachable ? 'ok' : 'danger'}`}>
-                                  {ep.probe.reachable ? '已连通' : '未连通'} · 建议{recommendedModeLabel(ep.probe.recommendedMode)}
-                                </span>
-                                <div className="muted small mt-8">{probeDiagnosisLabel(ep.probe.hopDiagnosis)}（{ep.probe.latencyMs} ms）</div>
-                              </div>
-                            ) : (
-                              <span className="muted">还没测过</span>
-                            )}
-                          </td>
-                          <td><button className="btn secondary sm" onClick={() => handleProbeEndpoint(ep.id)}>测试连接</button></td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </details>
           </>
         )}
 
@@ -1165,6 +1054,53 @@ export default function App() {
               <p className="page-subtitle">这里汇总了扩展备份引擎、文件同步、SSH 采集和跨平台支持情况；日常本机备份一般用不到。</p>
             </div>
 
+            <details className="card">
+              <summary>远程地址诊断（{endpoints.length}）</summary>
+              <p className="hint">仅测试地址是否响应，不代表仓库可用。要保存备份，请到「存储仓库 → 添加仓库」。</p>
+              <form onSubmit={handleCreateEndpoint} className="row mb-12">
+                <input className="compact w-180" placeholder="起个名字" value={epName} onChange={(e) => setEpName(e.target.value)} required />
+                <select className="compact w-220" value={epKind} onChange={(e) => setEpKind(e.target.value as any)}>
+                  <option value="rest_server">rest-server（备份机）</option>
+                  <option value="s3">S3 / Cloudflare R2</option>
+                  <option value="webdav">WebDAV / OpenList</option>
+                </select>
+                <input className="compact w-320" placeholder="地址，如 https://backup.example.com:8443" value={epUrl} onChange={(e) => setEpUrl(e.target.value)} required />
+                <button className="btn secondary" type="submit">添加地址</button>
+              </form>
+              {endpoints.length === 0 ? (
+                <div className="empty-state">还没有添加远程存储地址。</div>
+              ) : (
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr><th>名称</th><th>类型</th><th>地址</th><th>连接状态</th><th>操作</th></tr>
+                    </thead>
+                    <tbody>
+                      {endpoints.map((ep) => (
+                        <tr key={ep.id}>
+                          <td><strong>{ep.name || ep.id}</strong><div className="mono-id">{ep.id}</div></td>
+                          <td><span className="badge">{endpointKindLabel(ep.kind)}</span></td>
+                          <td><code>{ep.config?.url || ep.config?.type || '—'}</code></td>
+                          <td>
+                            {ep.probe ? (
+                              <div>
+                                <span className={`badge ${ep.probe.reachable ? 'ok' : 'danger'}`}>
+                                  {ep.probe.reachable ? '已连通' : '未连通'} · 建议{recommendedModeLabel(ep.probe.recommendedMode)}
+                                </span>
+                                <div className="muted small mt-8">{probeDiagnosisLabel(ep.probe.hopDiagnosis)}（{ep.probe.latencyMs} ms）</div>
+                              </div>
+                            ) : (
+                              <span className="muted">还没测过</span>
+                            )}
+                          </td>
+                          <td><button className="btn secondary sm" onClick={() => handleProbeEndpoint(ep.id)}>测试连接</button></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </details>
             <div className="card">
               <h3>增量归档链</h3>
               {duplicityProbe && (

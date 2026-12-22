@@ -12,7 +12,7 @@ import {
 import '@xyflow/react/dist/style.css';
 import TaskHooks from './TaskHooks';
 import { apiFetch, FlowItem, HookBindings, HookItem, NodeItem, RepoItem } from './api';
-import { fmtTime, stepOpLabel } from './ui';
+import { fmtTime, stepOpLabel, storageLabel } from './ui';
 
 export interface StepDraft {
   id: string;
@@ -306,7 +306,7 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
     let index = steps.length + 1;
     while (steps.some(s => s.id === ns.id)) ns.id = `step_${++index}`;
     ns.sourceId = selectedStep?.targetId || ns.sourceId;
-    ns.targetId = repos.find(r => r.canWrite && r.id !== ns.sourceId)?.id || '';
+    ns.targetId = repos.find(r => r.canWrite && !r.locator?.startsWith('rclone:') && r.id !== ns.sourceId)?.id || '';
     ns.requires = selectedStep ? [selectedStep.id] : [];
     markChanged();
     setLayoutDirty(true);
@@ -504,7 +504,7 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
             <label>从哪个仓库读取
               <select value={st.sourceId} onChange={e => change({ sourceId: e.target.value })}>
                 <option value="">请选择仓库</option>
-                {repos.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
+                {repos.map(r => <option key={r.id} value={r.id} disabled={st.op === 'replicate' && r.locator?.startsWith('rclone:')}>{r.name} · {storageLabel(r.locator)}</option>)}
               </select>
             </label>
           )}
@@ -512,7 +512,7 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
             <label>保存到哪个仓库
               <select value={st.targetId} onChange={e => change({ targetId: e.target.value })}>
                 <option value="">请选择可写仓库</option>
-                {repos.map(r => <option key={r.id} value={r.id} disabled={!r.canWrite}>{r.name}{!r.canWrite && '（只读）'}</option>)}
+                {repos.map(r => <option key={r.id} value={r.id} disabled={!r.canWrite || (st.op === 'replicate' && r.locator?.startsWith('rclone:'))}>{r.name} · {storageLabel(r.locator)}{!r.canWrite && '（只读）'}</option>)}
               </select>
             </label>
           )}
@@ -610,7 +610,9 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
     (st.seconds <= 0 || !Number.isInteger(st.trigger === 'calendar' ? st.seconds / 86400 : st.seconds)));
   const issue = !flowName.trim() ? '请先填一个任务名称'
     : missingNode ? '请先在「设备」页启用本机，并选择执行设备'
-    : missingTarget ? '请选择一个可写仓库（没有的话先去「存储仓库」新建）'
+    : missingTarget ? '请选择一个可写仓库（没有的话先去「存储仓库」添加）'
+    : steps.some(st => st.op === 'replicate' && repos.some(r => (r.id === st.sourceId || r.id === st.targetId) && r.locator?.startsWith('rclone:')))
+      ? '网盘暂不支持跨仓复制，请在备份目录步骤中直接选择网盘作为目标'
     : steps.length > 1 && steps.some(st => Object.keys(st.bindings).length) ? '多步骤任务暂不支持脚本，请先移除脚本选择'
     : needsSource ? '请填写至少一个要备份的目录'
     : invalidInterval ? '间隔时间必须是正整数'

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ACnoway/duobei/internal/agent"
+	"github.com/ACnoway/duobei/internal/engine"
 	"github.com/ACnoway/duobei/internal/flow"
 	"github.com/ACnoway/duobei/internal/store"
 )
@@ -23,7 +24,11 @@ func onlineCapture(cfg flow.CaptureConfig) bool {
 
 func (r *Runner) validateCapturePaths(ctx context.Context, cfg flow.CaptureConfig, repo string) error {
 	a := r.agentCfg
-	if _, err := agent.ValidateAllowedPath(repo, a.AllowedRepos); err != nil || !filepath.IsAbs(repo) {
+	if engine.IsRclone(repo) {
+		if err := r.restic.CheckRemote(repo); err != nil {
+			return err
+		}
+	} else if _, err := agent.ValidateAllowedPath(repo, a.AllowedRepos); err != nil || !filepath.IsAbs(repo) {
 		return agent.ErrPathNotAllowed
 	}
 	protected, err := r.db.LocalExclusions(ctx, "", "", a.LocalExclusions())

@@ -197,6 +197,8 @@ Keep the Kit passphrase and any external age private key separate from this file
 
 ## 1. Online Restic Repository Restore
 Read resticRepository and resticPassword from repo_credentials.json.
+For rclone: repositories, install Rclone and reconnect the named remote to the original account and path first.
+This kit does NOT contain your Rclone configuration or cloud account authorization.
 Set RESTIC_REPOSITORY and use a private RESTIC_PASSWORD_FILE. Do not paste credentials into commands.
 restic snapshots
 restic check --read-data

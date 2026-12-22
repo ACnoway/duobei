@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/ACnoway/duobei/internal/agent"
 	"github.com/ACnoway/duobei/internal/engine"
 	"github.com/ACnoway/duobei/internal/store"
 )
@@ -68,7 +67,7 @@ func (s *Server) refreshRepoSnapshots(w http.ResponseWriter, r *http.Request, re
 		writeErr(w, r, http.StatusConflict, "REPO_UNAVAILABLE", "仓库已移除，或者缺少标识和密码", "", "", false)
 		return false
 	}
-	if canon, err := agent.ValidateAllowedPath(repo.Locator, s.agentCfg.AllowedRepos); err != nil || canon != repo.Locator {
+	if canon, err := s.repositoryLocator(repo.Locator); err != nil || canon != repo.Locator {
 		denyLocalPath(w, r, "locator")
 		return false
 	}

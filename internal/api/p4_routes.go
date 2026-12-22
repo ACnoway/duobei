@@ -239,6 +239,10 @@ func (s *Server) handleStreamDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := s.restic.CheckRemote(repoLocator); err != nil {
+		writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "网盘目录已不在允许范围内", "", "", false)
+		return
+	}
 	readID := s.beginRestoreRead(w, r, scheduler.RestoreRead{RepoID: repoID, ReplicaID: req.ReplicaID, Format: format, Locator: snapID})
 	if readID == "" {
 		return

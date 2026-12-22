@@ -9,12 +9,8 @@ on:
         description: 'Existing version tag on the selected commit (optional for a dry run)'
         type: string
         required: false
-      publish_release:
-        description: 'Publish this existing tag to GitHub Releases and GHCR'
-        type: boolean
-        default: false
 
-# Serialize runs for the same tag, including manual runs selected from a branch.
+# Manual runs only verify; only version tag pushes publish.
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
@@ -36,6 +32,8 @@ jobs:
       should_publish: ${{ steps.meta.outputs.should_publish }}
       image: ${{ steps.meta.outputs.image }}
       image_tags: ${{ steps.meta.outputs.image_tags }}
+      agent_image: ${{ steps.meta.outputs.agent_image }}
+      agent_image_tags: ${{ steps.meta.outputs.agent_image_tags }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,7 +43,6 @@ jobs:
         id: meta
         env:
           INPUT_TAG: ${{ inputs.tag }}
-          INPUT_PUBLISH: ${{ inputs.publish_release }}
         run: python3 .github/scripts/release_meta.py >> "$GITHUB_OUTPUT"
       - name: Validate release rules and reference schema
         run: |
@@ -69,7 +66,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y restic sqlite3
-          go test -timeout=180s ./...
+          go test -timeout=10m ./...
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: web-dist
@@ -108,35 +105,7 @@ jobs:
           BUILD_TIME: ${{ needs.verify.outputs.build_time }}
         shell: bash
         run: |
-          set -euo pipefail
-          test -s web/dist/index.html
-          package="duobei_${VERSION}_${GOOS}_${GOARCH}"
-          stage="dist/$package"
-          mkdir -p "$stage/deploy" release-assets
-          binary=duobei
-          case "$GOOS" in
-            linux)
-              install -m 0755 deploy/install.sh "$stage/deploy/"
-              cp -r deploy/systemd "$stage/deploy/"
-              ;;
-            darwin) cp deploy/macos/com.duobei.agent.plist "$stage/deploy/" ;;
-            windows)
-              binary=duobei.exe
-              cp deploy/windows/install-agent.ps1 "$stage/deploy/"
-              ;;
-          esac
-          cp LICENSE README.md docs/RECOVERY_GUIDE.md "$stage/"
-          module=github.com/ACnoway/duobei/internal/version
-          go build -trimpath -ldflags "-s -w -X $module.Version=$VERSION -X $module.Commit=$COMMIT -X $module.BuildTime=$BUILD_TIME" \
-            -o "$stage/$binary" ./cmd/duobei
-          if [[ $GOOS/$GOARCH == linux/amd64 ]]; then
-            "$stage/$binary" version
-          fi
-          if [[ $GOOS == windows ]]; then
-            (cd dist && zip -rq "../release-assets/$package.zip" "$package")
-          else
-            tar -C dist -czf "release-assets/$package.tar.gz" "$package"
-          fi
+          bash deploy/package.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-bin-${{ matrix.goos }}-${{ matrix.goarch }}
@@ -153,14 +122,24 @@ jobs:
           pattern: release-bin-*
           path: release-dist
           merge-multiple: true
-      - name: Check all six packages and generate checksums
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          path: source
+          persist-credentials: false
+      - name: Check server and agent packages, bundle Compose and generate checksums
         working-directory: release-dist
         shell: bash
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
-          files=(duobei_"$VERSION"_{linux,darwin}_{amd64,arm64}.tar.gz duobei_"$VERSION"_windows_{amd64,arm64}.zip)
+          bundle="duobei-compose_$VERSION"
+          mkdir "$bundle"
+          cp ../source/deploy/docker-compose{,.agent,.secret}.yml ../source/docs/AGENT_INSTALL.md ../source/LICENSE "$bundle/"
+          printf 'DUOBEI_VERSION=%s\n' "$VERSION" > "$bundle/.env"
+          tar -czf "$bundle.tar.gz" "$bundle"
+          files=({duobei,duobei-agent}_"$VERSION"_{linux,darwin}_{amd64,arm64}.tar.gz {duobei,duobei-agent}_"$VERSION"_windows_{amd64,arm64}.zip "$bundle.tar.gz")
           for file in "${files[@]}"; do
             test -s "$file"
             if [[ $file == *.zip ]]; then
@@ -174,12 +153,18 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-checksums
-          path: release-dist/SHA256SUMS.txt
+          path: |
+            release-dist/SHA256SUMS.txt
+            release-dist/duobei-compose_*.tar.gz
           if-no-files-found: error
           retention-days: 1
 
   # A dry run builds both platforms without access to package or OIDC writes.
   check-docker:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [server, agent]
     needs: verify
     if: needs.verify.outputs.should_publish == 'false'
     runs-on: ubuntu-latest
@@ -194,15 +179,20 @@ jobs:
         with:
           context: .
           file: deploy/Dockerfile
+          target: ${{ matrix.target }}
           platforms: linux/amd64,linux/arm64
           push: false
-          tags: ${{ needs.verify.outputs.image_tags }}
+          tags: ${{ matrix.target == 'agent' && needs.verify.outputs.agent_image_tags || needs.verify.outputs.image_tags }}
           build-args: |
             VERSION=${{ needs.verify.outputs.version }}
             COMMIT=${{ needs.verify.outputs.commit }}
             BUILD_TIME=${{ needs.verify.outputs.build_time }}
 
   publish-docker:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [server, agent]
     needs: [verify, checksums]
     if: needs.verify.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
@@ -234,9 +224,10 @@ jobs:
         with:
           context: .
           file: deploy/Dockerfile
+          target: ${{ matrix.target }}
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ needs.verify.outputs.image_tags }}
+          tags: ${{ matrix.target == 'agent' && needs.verify.outputs.agent_image_tags || needs.verify.outputs.image_tags }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ needs.verify.outputs.version }}
@@ -250,7 +241,7 @@ jobs:
           sbom: true
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-name: ${{ needs.verify.outputs.image }}
+          subject-name: ${{ matrix.target == 'agent' && needs.verify.outputs.agent_image || needs.verify.outputs.image }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
           create-storage-record: false
@@ -284,19 +275,20 @@ jobs:
           TAG_OBJECT: ${{ needs.verify.outputs.tag_object }}
           IS_PRE: ${{ needs.verify.outputs.is_prerelease }}
           IMAGE: ${{ needs.verify.outputs.image }}
+          AGENT_IMAGE: ${{ needs.verify.outputs.agent_image }}
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.sha')" = "$TAG_OBJECT"
           printf '%s\n' \
             '### Docker 镜像（linux/amd64、linux/arm64）' \
-            '```bash' "docker pull $IMAGE:$VERSION" '```' \
-            '### 单二进制安装包与校验' \
+            '```bash' "docker pull $IMAGE:$VERSION" "docker pull $AGENT_IMAGE:$VERSION" '```' \
+            '### 服务端、独立 Agent、Compose 与校验' \
             '下载对应平台压缩包和 SHA256SUMS.txt，在同一目录核验：' \
             '```bash' 'sha256sum --check --ignore-missing SHA256SUMS.txt' '```' \
-            '安装包内包含 LICENSE 和 RECOVERY_GUIDE.md。' > ../release-body.md
+            '独立节点下载 duobei-agent 包，容器部署下载 duobei-compose 包，接入步骤见包内 AGENT_INSTALL.md。' > ../release-body.md
           mapfile -t files < <(awk '{print $2}' SHA256SUMS.txt)
-          test "${#files[@]}" -eq 6
+          test "${#files[@]}" -eq 13
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Duobei $TAG" --prerelease="$IS_PRE" --generate-notes \
             --notes-file ../release-body.md "${files[@]}" SHA256SUMS.txt

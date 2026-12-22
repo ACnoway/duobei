@@ -93,8 +93,10 @@ func Enroll(ctx context.Context, serverURL, token string, cfg Config, tlsOpts TL
 		return nil, err
 	}
 	httpClient := &http.Client{
-		Timeout:   20 * time.Second,
-		Transport: &http.Transport{TLSClientConfig: tlsCfg},
+		// Never forward a one-time enrollment code to a redirect destination.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Timeout:       20 * time.Second,
+		Transport:     &http.Transport{TLSClientConfig: tlsCfg},
 	}
 
 	endpoint := strings.TrimRight(serverURL, "/") + "/agent/v1/enroll"

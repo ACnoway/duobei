@@ -16,7 +16,7 @@ def metadata(env, rev=resolve):
     event, ref = env["GITHUB_EVENT_NAME"], env["GITHUB_REF"]
     if event not in ("workflow_dispatch", "push"):
         raise ValueError("unexpected release event")
-    publish = event == "push" or env.get("INPUT_PUBLISH") == "true"
+    publish = event == "push"
     commit = rev("HEAD^{commit}")
     if rev(env["GITHUB_SHA"] + "^{commit}") != commit:
         raise ValueError("checkout does not match event commit")
@@ -65,6 +65,8 @@ def metadata(env, rev=resolve):
         "should_publish": str(publish).lower(),
         "image": image,
         "image_tags": ",".join(f"{image}:{alias}" for alias in aliases),
+        "agent_image": image + "-agent",
+        "agent_image_tags": ",".join(f"{image}-agent:{alias}" for alias in aliases),
     }
 
 

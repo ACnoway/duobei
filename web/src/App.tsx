@@ -12,6 +12,7 @@ import {
   setCsrfToken,
   SystemInfo,
 } from './api';
+import AgentInstall from './AgentInstall';
 import RecoveryOverview, { Destination } from './RecoveryOverview';
 import SnapshotList from './SnapshotList';
 import RestorePage, { RestoreSource } from './RestorePage';
@@ -207,6 +208,7 @@ export default function App() {
   }, [user, tab, refreshKey]);
 
   useEffect(() => {
+    if (tab !== 'nodes') setEnrollResult(null);
     window.scrollTo(0, 0);
     document.querySelector('.nav-btn.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }, [tab, draft, runId]);
@@ -656,10 +658,6 @@ export default function App() {
     <button className="btn" onClick={() => newFlow()}>{draft ? '继续编辑备份' : '新建备份'}</button>
   );
 
-  const enrollCommand = enrollResult
-    ? `duobei agent --server=${window.location.origin} --enroll-token=${enrollResult.token}`
-    : '';
-
   return (
     <div className="layout">
       <aside className="sidebar">
@@ -851,6 +849,7 @@ export default function App() {
               </div>
               <button className="btn" disabled={!!busy} onClick={handleEnableLocalNode}>{localNode ? '刷新本机' : '启用本机'}</button>
             </div>
+            <AgentInstall version={sys?.version.version} />
             <form onSubmit={handleCreateEnrollment} className="row mb-12">
               <input
                 className="compact w-280"
@@ -862,10 +861,11 @@ export default function App() {
             </form>
             {enrollResult && (
               <div className="banner ok">
-                <strong>新设备接入码已生成</strong>（10 分钟内有效，只显示这一次，过期时间 {fmtTime(enrollResult.expiresAt)}）。在目标机器上运行：
+                <strong>新设备接入码已生成</strong>（有效至 {fmtTime(enrollResult.expiresAt)}）。请在目标机器的注册提示中粘贴，不要写入命令行或配置文件。
                 <div className="cmd-box">
-                  <code>{enrollCommand}</code>
-                  <button className="btn secondary sm" type="button" onClick={() => handleCopyText(enrollCommand)}>复制命令</button>
+                  <code>{enrollResult.token}</code>
+                  <button className="btn secondary sm" type="button" onClick={() => handleCopyText(enrollResult.token, '接入码')}>复制接入码</button>
+                  <button className="btn secondary sm" type="button" onClick={() => setEnrollResult(null)}>隐藏</button>
                 </div>
               </div>
             )}

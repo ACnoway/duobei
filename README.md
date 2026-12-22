@@ -68,18 +68,24 @@
 
 ```bash
 docker pull ghcr.io/acnoway/duobei:latest
+# 仅其他设备需要独立节点镜像
+docker pull ghcr.io/acnoway/duobei-agent:latest
 ```
 
-新安装可从仓库根目录使用 [Compose 模板](deploy/docker-compose.yml)。服务仅发布到宿主机 `127.0.0.1:8090`，自动模式首次初始化时生成主密钥，保存在独立的 `duobei_keys` 卷中。请单独备份密钥，不要执行会删除数据卷的 `down -v`。
+**优先下载 [GitHub Releases](https://github.com/ACnoway/duobei/releases) 的 `duobei-compose_版本.tar.gz`，无需克隆源码。** 独立 Agent 安装包、Docker 注册命令与升级注意事项见[安装指南](docs/AGENT_INSTALL.md)。
+
+新安装也可从仓库根目录使用 [Compose 模板](deploy/docker-compose.yml)。服务仅发布到宿主机 `127.0.0.1:8090`，自动模式首次初始化时生成主密钥，保存在独立的 `duobei_keys` 卷中。请单独备份密钥，不要执行会删除数据卷的 `down -v`。
 
 ```bash
-docker compose -f deploy/docker-compose.yml up -d --build
+docker compose -f deploy/docker-compose.yml up -d
+# 仅从本地源码构建时改用：
+# docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.build.yml up -d --build
 ```
 
 **从旧 Compose 升级**：已有 `deploy/master.key` 时，必须继续挂载原密钥。使用 [Secret 覆盖模板](deploy/docker-compose.secret.yml)，不可用随机新密钥替换已有数据库的主密钥。Linux 常规 Docker 可设置文件属主 `10001:10001`、权限 `0600`；使用用户命名空间或 rootless Docker 时按容器 UID 10001 的实际映射授权。只读 Secret 不支持在线轮换。
 
 ```bash
-docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.secret.yml up -d --build
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.secret.yml up -d
 ```
 
 镜像默认启动 `server`，配置由 `DUOBEI_*` 环境变量提供。健康检查默认访问容器回环地址的 `/api/v1/healthz`，绑定非回环单一地址时请设置 `DUOBEI_HEALTH_URL`。
@@ -120,7 +126,7 @@ go test ./...
 # 4. 远端节点一次性注册并建立出站 WSS 连接
 ./bin/duobei agent \
   --server=https://panel.example.com \
-  --enroll-token=enr_xxxxxxxx \
+  --enroll-stdin \
   --state-dir=/var/lib/duobei/agent
 ```
 
@@ -158,5 +164,5 @@ go test ./...
 ## CI 与自动化发版
 
 - **持续集成**（[.github/workflows/ci.yml](.github/workflows/ci.yml)）：每次推送 `master`/`main` 或发起 PR 时自动校验设计文档与参考模型、构建前端并运行 `go test -race ./...`。
-- **发布预演**（[Release](.github/workflows/release.yml)）：在 Actions 中选择分支，留空标签并保持 `publish_release=false`。仅验证和构建，不推送镜像或创建 Release。输入标签时，其指向必须与所选提交一致。
-- **正式发版**：推送 `vX.Y.Z` 或 `vX.Y.Z-rc.1` 等版本标签会触发发布；也可在手动触发时选择匹配的已有标签并显式开启发布。不要包含 `+build` 后缀。6 个平台包均附许可证和恢复手册。GHCR 精确版本不带 `v`，预发布不更新 `latest` 等稳定别名。
+- **发布预演**（[Release](.github/workflows/release.yml)）：在 Actions 中手动选择分支并留空标签。仅验证和构建，不推送镜像或创建 Release。输入标签时，其指向必须与所选提交一致。
+- **正式发版**：推送 `vX.Y.Z` 或 `vX.Y.Z-rc.1` 等版本标签会触发发布，普通分支推送和手动预演不会发布。不要包含 `+build` 后缀。Release 包含 6 份通用包、6 份独立 Agent 包、1 份 Compose 包和 SHA256SUMS.txt。镜像只推送 `ghcr.io/acnoway/duobei` 和 `ghcr.io/acnoway/duobei-agent`，使用 GitHub 自带令牌，不需 Docker Hub 账号。GHCR 精确版本不带 `v`，预发布不更新 `latest` 等稳定别名。

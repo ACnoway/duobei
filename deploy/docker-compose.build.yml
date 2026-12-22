@@ -1,0 +1,8 @@
+# Optional source build override; use together with docker-compose.yml.
+services:
+  duobei:
+    image: duobei-local:dev
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: server

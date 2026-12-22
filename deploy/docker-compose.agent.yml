@@ -1,0 +1,30 @@
+# Run on the remote host independently of the control plane. No inbound ports.
+services:
+  agent:
+    image: ghcr.io/acnoway/duobei-agent:${DUOBEI_VERSION:-latest}
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777
+    environment:
+      DUOBEI_SERVER_URL: ${DUOBEI_SERVER_URL:?Set the HTTPS base URL of the panel}
+      DUOBEI_AGENT_DIR: /var/lib/duobei/agent
+      DUOBEI_ALLOWED_SOURCES: /mnt/sources
+      DUOBEI_ALLOWED_REPOS: /var/lib/duobei/repos
+      DUOBEI_ALLOWED_RESTORES: /var/lib/duobei/restores
+      DUOBEI_ENABLE_DOCKER: "false"
+      DUOBEI_ENABLE_SCRIPTS: "false"
+    volumes:
+      - remote_agent_data:/var/lib/duobei/agent
+      - remote_agent_repos:/var/lib/duobei/repos
+      - remote_agent_restores:/var/lib/duobei/restores
+      # Only grant access to specific directories, e.g.:
+      # - /srv/my-site:/mnt/sources/my-site:ro
+
+volumes:
+  remote_agent_data:
+  remote_agent_repos:
+  remote_agent_restores:

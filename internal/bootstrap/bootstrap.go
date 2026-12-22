@@ -2,7 +2,6 @@ package bootstrap
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"net"
@@ -10,7 +9,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
@@ -151,72 +149,4 @@ func RunServer(ctx context.Context, cfg ServerConfig) error {
 		return err
 	}
 	return nil
-}
-
-// RunAgent prints/verifies local agent device identity & capabilities, optionally enrolls, and connects outbound via WSS.
-func RunAgent(ctx context.Context, cfg agent.Config, serverURL, enrollToken string, tlsOpts agent.TLSOptions, probeOnly bool) error {
-	if cfg.StateDir == "" {
-		cfg.StateDir = "./var/agent"
-	}
-	if cfg.WorkDir == "" {
-		cfg.WorkDir = filepath.Join(cfg.StateDir, "work")
-	}
-	if err := os.MkdirAll(cfg.WorkDir, 0o750); err != nil {
-		return err
-	}
-
-	hooks.RecoverPendingOnStartup(ctx, cfg.WorkDir)
-
-	if enrollToken != "" && serverURL != "" {
-		id, err := agent.Enroll(ctx, serverURL, enrollToken, cfg, tlsOpts)
-		if err != nil {
-			return fmt.Errorf("agent enroll: %w", err)
-		}
-		log.Printf("[duobei-agent] enrolled successfully as node %s", id.DeviceID)
-	}
-
-	id, err := agent.LoadOrCreateIdentity(cfg.StateDir)
-	if err != nil {
-		return fmt.Errorf("load agent identity: %w", err)
-	}
-	caps := agent.ProbeCapabilities(ctx, cfg)
-	out, _ := json.MarshalIndent(map[string]any{
-		"version":      version.Current(),
-		"deviceId":     id.DeviceID,
-		"publicKey":    id.PubB64,
-		"capabilities": caps,
-	}, "", "  ")
-	fmt.Println(string(out))
-
-	if probeOnly {
-		return nil
-	}
-
-	runCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	if serverURL != "" {
-		log.Printf("[duobei-agent] connecting outbound WSS to %s (deviceId=%s)", serverURL, id.DeviceID)
-		client := agent.NewClient(serverURL, cfg, tlsOpts, nil)
-		return client.Run(runCtx)
-	}
-
-	log.Printf("[duobei-agent] local standby ready (stateDir=%s); waiting for signal", cfg.StateDir)
-	<-runCtx.Done()
-	return nil
-}
-
-func SplitCSV(raw string) []string {
-	if strings.TrimSpace(raw) == "" {
-		return nil
-	}
-	parts := strings.Split(raw, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
 }

@@ -24,6 +24,13 @@ jobs:
           python3 -B .github/scripts/test_release_meta.py
           python3 docs/reference/check.py
 
+      - name: Check deployment templates (no image builds or pushes)
+        run: |
+          for f in deploy/*.sh; do bash -n "$f"; done
+          docker compose -f deploy/docker-compose.yml config -q
+          docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.build.yml config -q
+          DUOBEI_SERVER_URL=https://panel.example.com docker compose -f deploy/docker-compose.agent.yml config -q
+
       - name: Setup Node.js and build frontend
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

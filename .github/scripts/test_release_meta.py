@@ -29,8 +29,7 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(result["version"], "0.0.0-dev.aaaaaaaaaaaa")
         self.assertNotIn(":latest", result["image_tags"])
         self.assertEqual(self.run_meta(INPUT_TAG="v0.4.0")["should_publish"], "false")
-        with self.assertRaises(ValueError):
-            self.run_meta(INPUT_PUBLISH="true")
+        self.assertEqual(self.run_meta(INPUT_PUBLISH="true")["should_publish"], "false")
 
     def test_version_and_aliases(self):
         result = self.run_meta(GITHUB_EVENT_NAME="push", GITHUB_REF="refs/tags/v0.4.0")
@@ -39,10 +38,16 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(result["version"], "0.4.0")
         self.assertIn("ghcr.io/acnoway/duobei:0.4.0", result["image_tags"].split(","))
         self.assertIn(":latest", result["image_tags"])
-        pre = self.run_meta(INPUT_TAG="v0.4.0-rc.1", INPUT_PUBLISH="true")
+        self.assertEqual(result["agent_image"], "ghcr.io/acnoway/duobei-agent")
+        self.assertEqual(result["agent_image_tags"], result["image_tags"].replace("duobei:", "duobei-agent:"))
+        with self.assertRaises(ValueError):
+            self.run_meta(GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/master")
+        pre = self.run_meta(GITHUB_EVENT_NAME="push", GITHUB_REF="refs/tags/v0.4.0-rc.1")
         self.assertEqual(pre["should_publish"], "true")
         self.assertEqual(pre["is_prerelease"], "true")
         self.assertEqual(len(pre["image_tags"].split(",")), 2)
+        self.assertNotIn(":latest", pre["agent_image_tags"])
+        self.assertIn("ghcr.io/acnoway/duobei-agent:0.4.0-rc.1", pre["agent_image_tags"])
 
     def test_ref_and_commit_must_match(self):
         with self.assertRaises(ValueError):

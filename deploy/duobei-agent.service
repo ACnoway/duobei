@@ -1,0 +1,23 @@
+[Unit]
+Description=Duobei standalone agent (agent-only release)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=duobei-standalone
+Group=duobei-standalone
+WorkingDirectory=/var/lib/duobei-standalone
+Environment=DUOBEI_AGENT_DIR=/var/lib/duobei-standalone/agent
+Environment=DUOBEI_ALLOWED_SOURCES=/srv
+Environment=DUOBEI_ALLOWED_REPOS=/var/lib/duobei-standalone/repos
+Environment=DUOBEI_ALLOWED_RESTORES=/var/lib/duobei-standalone/restores
+EnvironmentFile=/etc/duobei-standalone/agent.env
+ExecStart=/usr/local/bin/duobei-agent
+Restart=on-failure
+RestartSec=10s
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

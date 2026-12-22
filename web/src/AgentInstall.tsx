@@ -3,7 +3,12 @@ import { apiFetch } from './api';
 import { Arch, installCommand, installerLinks, panelOrigin, Platform, platforms, releases, releaseVersion } from './agentCommands';
 import { fmtTime } from './ui';
 
-type Enrollment = { token: string; expiresAt: number };
+type Enrollment = { id: string; token: string; expiresAt: number };
+type PairingStatus = {
+  state: 'pending' | 'registered' | 'online' | 'revoked' | 'expired' | 'cancelled';
+  nodeId?: string;
+  nodeName?: string;
+};
 
 function CopyButton({ value, label, onFailure }: { value: string; label: string; onFailure?: () => void }) {
   const [status, setStatus] = useState('');
@@ -28,16 +33,73 @@ function PairingCode({ windows }: { windows: boolean }) {
   const [error, setError] = useState('');
   const [code, setCode] = useState<Enrollment>();
   const [reveal, setReveal] = useState(false);
+  const [progress, setProgress] = useState<PairingStatus>();
+  const [pollError, setPollError] = useState(false);
   const pending = useRef<AbortController>();
+  const id = code?.id;
+  const watching = !!id && (progress?.state === 'pending' || progress?.state === 'registered');
   useEffect(() => () => pending.current?.abort(), []);
-  useEffect(() => {
-    if (!code) return;
-    const timer = window.setTimeout(() => {
+
+  function applyStatus(status: PairingStatus) {
+    setPollError(false);
+    setProgress(status);
+    if (status.state !== 'pending') {
+      setReveal(false);
+      setCode(prev => prev?.token ? { ...prev, token: '' } : prev);
+      setError('');
+    }
+    if (status.state === 'cancelled' || status.state === 'expired') {
       setCode(undefined);
-      setError('接入码已过期。若设备尚未注册，请重新生成。');
-    }, Math.max(0, code.expiresAt - Date.now()));
+      setError(status.state === 'cancelled' ? '接入码已撤销，不能再用于注册。' : '接入码已过期，请重新生成。');
+    }
+  }
+
+  useEffect(() => {
+    if (!id) return;
+    // Bound secret lifetime even if the status endpoint becomes unreachable.
+    const timer = window.setTimeout(() => {
+      setCode(prev => prev?.id === id ? { ...prev, token: '' } : prev);
+    }, 600000);
     return () => window.clearTimeout(timer);
-  }, [code]);
+  }, [id]);
+
+  useEffect(() => {
+    if (!id || !watching || busy) return;
+    const controller = new AbortController();
+    let timer: number;
+    async function poll() {
+      let delay = 2500;
+      try {
+        const status = await apiFetch<PairingStatus>(`/nodes/enrollments/${id}`, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        applyStatus(status);
+        if (status.state !== 'pending' && status.state !== 'registered') return;
+      } catch {
+        if (controller.signal.aborted) return;
+        setPollError(true);
+        delay = 6000;
+      }
+      timer = window.setTimeout(poll, delay);
+    }
+    void poll();
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [id, watching, busy]);
+
+  async function cancel() {
+    if (!id || busy) return;
+    setBusy(true);
+    setError('');
+    const request = new AbortController();
+    pending.current = request;
+    try {
+      const result = await apiFetch<PairingStatus>(`/nodes/enrollments/${id}`, { method: 'DELETE', signal: request.signal });
+      if (!request.signal.aborted) applyStatus(result);
+    } catch {
+      setError('未能确认撤销结果，正在重新查询。');
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function create(e: React.FormEvent) {
     e.preventDefault();
@@ -51,21 +113,38 @@ function PairingCode({ windows }: { windows: boolean }) {
       const result = await apiFetch<Enrollment>('/nodes/enrollments', {
         method: 'POST', body: { nameHint: name.trim(), ttlSeconds: 600 }, signal: request.signal,
       });
-      if (!request.signal.aborted) setCode(result);
+      if (!request.signal.aborted) {
+        setCode(result);
+        setProgress({ state: 'pending' });
+        setPollError(false);
+      }
     } catch (err) {
       if (!request.signal.aborted) setError(err instanceof Error ? err.message : '生成失败，请重试');
     } finally {
       setBusy(false);
     }
   }
+  if (progress?.state === 'registered' || progress?.state === 'online' || progress?.state === 'revoked') {
+    return <section className="agent-pairing" role="status">
+      <h3>2. {progress.nodeName || progress.nodeId} · {progress.state === 'online' ? '已确认上线' : progress.state === 'registered' ? '已注册，等待上线' : '设备已停用'}</h3>
+      <p className="hint">设备编号：{progress.nodeId}</p>
+      {progress.state === 'registered' && <p className="hint">接入码已使用，请勿重复安装。若长时间未上线，请检查 Agent 服务、HTTPS 证书和 WebSocket 代理。</p>}
+      {progress.state === 'online' && <p className="banner ok">设备已连接到面板。在线不代表已完成备份。</p>}
+      {pollError && <p className="banner warn">暂时无法确认在线状态，正在重试。</p>}
+    </section>;
+  }
   return <section className="agent-pairing">
     <h3>2. 粘贴一次性接入码</h3>
     {code ? <>
       <p className="hint">仅在{windows ? '安装窗口的接入码输入框' : '终端的 Enrollment code 提示处'}粘贴。关闭或返回修改后不再显示，未使用的码有效至 {fmtTime(code.expiresAt)}。</p>
-      <div className="cmd-box">
+      {code.token && <div className="cmd-box">
         <code>{reveal ? code.token : '••••••••••••••••'}</code>
         <button className="text-btn" onClick={() => setReveal(!reveal)}>{reveal ? '隐藏' : '显示'}</button>
         <CopyButton value={code.token} label="复制接入码" onFailure={() => setReveal(true)} />
+      </div>}
+      <div className="space-between mt-8">
+        <span className="muted" role="status">{pollError ? '状态查询失败，正在重试…' : '等待设备注册，完成后会自动更新…'}</span>
+        <button className="btn danger sm" disabled={busy} onClick={cancel}>{busy ? '正在撤销…' : '撤销接入码'}</button>
       </div>
     </> : <>
       <p className="hint">{windows ? '打开安装包后再生成，粘贴到安装窗口并点击「安装」。' : '等终端提示 Enrollment code 再生成，粘贴后按回车，输入时不会显示字符。'}有效期 10 分钟。</p>

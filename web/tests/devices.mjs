@@ -16,6 +16,7 @@ try {
   page.on('pageerror', e => errors.push(e.message));
   const button = name => page.getByRole('button', { name, exact: typeof name === 'string' });
   const enrollments = [];
+  let pairing = 'pending';
   let version = '1.2.3-rc.1';
   await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', { value: {
     writeText: async text => { if (window.denyCopy) throw new Error(); window.copied = text; },
@@ -29,7 +30,11 @@ try {
     if (path === '/events') return route.fulfill({ contentType: 'text/event-stream', body: '' });
     if (path === '/nodes/enrollments') {
       enrollments.push(req.postDataJSON());
-      return reply({ token: 'example-code', expiresAt: Date.now() + 600000 });
+      return reply({ id: 'invite-' + enrollments.length, token: 'example-code', expiresAt: Date.now() + 600000 });
+    }
+    if (path.startsWith('/nodes/enrollments/')) {
+      if (req.method() === 'DELETE') return reply({ state: 'cancelled' });
+      return reply({ state: pairing, nodeName: 'test-agent', nodeId: 'node-01' });
     }
     return reply({ items: [] });
   });
@@ -80,6 +85,15 @@ try {
   await page.evaluate(() => { window.denyCopy = true; });
   await button('复制接入码').click();
   await dialog.getByText('example-code').waitFor();
+  await button('撤销接入码').click();
+  await dialog.getByText(/已撤销/).waitFor();
+  assert.equal(await dialog.getByText('example-code').count(), 0);
+  pairing = 'registered';
+  await button('生成接入码').click();
+  await dialog.getByText(/test-agent · 已注册，等待上线/).waitFor();
+  assert.equal(await button('复制接入码').count(), 0);
+  pairing = 'online';
+  await dialog.getByText(/test-agent · 已确认上线/).waitFor();
   await page.keyboard.press('Escape');
   await dialog.waitFor({ state: 'detached' });
   await button('添加设备').click();

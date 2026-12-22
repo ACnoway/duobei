@@ -62,6 +62,14 @@ func TestResourceOwnership(t *testing.T) {
 		}
 		return w.Body.String()
 	}
+	if _, err := db.SQL.Exec(`INSERT INTO enrollments(id,owner_id,token_hash,expires_at,created_at) VALUES ('invite','b','fixture',?,1)`, store.NowMillis()+60000); err != nil {
+		t.Fatal(err)
+	}
+	call("a", s.handleEnrollmentStatus, "invite", "", 404)
+	call("a", s.handleCancelEnrollment, "invite", "", 404)
+	if raw := call("b", s.handleEnrollmentStatus, "invite", "", 200); !strings.Contains(raw, `"pending"`) || strings.Contains(raw, "fixture") {
+		t.Fatalf("unexpected enrollment state: %s", raw)
+	}
 	if raw := call("a", s.handleListBatches, "", "", 200); !strings.Contains(raw, "mine") || strings.Contains(raw, "theirs") {
 		t.Fatalf("batch selection: %s", raw)
 	}

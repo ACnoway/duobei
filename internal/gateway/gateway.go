@@ -223,7 +223,7 @@ func (g *Gateway) HandleEnroll(w http.ResponseWriter, r *http.Request) {
 			if boundNode.Valid {
 				var existingPub []byte
 				var gen int
-				if err := tx.QueryRowContext(r.Context(), `SELECT public_key, generation FROM nodes WHERE id=?`, boundNode.String).Scan(&existingPub, &gen); err == nil {
+				if err := tx.QueryRowContext(r.Context(), `SELECT public_key, generation FROM nodes WHERE id=? AND owner_id=? AND revoked_at IS NULL`, boundNode.String, ownerID).Scan(&existingPub, &gen); err == nil {
 					if string(existingPub) == string(pub) {
 						nodeID = boundNode.String
 						generation = gen
@@ -233,7 +233,7 @@ func (g *Gateway) HandleEnroll(w http.ResponseWriter, r *http.Request) {
 			}
 			return ErrEnrollInvalid
 		}
-		if now > expiresAt {
+		if now >= expiresAt {
 			return ErrEnrollInvalid
 		}
 

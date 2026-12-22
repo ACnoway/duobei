@@ -28,6 +28,8 @@ func (s *Server) registerP2Routes() {
 
 	// Node enrollment & revocation
 	s.mux.Handle("POST /api/v1/nodes/enrollments", s.requireAuth(true, http.HandlerFunc(s.handleCreateEnrollment)))
+	s.mux.Handle("GET /api/v1/nodes/enrollments/{id}", s.requireAuth(false, http.HandlerFunc(s.handleEnrollmentStatus)))
+	s.mux.Handle("DELETE /api/v1/nodes/enrollments/{id}", s.requireAuth(true, http.HandlerFunc(s.handleCancelEnrollment)))
 	s.mux.Handle("POST /api/v1/nodes/{id}/revoke", s.requireAuth(true, http.HandlerFunc(s.handleRevokeNode)))
 
 	// Endpoint live probe (S3/R2, rest-server, Rclone/OneDrive, WebDAV/OpenList, local)
@@ -55,6 +57,7 @@ func (s *Server) registerP2Routes() {
 }
 
 func (s *Server) handleCreateEnrollment(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	sess := getSession(r.Context())
 	var req struct {
 		NameHint     string   `json:"nameHint"`

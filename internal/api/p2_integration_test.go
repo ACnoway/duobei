@@ -100,16 +100,38 @@ func TestP2RemoteAgentWSSEnrollRevokeLayoutWebhookAndRcloneRefresh(t *testing.T)
 		t.Fatalf("create enrollment failed: %d %s", resp.StatusCode, string(raw))
 	}
 	var enr struct {
+		ID    string `json:"id"`
 		Token string `json:"token"`
 	}
 	_ = json.Unmarshal(raw, &enr)
 
+	status := func(method, id, want, node string) {
+		t.Helper()
+		resp, body := callAPI(method, "/api/v1/nodes/enrollments/"+id, nil, nil)
+		var progress struct{ State, NodeID string }
+		if resp.StatusCode != 200 || json.Unmarshal(body, &progress) != nil || progress.State != want || progress.NodeID != node || bytes.Contains(body, []byte("token")) || resp.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("unexpected pairing status, want %s: HTTP %d, got %q", want, resp.StatusCode, progress.State)
+		}
+	}
+	status("GET", enr.ID, "pending", "")
+	_, second := callAPI("POST", "/api/v1/nodes/enrollments", map[string]any{}, nil)
+	var other struct{ ID, Token string }
+	if err := json.Unmarshal(second, &other); err != nil {
+		t.Fatal(err)
+	}
+	status("DELETE", other.ID, "cancelled", "")
+	status("GET", other.ID, "cancelled", "")
+	if _, err := agent.Enroll(ctx, ts.URL, other.Token, agent.Config{StateDir: filepath.Join(root, "cancelled")}, agent.TLSOptions{}); err == nil {
+		t.Fatal("cancelled code allowed registration")
+	}
 	remoteAgentCfg := agent.Config{StateDir: filepath.Join(root, "remote-a"), WorkDir: filepath.Join(root, "remote-a-work"), Name: "container-hostname"}
 	idA, err := agent.Enroll(ctx, ts.URL, enr.Token, remoteAgentCfg, agent.TLSOptions{})
 	if err != nil || idA.DeviceID == "" {
 		t.Fatalf("remote agent enroll failed: %v", err)
 	}
 
+	status("GET", enr.ID, "registered", idA.DeviceID)
+	status("DELETE", enr.ID, "registered", idA.DeviceID)
 	var deviceName string
 	if err := db.SQL.QueryRow(`SELECT name FROM nodes WHERE id=?`, idA.DeviceID).Scan(&deviceName); err != nil || deviceName != "vps-a" {
 		t.Fatalf("owner's device name not applied: %q, err=%v", deviceName, err)
@@ -140,6 +162,8 @@ func TestP2RemoteAgentWSSEnrollRevokeLayoutWebhookAndRcloneRefresh(t *testing.T)
 		t.Fatalf("remote agent A did not come online over WSS")
 	}
 
+	status("GET", enr.ID, "online", idA.DeviceID)
+
 	// 4. Revoke Agent A and verify immediate disconnect
 	resp, raw = callAPI("POST", "/api/v1/nodes/"+idA.DeviceID+"/revoke", nil, nil)
 	if resp.StatusCode != http.StatusOK {
@@ -150,6 +174,10 @@ func TestP2RemoteAgentWSSEnrollRevokeLayoutWebhookAndRcloneRefresh(t *testing.T)
 		t.Fatalf("revoked node should be disconnected immediately")
 	}
 	stopAgent()
+	status("GET", enr.ID, "revoked", idA.DeviceID)
+	if _, err := agent.Enroll(ctx, ts.URL, enr.Token, remoteAgentCfg, agent.TLSOptions{}); err == nil {
+		t.Fatal("replayed enrollment for a revoked device")
+	}
 
 	// 5. Independent flow layout save MUST NOT bump flow_versions.rev, and enforces If-Match 412
 	_, _ = callAPI("POST", "/api/v1/nodes/local", nil, nil)

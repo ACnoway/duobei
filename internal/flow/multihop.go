@@ -28,10 +28,10 @@ type MultiHopAnalysis struct {
 }
 
 // AnalyzeMultiHop validates multi-hop type/data-flow constraints on an already-compiled flow:
-// - If a replicate step depends on an upstream capture/replicate step, checks repo continuity
-//   (when upstream produces a single target repo, downstream sourceId must match it unless fan-in).
-// - Rejects implicit plaintext downgrade across hops (encrypted upstream -> tar_zst without allowPlaintext).
-// - Computes exact hop depth per step and identifies direct-upload & converge steps.
+//   - If a replicate step depends on an upstream capture/replicate step, checks repo continuity
+//     (when upstream produces a single target repo, downstream sourceId must match it unless fan-in).
+//   - Rejects implicit plaintext downgrade across hops (encrypted upstream -> tar_zst without allowPlaintext).
+//   - Computes exact hop depth per step and identifies direct-upload & converge steps.
 func AnalyzeMultiHop(compiled *CompiledFlow) (*MultiHopAnalysis, error) {
 	byID := make(map[string]StepSpec, len(compiled.Spec.Steps))
 	for _, st := range compiled.Spec.Steps {
@@ -129,9 +129,9 @@ func isStepEncrypted(st StepSpec) bool {
 // PartialRetryPlan describes which steps to skip (already succeeded upstream) and which
 // steps to run when retrying a failed step inside a multi-hop DAG.
 type PartialRetryPlan struct {
-	FailedStepID  string   `json:"failedStepId"`
-	SkippedSteps  []string `json:"skippedSteps"`
-	StepsToRun    []string `json:"stepsToRun"`
+	FailedStepID string   `json:"failedStepId"`
+	SkippedSteps []string `json:"skippedSteps"`
+	StepsToRun   []string `json:"stepsToRun"`
 }
 
 // PlanPartialRetry computes the minimal downstream execution subset starting at failedStepID
@@ -240,6 +240,14 @@ func ExportSecretFreeTemplate(spec FlowSpec, description string) (*FlowTemplate,
 
 		var raw any
 		if len(st.Config) > 0 && json.Unmarshal(st.Config, &raw) == nil {
+			// Script bindings are local authorizations, never portable template data.
+			if fields, ok := raw.(map[string]any); ok {
+				for key := range fields {
+					if strings.EqualFold(key, "hooks") {
+						delete(fields, key)
+					}
+				}
+			}
 			sanitized := stripSecretKeys(raw)
 			b, _ := json.Marshal(sanitized)
 			cp.Config = b
@@ -289,6 +297,14 @@ func ImportFlowTemplate(tpl FlowTemplate, bindings map[string]string) (*Compiled
 	}
 
 	for i, st := range tpl.Spec.Steps {
+		var fields map[string]json.RawMessage
+		if len(st.Config) > 0 && json.Unmarshal(st.Config, &fields) == nil {
+			for key := range fields {
+				if strings.EqualFold(key, "hooks") {
+					return nil, nil, ErrInvalidHook
+				}
+			}
+		}
 		cp := st
 		var err error
 		if cp.RunnerID, err = resolve(st.RunnerID); err != nil {

@@ -56,6 +56,9 @@ export interface EndpointItem {
   };
 }
 
+export type HookPhase = 'pre' | 'post_success' | 'finally';
+export type HookBindings = Partial<Record<HookPhase, { id: string; rev: number }>>;
+
 export interface HookItem {
   id: string;
   name: string;
@@ -123,6 +126,7 @@ export interface FlowItem {
     dispatchError?: string;
     config: {
       paths?: string[];
+      hooks?: HookBindings;
       excludes?: string[];
       sqlite?: string[];
       consistency?: 'online' | 'maintenance';

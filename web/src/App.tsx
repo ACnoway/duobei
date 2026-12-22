@@ -177,7 +177,7 @@ export default function App() {
     if (tab === 'overview' || tab === 'runs') list('/runs', setRuns);
     if (tab === 'overview') load<{ destinations: Destination[] }>('/overview/summary', data => setOverviewSummary(data.destinations ?? []));
     if (tab === 'repos') list('/endpoints', setEndpoints);
-    if (tab === 'hooks') list('/hooks', setHooksList);
+    if (tab === 'hooks' || tab === 'flows') list('/hooks', setHooksList);
     if (tab === 'settings') {
       list('/audit?limit=30', setAudit);
       list('/notifications', setNotifications);
@@ -1131,6 +1131,8 @@ export default function App() {
             <FlowDualEditor
               key={draft === 'new' ? 'new' : draft?.id || 'list'}
               draft={draft}
+              hooks={hooksList}
+              onManageHooks={() => setTab('hooks')}
               initialRepoId={initialRepoId}
               nodes={nodes}
               repos={repos}
@@ -1150,7 +1152,11 @@ export default function App() {
         {tab === 'hooks' && (
           <div className="grid-2">
             <div className="card">
-              <h2>添加自定义脚本</h2>
+              <div className="space-between section-head">
+                <h2>添加自定义脚本</h2>
+                {draft && <button className="btn secondary sm" onClick={() => setTab('flows')}>返回备份草稿</button>}
+              </div>
+              <p className="hint">这里管理脚本库。创建后请在「备份任务 → 自定义脚本」选择对应版本，不会自动应用到所有任务。</p>
               <p className="hint">脚本内容会加密保存。是否允许运行由对应设备自己的配置决定，面板里不能远程打开这个开关。</p>
               <form onSubmit={handleCreateHook}>
                 <label>脚本名称</label>

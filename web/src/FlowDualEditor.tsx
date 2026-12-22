@@ -10,7 +10,8 @@ import {
   applyNodeChanges,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import { apiFetch, FlowItem, NodeItem, RepoItem } from './api';
+import TaskHooks from './TaskHooks';
+import { apiFetch, FlowItem, HookBindings, HookItem, NodeItem, RepoItem } from './api';
 import { fmtTime, stepOpLabel } from './ui';
 
 export interface StepDraft {
@@ -20,6 +21,7 @@ export interface StepDraft {
   sourceId: string;
   targetId: string;
   requires: string[];
+  bindings: HookBindings;
   pathsText: string;
   excludesText: string;
   sqliteText: string;
@@ -41,6 +43,8 @@ interface TriggerPreview {
 }
 
 interface Props {
+  hooks: HookItem[];
+  onManageHooks: () => void;
   nodes: NodeItem[];
   repos: RepoItem[];
   flows: FlowItem[];
@@ -66,6 +70,7 @@ function defaultStep(idx: number, nodes: NodeItem[], repos: RepoItem[]): StepDra
     sourceId: idx === 0 ? '' : writable,
     targetId: idx === 0 ? writable : '',
     requires: [],
+    bindings: {},
     pathsText: '',
     excludesText: '',
     sqliteText: '',
@@ -156,6 +161,7 @@ export default function FlowDualEditor(props: Props) {
                 第 {f.activeRev} 版 · {f.steps.length > 1 ? `共 ${f.steps.length} 步` : `目标：${target?.name || step?.targetId}`}
                 {step && !manual && ` · ${scheduleLabel(step)} · ${f.defaults?.timezone || '未设置时区'}`}
               </div>
+              {step?.config?.hooks && <div className="muted-line">已绑定 {Object.keys(step.config.hooks).length} 个自定义脚本</div>}
               {f.enabled && !!step?.nextAt && (
                 <div className="muted-line" title="按当前浏览器时区显示">下次备份：{fmtTime(step.nextAt)}</div>
               )}
@@ -182,7 +188,7 @@ export default function FlowDualEditor(props: Props) {
   );
 }
 
-function Editor({ existing, initialRepoId, nodes, repos, onSaved, onEdit, onFlash }: Props & { existing?: FlowItem }) {
+function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, onSaved, onEdit, onFlash }: Props & { existing?: FlowItem }) {
   const [viewMode, setViewMode] = useState<'canvas' | 'form'>('form');
   const [layoutRev, setLayoutRev] = useState(0);
   const [working, setWorking] = useState('');
@@ -203,6 +209,7 @@ function Editor({ existing, initialRepoId, nodes, repos, onSaved, onEdit, onFlas
       sourceId: st.sourceId || '',
       targetId: st.targetId || '',
       requires: st.requires || [],
+      bindings: st.config?.hooks || {},
       pathsText: (st.config?.paths || []).join('\n'),
       excludesText: (st.config?.excludes || []).join('\n'),
       sqliteText: (st.config?.sqlite || []).join('\n'),
@@ -279,7 +286,7 @@ function Editor({ existing, initialRepoId, nodes, repos, onSaved, onEdit, onFlas
         sourceId: st.sourceId || undefined,
         targetId: st.targetId || undefined,
         requires: st.requires,
-        config: { ...st.originalConfig, ...cfg },
+        config: { ...st.originalConfig, ...cfg, hooks: st.op === 'capture' && Object.keys(st.bindings).length ? st.bindings : undefined },
         schedule: {
           trigger: st.trigger,
           anchor: st.anchor,
@@ -478,7 +485,7 @@ function Editor({ existing, initialRepoId, nodes, repos, onSaved, onEdit, onFlas
         )}
         {(steps.length > 1 || viewMode === 'canvas' || st.op !== 'capture') && (
           <label>这一步做什么
-            <select value={st.op} onChange={e => change({ op: e.target.value as StepDraft['op'] })}>
+            <select value={st.op} onChange={e => change({ op: e.target.value as StepDraft['op'], bindings: {} })}>
               <option value="capture">备份目录</option>
               <option value="replicate">复制到其他仓库</option>
               <option value="verify">校验副本</option>
@@ -488,7 +495,7 @@ function Editor({ existing, initialRepoId, nodes, repos, onSaved, onEdit, onFlas
         )}
         <div className="grid-2">
           <label>在哪个设备上执行
-            <select value={st.runnerId} onChange={e => change({ runnerId: e.target.value })}>
+            <select value={st.runnerId} onChange={e => change({ runnerId: e.target.value, bindings: {} })}>
               <option value="">请选择设备</option>
               {nodes.map(n => <option key={n.id} value={n.id} disabled={!!n.revokedAt}>{n.name}{n.isLocal ? '（本机）' : '（远程）'}</option>)}
             </select>
@@ -518,6 +525,8 @@ function Editor({ existing, initialRepoId, nodes, repos, onSaved, onEdit, onFlas
                 <span className="field-hint">可填写范围：{runner.capabilities.allowedSources.join('、')}</span>
               )}
             </label>
+            <TaskHooks runner={runner} hooks={hooks} bindings={st.bindings} onManage={onManageHooks}
+              single={steps.length === 1 && st.consistency === 'online'} onChange={bindings => change({ bindings })} />
             <details>
               <summary>跳过规则与 SQLite 数据库{st.excludesText || st.sqliteText ? '（已填写）' : ''}</summary>
               <label>要跳过的文件或目录（每行一个）
@@ -602,6 +611,7 @@ function Editor({ existing, initialRepoId, nodes, repos, onSaved, onEdit, onFlas
   const issue = !flowName.trim() ? '请先填一个任务名称'
     : missingNode ? '请先在「设备」页启用本机，并选择执行设备'
     : missingTarget ? '请选择一个可写仓库（没有的话先去「存储仓库」新建）'
+    : steps.length > 1 && steps.some(st => Object.keys(st.bindings).length) ? '多步骤任务暂不支持脚本，请先移除脚本选择'
     : needsSource ? '请填写至少一个要备份的目录'
     : invalidInterval ? '间隔时间必须是正整数'
     : '';

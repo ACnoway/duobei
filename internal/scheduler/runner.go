@@ -152,6 +152,14 @@ func (r *Runner) triggerCapture(ctx context.Context, actorID, flowID, triggerKey
 		return nil, fmt.Errorf("parse capture config: %w", err)
 	}
 
+	if len(capCfg.Hooks) > 0 {
+		if !r.agentCfg.EnableScripts {
+			return nil, errCaptureScriptsDisabled
+		}
+		if !onlineCapture(capCfg) {
+			return nil, flow.ErrInvalidHook
+		}
+	}
 	if due != nil && (stepID != due.stepID || !onlineCapture(capCfg)) {
 		return nil, errUnsupportedSchedule
 	}
@@ -187,6 +195,18 @@ func (r *Runner) triggerCapture(ctx context.Context, actorID, flowID, triggerKey
 		}
 		if !allowed {
 			return errors.New("forbidden: local capture resources unavailable or dispatch paused")
+		}
+		if len(capCfg.Hooks) > 0 {
+			var steps int
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM flow_steps WHERE flow_id=? AND rev=?`, flowID, rev).Scan(&steps); err != nil {
+				return err
+			}
+			if steps != 1 {
+				return flow.ErrInvalidHook
+			}
+			if err := flow.CheckHooks(ctx, tx, actorID, runnerID, capCfg.Hooks); err != nil {
+				return err
+			}
 		}
 		if due != nil {
 			if err := due.claim(ctx, tx); err != nil {
@@ -282,19 +302,53 @@ func (r *Runner) executeCapture(ctx context.Context, jobID, flowID, runID, stepR
 		`, attemptID, logSeq, level, msg, store.NowMillis())
 	}
 
+	res := r.performCapture(ctx, flowID, runID, attemptID, repoID, repoPath, secretRef, capCfg, writeLog)
+	markFailed := func(message string) {
+		// Failure after a completed backup must not discard or downgrade its snapshot.
+		if res.Outcome == "succeeded" {
+			res.Outcome = "failed"
+			res.RetryClass = "hook_failed"
+			res.SafeMessage = message
+		}
+	}
+	if ref, ok := capCfg.Hooks["post_success"]; ok && res.Outcome == "succeeded" && res.Complete {
+		if !r.runCaptureHook(ctx, attemptID, "post_success", ref, writeLog) {
+			markFailed("备份成功后脚本失败，快照已保留")
+		}
+	}
+	if ref, ok := capCfg.Hooks["finally"]; ok {
+		if !r.runCaptureHook(context.WithoutCancel(ctx), attemptID, "finally", ref, writeLog) {
+			markFailed("收尾脚本失败，快照已保留")
+		}
+	}
+	_ = r.CommitCaptureResult(context.Background(), jobID, flowID, runID, stepRunID, attemptID, repoID, 1, res)
+}
+
+func (r *Runner) performCapture(ctx context.Context, flowID, runID, attemptID, repoID, repoPath, secretRef string, capCfg flow.CaptureConfig, writeLog func(string, string)) *engine.BackupResult {
 	passBytes, err := r.vault.DecryptCredential(context.Background(), secretRef)
 	if err != nil {
 		writeLog("error", "failed to decrypt repository password: "+err.Error())
-		_ = r.CommitCaptureResult(context.Background(), jobID, flowID, runID, stepRunID, attemptID, repoID, 1, &engine.BackupResult{
+		return &engine.BackupResult{
 			Outcome:     "failed",
 			Complete:    false,
 			ExitCode:    -1,
 			RetryClass:  "vault_error",
 			SafeMessage: "unable to decrypt repository credential",
-		})
-		return
+		}
 	}
 	password := string(passBytes)
+	if pre, ok := capCfg.Hooks["pre"]; ok {
+		if !r.runCaptureHook(ctx, attemptID, "pre", pre, writeLog) {
+			class := "hook_failed"
+			if ctx.Err() != nil {
+				class = "cancelled"
+			}
+			return &engine.BackupResult{Outcome: "failed", ExitCode: -1, RetryClass: class, SafeMessage: "备份前脚本失败，未执行采集"}
+		}
+		if err := r.validateCapturePaths(ctx, capCfg, repoPath); err != nil {
+			return &engine.BackupResult{Outcome: "failed", ExitCode: -1, RetryClass: "invalid_path", SafeMessage: "脚本执行后目录校验失败，未执行采集"}
+		}
+	}
 
 	// Handle optional maintenance window stop/start with independent detached watchdog.
 	var watchdogStatePath string
@@ -303,38 +357,35 @@ func (r *Runner) executeCapture(ctx context.Context, jobID, flowID, runID, stepR
 		win := *capCfg.MaintenanceWindow
 		if len(win.DockerContainers) > 0 && !r.agentCfg.EnableDocker {
 			writeLog("error", hooks.ErrServiceControlDisabled.Error())
-			_ = r.CommitCaptureResult(context.Background(), jobID, flowID, runID, stepRunID, attemptID, repoID, 1, &engine.BackupResult{
+			return &engine.BackupResult{
 				Outcome:     "failed",
 				Complete:    false,
 				ExitCode:    -1,
 				RetryClass:  "docker_disabled",
 				SafeMessage: hooks.ErrServiceControlDisabled.Error(),
-			})
-			return
+			}
 		}
 		if _, err := hooks.CheckWindow(win, time.Now()); err != nil {
 			writeLog("error", "maintenance window check failed: "+err.Error())
-			_ = r.CommitCaptureResult(context.Background(), jobID, flowID, runID, stepRunID, attemptID, repoID, 1, &engine.BackupResult{
+			return &engine.BackupResult{
 				Outcome:     "failed",
 				Complete:    false,
 				ExitCode:    -1,
 				RetryClass:  "outside_maintenance_window",
 				SafeMessage: err.Error(),
-			})
-			return
+			}
 		}
 		if len(win.DockerContainers) > 0 {
 			running, err := hooks.SnapshotRunningDocker(ctx, win.DockerContainers)
 			if err != nil {
 				writeLog("error", "failed inspecting docker containers: "+err.Error())
-				_ = r.CommitCaptureResult(context.Background(), jobID, flowID, runID, stepRunID, attemptID, repoID, 1, &engine.BackupResult{
+				return &engine.BackupResult{
 					Outcome:     "failed",
 					Complete:    false,
 					ExitCode:    -1,
 					RetryClass:  "docker_inspect_failed",
 					SafeMessage: err.Error(),
-				})
-				return
+				}
 			}
 			if len(running) > 0 {
 				maxDown := win.MaxDowntimeSeconds
@@ -354,14 +405,13 @@ func (r *Runner) executeCapture(ctx context.Context, jobID, flowID, runID, stepR
 				watchdogStatePath = filepath.Join(r.agentCfg.WorkDir, "recovery-"+attemptID+".json")
 				if _, err := hooks.StartIndependentWatchdog(r.agentCfg.BinaryPath, watchdogStatePath, st); err != nil {
 					writeLog("error", "failed starting independent watchdog: "+err.Error())
-					_ = r.CommitCaptureResult(context.Background(), jobID, flowID, runID, stepRunID, attemptID, repoID, 1, &engine.BackupResult{
+					return &engine.BackupResult{
 						Outcome:     "failed",
 						Complete:    false,
 						ExitCode:    -1,
 						RetryClass:  "watchdog_failed",
 						SafeMessage: err.Error(),
-					})
-					return
+					}
 				}
 				stoppedState = &st
 				writeLog("info", fmt.Sprintf("stopping %d running container(s) under watchdog protection", len(running)))
@@ -372,14 +422,13 @@ func (r *Runner) executeCapture(ctx context.Context, jobID, flowID, runID, stepR
 					stoppedState.RecoveredAt = store.NowMillis()
 					stoppedState.RecoveredBy = "agent:stop_error"
 					_ = hooks.WriteState(watchdogStatePath, *stoppedState)
-					_ = r.CommitCaptureResult(context.Background(), jobID, flowID, runID, stepRunID, attemptID, repoID, 1, &engine.BackupResult{
+					return &engine.BackupResult{
 						Outcome:     "failed",
 						Complete:    false,
 						ExitCode:    -1,
 						RetryClass:  "docker_stop_failed",
 						SafeMessage: err.Error(),
-					})
-					return
+					}
 				}
 			}
 		}
@@ -444,7 +493,7 @@ func (r *Runner) executeCapture(ctx context.Context, jobID, flowID, runID, stepR
 	}
 	writeLog("info", fmt.Sprintf("backup finished: outcome=%s exitCode=%d msg=%s", res.Outcome, res.ExitCode, res.SafeMessage))
 
-	_ = r.CommitCaptureResult(context.Background(), jobID, flowID, runID, stepRunID, attemptID, repoID, 1, res)
+	return res
 }
 
 // CommitCaptureResult atomically records attempt outcome, batch/replica, and releases holds.

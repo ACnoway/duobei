@@ -375,6 +375,86 @@ func TestP1EndToEndBackupAndReadOnlyImport(t *testing.T) {
 		t.Fatalf("restored artifacts missing: foundDB=%v foundCN=%v", foundDB, foundCN)
 	}
 
+	t.Run("PinnedTaskScripts", func(t *testing.T) {
+		if _, err := os.Stat("/bin/sh"); err != nil {
+			t.Skip("needs /bin/sh")
+		}
+		post := func(path string, body any, want int) *httptest.ResponseRecorder {
+			t.Helper()
+			res := doReq("POST", "/api/v1/"+path, body, nil)
+			if res.Code != want {
+				t.Fatalf("%s: %d %s", path, res.Code, res.Body)
+			}
+			return res
+		}
+		create := func(phase string, exit int) string {
+			body := fmt.Sprintf("echo $DUOBEI_HOOK_PHASE >> phases; echo private-output; exit %d", exit)
+			resp := post("hooks", map[string]any{"name": phase, "phase": phase, "nodeId": node1.ID, "workdir": workDir, "body": body}, 201)
+			var hook struct{ ID string }
+			if err := json.Unmarshal(resp.Body.Bytes(), &hook); err != nil {
+				t.Fatal(err)
+			}
+			return hook.ID
+		}
+		pre, postOK, final := create("pre", 0), create("post_success", 0), create("finally", 0)
+		ref := func(id string) map[string]any { return map[string]any{"id": id, "rev": 1} }
+		refs := map[string]any{"pre": ref(final), "post_success": ref(postOK), "finally": ref(final)}
+		spec := map[string]any{"name": "hook test", "steps": []any{map[string]any{
+			"id": "capture", "op": "capture", "runnerId": node1.ID, "targetId": managedRepo.ID,
+			"config":   map[string]any{"paths": []string{srcDir}, "hooks": refs},
+			"schedule": map[string]any{"trigger": "interval", "seconds": 3600},
+		}}}
+		post("flows/preview", spec, 422)
+		post("flows", spec, 422)
+		refs["pre"] = ref(pre)
+		post("flows/preview", spec, 200)
+		publish := func() store.Flow {
+			resp := post("flows", spec, 201)
+			var saved struct{ Flow store.Flow }
+			if err := json.Unmarshal(resp.Body.Bytes(), &saved); err != nil {
+				t.Fatal(err)
+			}
+			return saved.Flow
+		}
+		task := publish()
+		post("hooks/"+pre+"/versions", map[string]any{"body": "exit 13"}, 201)
+		post("flows/"+task.ID+"/runs", map[string]any{}, 422)
+		if err := runner.SetCaptureEnabled(ctx, task.OwnerID, task.ID, 1, true, time.Now()); err == nil {
+			t.Fatal("disabled scripts allowed scheduling")
+		}
+		enabled := agentCfg
+		enabled.EnableScripts = true
+		worker := scheduler.NewRunner(db, v, resticEng, enabled)
+		check := func(f store.Flow, wantState, phases string, snapshots int) {
+			t.Helper()
+			marker := filepath.Join(workDir, "phases")
+			if err := os.WriteFile(marker, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			started, err := worker.TriggerManualCapture(ctx, f.OwnerID, f.ID, "", "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			j := waitJob(started.JobID)
+			got, err := os.ReadFile(marker)
+			if err != nil || string(got) != phases || j.State != wantState {
+				t.Fatalf("job=%s error=%s phases=%q err=%v", j.State, j.ErrorJSON, got, err)
+			}
+			var count int
+			if err := db.SQL.QueryRow(`SELECT count(*) FROM batches WHERE capture_run=? AND complete=1`, started.StepRunID).Scan(&count); err != nil || count != snapshots {
+				t.Fatalf("complete snapshots=%d: %v", count, err)
+			}
+			if err := db.SQL.QueryRow(`SELECT count(*) FROM hook_runs WHERE attempt_id=? AND hook_rev=1 AND output_excerpt=''`, started.AttemptID).Scan(&count); err != nil || count != bytes.Count(got, []byte("\n")) {
+				t.Fatalf("script records=%d: %v", count, err)
+			}
+		}
+		check(task, "succeeded", "pre\npost_success\nfinally\n", 1)
+		refs["pre"] = ref(create("pre", 1))
+		check(publish(), "failed", "pre\nfinally\n", 0)
+		refs["pre"], refs["post_success"] = ref(pre), ref(create("post_success", 1))
+		check(publish(), "failed", "pre\npost_success\nfinally\n", 1)
+	})
+
 	t.Run("ScheduledCaptureAndRestore", func(t *testing.T) {
 		id := flowResp.Flow.ID
 		path := "/api/v1/flows/" + id

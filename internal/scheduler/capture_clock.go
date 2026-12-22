@@ -87,6 +87,9 @@ func (r *Runner) SetCaptureEnabled(ctx context.Context, owner, id string, rev in
 		if json.Unmarshal([]byte(config), &cfg) != nil || !onlineCapture(cfg) {
 			return errUnsupportedSchedule
 		}
+		if len(cfg.Hooks) > 0 && !r.agentCfg.EnableScripts {
+			return errCaptureScriptsDisabled
+		}
 		if err := r.validateCapturePaths(ctx, cfg, repo); err != nil {
 			return errors.New("备份目录、SQLite 文件或仓库不在允许范围内，或者和系统目录重叠")
 		}
@@ -168,6 +171,9 @@ func (r *Runner) DispatchDueCaptures(ctx context.Context, now time.Time) error {
 		}
 		if err != nil {
 			message := "启动备份失败，请检查目录权限、路径、密码和定时配置"
+			if errors.Is(err, errCaptureScriptsDisabled) || errors.Is(err, flow.ErrInvalidHook) {
+				message = err.Error()
+			}
 			if errors.Is(err, store.ErrConflict) || errors.Is(err, ErrNodeSlotExhausted) {
 				message = "仓库或设备正忙，稍后会自动重试"
 			}

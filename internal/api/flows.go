@@ -32,6 +32,10 @@ func (s *Server) handlePreviewFlow(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_FLOW", err.Error(), "", "", false)
 		return
 	}
+	if err := compiled.CheckHooks(r.Context(), s.db.SQL, getSession(r.Context()).UserID); err != nil {
+		writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_HOOK", flow.ErrInvalidHook.Error(), "steps[0].config.hooks", "", false)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"valid":            true,
 		"order":            compiled.Order,

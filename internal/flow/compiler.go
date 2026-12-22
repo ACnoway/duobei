@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"time"
@@ -43,6 +44,7 @@ type ScheduleSpec struct {
 }
 
 type CaptureConfig struct {
+	Hooks             map[string]HookRef       `json:"hooks,omitempty"`
 	Paths             []string                 `json:"paths"`
 	Excludes          []string                 `json:"excludes,omitempty"`
 	SQLite            []string                 `json:"sqlite,omitempty"`
@@ -115,6 +117,13 @@ func Compile(spec FlowSpec) (*CompiledFlow, error) {
 		if strings.TrimSpace(st.RunnerID) == "" {
 			return nil, &ValidationError{Code: "MISSING_RUNNER", Message: "必须指定执行节点 runnerId", Field: fmt.Sprintf("steps[%d].runnerId", i), StepID: st.ID}
 		}
+		bindings, err := visibleHooks(st.Config)
+		if err != nil {
+			return nil, &ValidationError{Code: "INVALID_CONFIG", Message: "步骤配置无效，脚本仅可提交阶段、编号和版本", StepID: st.ID}
+		}
+		if len(bindings) != 0 && (st.Op != "capture" || len(spec.Steps) != 1) {
+			return nil, &ValidationError{Code: "INVALID_HOOK", Message: "脚本仅支持单步本机在线备份", StepID: st.ID}
+		}
 		if st.Op == "capture" {
 			if strings.TrimSpace(st.TargetID) == "" {
 				return nil, &ValidationError{Code: "MISSING_TARGET", Message: "采集步骤必须指定目标仓库 targetId", Field: fmt.Sprintf("steps[%d].targetId", i), StepID: st.ID}
@@ -122,6 +131,12 @@ func Compile(spec FlowSpec) (*CompiledFlow, error) {
 			var cfg CaptureConfig
 			if err := json.Unmarshal(st.Config, &cfg); err != nil {
 				return nil, &ValidationError{Code: "INVALID_CONFIG", Message: "采集配置 JSON 无效", Field: fmt.Sprintf("steps[%d].config", i), StepID: st.ID}
+			}
+			if !maps.Equal(cfg.Hooks, bindings) {
+				return nil, &ValidationError{Code: "INVALID_HOOK", Message: "脚本配置重复，请仅提交一个 hooks 字段", StepID: st.ID}
+			}
+			if len(cfg.Hooks) > 0 && (cfg.MaintenanceWindow != nil || (cfg.Consistency != "" && cfg.Consistency != "online")) {
+				return nil, &ValidationError{Code: "INVALID_HOOK", Message: "维护窗口暂不支持任务脚本", StepID: st.ID}
 			}
 			if len(cfg.Paths) == 0 {
 				return nil, &ValidationError{Code: "EMPTY_PATHS", Message: "采集步骤至少选择一个源目录", Field: fmt.Sprintf("steps[%d].config.paths", i), StepID: st.ID}
@@ -241,6 +256,9 @@ func PublishFlow(ctx context.Context, db *store.DB, flowID, ownerID string, expe
 	now := store.NowMillis()
 
 	err := db.WithTx(ctx, func(tx *sql.Tx) error {
+		if err := compiled.CheckHooks(ctx, tx, ownerID); err != nil {
+			return err
+		}
 		if flowID == "" {
 			flowID = store.NewID("flw")
 			newRev = 1

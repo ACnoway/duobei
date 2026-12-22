@@ -4,7 +4,7 @@ WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web/ ./
-COPY deploy/get-agent.sh /src/deploy/get-agent.sh
+COPY deploy/get-agent.sh deploy/docker-compose.agent.yml /src/deploy/
 RUN npm run build
 
 # Both targets share module downloads. The agent never needs Node or the console.

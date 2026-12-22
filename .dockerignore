@@ -1,6 +1,7 @@
 # Build context allowlist: no runtime state, local configuration or prebuilt UI.
 **
 !deploy/get-agent.sh
+!deploy/docker-compose.agent.yml
 !go.mod
 !go.sum
 !LICENSE

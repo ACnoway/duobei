@@ -6,15 +6,27 @@
 
 1. 在「设备」点击「添加设备」。只备份面板所在的机器请用「启用本机」。
 2. 选择 Docker、Linux、Windows 或 macOS；Windows 需选择目标 CPU 架构，其他平台自动识别。确认地址是**目标机器可访问**的受信任 HTTPS 面板基址（域名或 IPv4，可带端口），反代需支持 `/agent/v1/` 及 WebSocket。通过 SSH 隧道进入面板时不要填 `127.0.0.1`。
-3. Linux、Docker 或 macOS 点「下一步：获取部署命令」→「复制部署命令」，将整行粘贴到交互终端执行。Windows 点「下一步：下载安装包」，核验 EXE 后双击并允许管理员安装，粘贴向导提供的面板地址。无需启用 PowerShell 脚本执行。
+3. Docker 选「一键安装」或「Compose 自行部署」。前者和 Linux、macOS 一样，点「下一步：获取部署命令」→「复制部署命令」，将整行粘贴到交互终端执行。后者复制或下载 `compose.yml`，再在该文件所在目录执行向导的首次启动命令。Windows 点「下一步：下载安装包」，核验 EXE 后双击并允许管理员安装，粘贴向导提供的面板地址。无需启用 PowerShell 脚本执行。
 4. 终端显示 `Enrollment code` 或安装窗口提示接入码后，在面板选填设备名称，点击「生成接入码」和「复制接入码」，粘贴到提示处并回车或点击安装。面板填写的名称优先于设备主机名；留空时使用主机名。命令不含接入码，输入不回显。接入码仅可用一次，10 分钟内有效；关闭窗口或返回修改安装方式会清除页面显示，不会吊销未使用的码。
-5. 保持向导打开可自动查看本次配对进度。未使用时可以点「撤销接入码」立即使其失效；注册成功后向导清除接入码并等待 Agent 上线，撤销接入码不会停用已注册的设备。已注册但未上线时，请检查 HTTPS 地址、证书、反代与目标机器的服务日志，不要反复创建身份。Docker 可运行 `docker logs --tail 30 duobei-agent` 查看日志。
+5. 保持向导打开可自动查看本次配对进度。未使用时可以点「撤销接入码」立即使其失效；注册成功后向导清除接入码并等待 Agent 上线，撤销接入码不会停用已注册的设备。已注册但未上线时，请检查 HTTPS 地址、证书、反代与目标机器的服务日志，不要反复创建身份。Docker 一键安装可用 `docker logs --tail 30 duobei-agent` 查看日志，Compose 方式在配置目录运行 `docker compose logs --tail 30 agent`。
 
-正式版本面板使用同版本发布物（含预发布版本）；开发或预览面板默认选择最新稳定版，首次稳定版发布前无法直接下载安装。向导 Docker 方式使用 `docker run`，容器名 `duobei-agent`，身份卷 `duobei-agent-data`。不要清空身份卷，也不要直接改用下面独立的 Compose 卷重新注册。已有设备升级应沿用原安装方式、配置和身份。
+正式版本面板使用同版本发布物（含预发布版本）；开发或预览面板默认选择最新稳定版，首次稳定版发布前无法直接下载安装。Docker 一键安装使用 `docker run`，容器名 `duobei-agent`，身份卷 `duobei-agent-data`。不要清空身份卷，也不要直接改用下面独立的 Compose 卷重新注册。已有设备升级应沿用原安装方式、配置和身份。
 
 ## 一键安装：Linux、macOS 或 Docker
 
-面板的一行命令从 GitHub 仓库下载 [get-agent.sh](../deploy/get-agent.sh)，正式版固定 `v版本` 对应源码，预览版使用 `master`。**先以面板内置 SHA256 校验脚本，校验成功才执行**，不会将网络响应直接管道给 Bash。若预览面板落后于 master 导致校验失败，请先更新面板。脚本不接受接入码参数。
+面板的一行命令从 GitHub 仓库下载 [get-agent.sh](../deploy/get-agent.sh)，正式版固定 `v版本` 对应源码，预览版使用 `master`。默认短命令将 GitHub 响应直接交给 Bash，适合信任该来源的场景。若要先校验再执行，请勾选「执行前校验脚本 SHA256」：脚本下载到临时文件，必须与构建面板时的 SHA256 一致。若预览面板因落后于 master 校验失败，请先更新面板。两种方式都从交互终端读取接入码，命令行不接受接入码参数。
+
+直接执行下列命令会询问安装方式（回车默认 `docker`，`auto` 表示原生安装）和 HTTPS 面板地址，使用最新稳定版：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ACnoway/duobei/master/deploy/get-agent.sh | bash
+```
+
+面板生成的命令通过 `bash -s --` 预填方式、地址和可选版本，不用重复输入。例如：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ACnoway/duobei/master/deploy/get-agent.sh | bash -s -- docker https://panel.example.com
+```
 
 也可从对应版本源码取得脚本，审阅后在目标主机运行（下面三种方式选一种，替换示例地址）：
 
@@ -24,7 +36,7 @@ bash get-agent.sh docker https://panel.example.com      # Docker，最新稳定�
 bash get-agent.sh linux https://panel.example.com 1.2.3 # 固定版本，示例版本号
 ```
 
-需要 Bash、curl 和 SHA256 工具。原生方式自动识别 amd64 / arm64、按版本下载 GitHub Release 独立包并核对清单，再解压安装。Linux 使用 systemd，需要 root 或 sudo；macOS 在登录桌面的普通用户终端运行，安装二进制需要 sudo。Docker 使用 Docker Engine 从 GHCR 拉取镜像，私有包需先登录 `ghcr.io`。首次安装失败请检查安装日志；Linux 已创建服务但注册未成功时，请使用下文的 `enroll` 流程，不要删除身份目录。
+需要 Bash 和 curl；原生安装或开启脚本校验时还需要 SHA256 工具。原生方式自动识别 amd64 / arm64、按版本下载 GitHub Release 独立包并核对清单，再解压安装。Linux 使用 systemd，需要 root 或 sudo；macOS 在登录桌面的普通用户终端运行，安装二进制需要 sudo。Docker 使用 Docker Engine 从 GHCR 拉取镜像，私有包需先登录 `ghcr.io`。首次安装失败请检查安装日志；Linux 已创建服务但注册未成功时，请使用下文的 `enroll` 流程，不要删除身份目录。
 
 ## Windows 图形安装程序
 
@@ -50,7 +62,11 @@ docker compose -p duobei -f docker-compose.yml exec duobei cat /var/lib/duobei/s
 
 在宿主机访问 `http://127.0.0.1:8090` 初始化。将要备份的目录明确挂到 `/mnt/sources/子目录:ro`，容器使用 UID 10001。仓库与恢复目录使用独立卷。不要挂载 Docker 套接字，不要使用 `down -v`。跨机接入前用受信任的 HTTPS 反代面板和 `/agent/v1/`（含 WebSocket），不能把远程机器或容器自身的 localhost 当作控制面地址。
 
-**独立节点（手动 Compose 方式）**：在目标机器解压同一 Compose 包。面板「设备 → 添加设备 → Docker」中进入第二步，只使用「生成接入码」，不再执行向导提供的 `docker run` 命令。以下命令使用 Bash，替换面板地址，首次注册时粘贴接入码，看到非空 `deviceId` 再启动。不要把接入码写进 `.env` 或服务参数。
+**独立节点（直接使用面板生成的 compose.yml）**：在「设备 → 添加设备 → Docker → Compose 自行部署」确认目标面板地址后，点「复制 compose.yml」或「下载文件」，保存到目标机器的独立目录。文件基于仓库的 `deploy/docker-compose.agent.yml`，已代入镜像版本、面板地址和项目名 `duobei-agent`，无需另建 `.env`。按需添加只读源目录挂载，不要把接入码写入文件。
+
+首次在该目录的 Bash 终端执行向导中的「复制启动命令」，按提示输入接入码。临时注册容器用 `--enroll-stdin --probe` 将身份写入 `remote_agent_data` 卷，仅注册成功后才启动常驻容器。未注册前只执行 `docker compose up -d` 不能接入。后续重启用 `docker compose up -d`；升级时调整镜像标签并执行 `docker compose pull && docker compose up -d`，保持项目名和卷不变。不要与一键安装的身份卷混用。
+
+**独立节点（使用 Release 中的 Compose 模板）**：在目标机器解压 Compose 包，使用下列命令代替向导中的启动命令。以下命令使用 Bash，替换面板地址，首次注册时粘贴接入码，看到非空 `deviceId` 再启动。不要把接入码写进 `.env` 或服务参数。
 
 ```bash
 export DUOBEI_SERVER_URL=https://panel.example.com

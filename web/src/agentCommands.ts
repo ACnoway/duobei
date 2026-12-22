@@ -1,7 +1,8 @@
 // Never interpolate device names or enrollment codes into shell commands or download URLs.
 declare const __AGENT_BOOTSTRAP_SHA256__: string;
+declare const __AGENT_COMPOSE__: string;
 export const platforms = {
-  Docker: 'Docker Engine · 一键部署',
+  Docker: '一键安装 / Compose',
   Linux: 'systemd · 自动识别架构',
   Windows: '图形安装包 · 无需 PowerShell',
   macOS: 'LaunchAgent · 自动识别架构',
@@ -33,12 +34,31 @@ export function installerLinks(arch: Arch, version?: string) {
   };
 }
 
-export function installCommand(platform: Platform, address: string, version?: string) {
+export function composeYaml(address: string, version?: string) {
+  const panel = panelOrigin(address);
+  if (!panel) return '';
+  return 'name: duobei-agent\n' + __AGENT_COMPOSE__
+    .replace('${DUOBEI_VERSION:-latest}', releaseVersion(version) || 'latest')
+    .replace('${DUOBEI_SERVER_URL:?Set the HTTPS base URL of the panel}', JSON.stringify(panel));
+}
+
+// A subshell keeps the code out of history and the parent shell. The transient
+// registration container and the service share the identity in remote_agent_data.
+export const composeStart = `(set -eo pipefail
+unset code
+docker compose pull agent
+read -rsp 'Enrollment code: ' code </dev/tty; echo
+printf '%s\\n' "$code" | docker compose run --rm -T agent --enroll-stdin --probe
+unset code
+docker compose up -d agent)`;
+
+export function installCommand(platform: Platform, address: string, version?: string, verify = false) {
   const panel = panelOrigin(address);
   if (!panel || platform === 'Windows') return '';
   const tag = releaseVersion(version);
   const { script } = installerLinks('amd64', tag);
-  // Fail closed on partial downloads and on a moving preview branch. The hash is embedded at build time.
+  if (!verify) return `curl -fsSL ${script} | bash -s -- ${platform.toLowerCase()} ${panel}${tag ? ` ${tag}` : ''}`;
+  // Optional check against the exact installer shipped with this console.
   const check = platform === 'macOS' ? 'shasum -a 256 -c -' : platform === 'Linux' ? 'sha256sum -c -' : '(if command -v sha256sum >/dev/null; then sha256sum -c -; else shasum -a 256 -c -; fi)';
   return `(f=$(mktemp) && trap 'rm -f "$f"' EXIT && curl -fsSL --proto '=https' '${script}' -o "$f" && echo "${__AGENT_BOOTSTRAP_SHA256__}  $f" | ${check} && bash "$f" ${platform.toLowerCase()} '${panel}' ${tag || 'latest'})`;
 }

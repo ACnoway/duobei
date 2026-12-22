@@ -66,11 +66,32 @@ try {
     await button(new RegExp('^' + platform)).click();
     await next.click();
     const command = await dialog.locator('pre').innerText();
-    assert.ok(command.includes(`bash "$f" ${platform.toLowerCase()} '${panel}' 1.2.3-rc.1`));
-    assert.ok(command.includes('https://raw.githubusercontent.com/ACnoway/duobei/v1.2.3-rc.1/deploy/get-agent.sh'));
-    assert.ok(!command.includes('\n') && command.includes(digest));
+    const script = 'https://raw.githubusercontent.com/ACnoway/duobei/v1.2.3-rc.1/deploy/get-agent.sh';
+    assert.equal(command, `curl -fsSL ${script} | bash -s -- ${platform.toLowerCase()} ${panel} 1.2.3-rc.1`);
     await button('复制部署命令').click();
     assert.equal(await page.evaluate(() => window.copied), command);
+    const verify = dialog.getByRole('checkbox', { name: /SHA256/ });
+    await verify.check();
+    const checked = await dialog.locator('pre').innerText();
+    assert.ok(checked.includes(script) && checked.includes(digest) && checked.includes('bash "$f"'));
+    await button('复制部署命令').click();
+    assert.equal(await page.evaluate(() => window.copied), checked);
+    await verify.uncheck();
+    if (platform === 'Docker') {
+      await button('Compose 自行部署').click();
+      await button('复制 compose.yml').click();
+      const yaml = await page.evaluate(() => window.copied);
+      assert.ok(yaml.includes(`DUOBEI_SERVER_URL: "${panel}"`) && yaml.includes('ghcr.io/acnoway/duobei-agent:1.2.3-rc.1'));
+      assert.ok(yaml.includes('remote_agent_data:/var/lib/duobei/agent') && !/ENROLL|\$\{|docker[.]sock/.test(yaml));
+      const link = dialog.getByRole('link', { name: '下载文件' });
+      assert.equal(await link.getAttribute('download'), 'compose.yml');
+      assert.equal(decodeURIComponent((await link.getAttribute('href')).split(',').slice(1).join(',')), yaml);
+      await button('复制启动命令').click();
+      const start = await page.evaluate(() => window.copied);
+      assert.ok(start.includes('docker compose run --rm -T agent --enroll-stdin --probe') && start.includes('docker compose up -d agent'));
+      await button('一键安装').click();
+      assert.equal(await dialog.locator('pre').innerText(), command);
+    }
     if (platform !== 'macOS') await button('修改安装选项').click();
   }
   assert.equal(enrollments.length, 0);
@@ -105,14 +126,18 @@ try {
   await button('设备').click();
   await button('添加设备').click();
   await address.fill(panel);
-  await next.click();
+  await button('Compose 自行部署').click();
+  await button('下一步：获取 compose.yml').click();
   await dialog.getByText(/首次发布前/).waitFor();
+  assert.ok((await dialog.locator('pre').first().innerText()).includes('ghcr.io/acnoway/duobei-agent:latest'));
+  assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth));
+  await button('一键安装').click();
   assert.ok((await dialog.locator('pre').innerText()).includes('/master/deploy/get-agent.sh'));
   assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth));
   await button('返回设备列表').click();
   await dialog.waitFor({ state: 'detached' });
   assert.deepEqual(errors, []);
-  console.log('Device onboarding: four deployment methods, validation, copy, code isolation and mobile layout passed');
+  console.log('Device onboarding: short and verified commands, Compose, EXE, validation, copy, code isolation and mobile layout passed');
 } finally {
   await browser.close();
   await server?.close();

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { apiFetch } from './api';
-import { Arch, installCommand, installerLinks, panelOrigin, Platform, platforms, releases, releaseVersion } from './agentCommands';
+import { Arch, composeStart, composeYaml, installCommand, installerLinks, panelOrigin, Platform, platforms, releases, releaseVersion } from './agentCommands';
 import { fmtTime } from './ui';
 
 type Enrollment = { id: string; token: string; expiresAt: number };
@@ -157,17 +157,49 @@ function PairingCode({ windows }: { windows: boolean }) {
   </section>;
 }
 
+function DockerChoice({ compose, onChange }: { compose: boolean; onChange: (value: boolean) => void }) {
+  return <div className="agent-method" role="group" aria-label="Docker 部署方式">
+    <button type="button" aria-pressed={!compose} onClick={() => onChange(false)}>一键安装</button>
+    <button type="button" aria-pressed={compose} onClick={() => onChange(true)}>Compose 自行部署</button>
+  </div>;
+}
+
+function ComposeInstall({ panel, tag }: { panel: string; tag: string }) {
+  const yaml = composeYaml(panel, tag);
+  return <>
+    <div className="space-between">
+      <h3>1. 保存 compose.yml</h3>
+      <div className="row">
+        <a href={`data:text/yaml;charset=utf-8,${encodeURIComponent(yaml)}`} download="compose.yml">下载文件</a>
+        <CopyButton value={yaml} label="复制 compose.yml" />
+      </div>
+    </div>
+    <p className="hint">在目标设备新建独立目录，保存以下文件。已填入面板地址和镜像版本，不含接入码。</p>
+    <pre className="log-box" tabIndex={0}>{yaml}</pre>
+    <div className="space-between">
+      <strong>首次注册并启动</strong>
+      <CopyButton value={composeStart} label="复制启动命令" />
+    </div>
+    <p className="hint">在文件所在目录的 Bash 终端执行。只需注册一次，之后用 <code>docker compose up -d</code> 启动，保留身份卷。</p>
+    <pre className="log-box" tabIndex={0}>{composeStart}</pre>
+  </>;
+}
+
 function InstallDialog({ version, onClose }: { version?: string; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [deploy, setDeploy] = useState(false);
   const [platform, setPlatform] = useState<Platform>('Docker');
+  const [useCompose, setUseCompose] = useState(false);
+  const [verify, setVerify] = useState(false);
   const [arch, setArch] = useState<Arch>('amd64');
   const [address, setAddress] = useState(() => panelOrigin(window.location.origin));
   const panel = panelOrigin(address);
   const tag = releaseVersion(version);
   const windows = platform === 'Windows';
   const links = installerLinks(arch, tag);
-  const command = installCommand(platform, panel, tag);
+  const compose = platform === 'Docker' && useCompose;
+  const dockerChoice = platform === 'Docker' && <DockerChoice compose={compose} onChange={setUseCompose} />;
+  const command = installCommand(platform, panel, tag, verify);
   const terminal = platform === 'macOS' ? 'macOS 终端' : 'Bash 终端';
   useEffect(() => { dialog.current?.showModal(); }, []);
   useEffect(() => {
@@ -186,6 +218,7 @@ function InstallDialog({ version, onClose }: { version?: string; onClose: () => 
           <strong>{p}</strong><span>{platforms[p]}</span>
         </button>)}
       </div>
+      {dockerChoice}
       {windows && <label>目标设备架构
         <select value={arch} onChange={e => setArch(e.target.value as Arch)}>
           <option value="amd64">x86-64 / Intel / AMD</option>
@@ -200,7 +233,7 @@ function InstallDialog({ version, onClose }: { version?: string; onClose: () => 
       <p className="hint">远程设备目前支持注册、心跳和对账，暂不执行远程备份。</p>
       <div className="space-between agent-footer">
         <a href="https://github.com/ACnoway/duobei/blob/master/docs/AGENT_INSTALL.md" target="_blank" rel="noreferrer">安装与升级说明</a>
-        <button type="submit" className="btn" disabled={!panel}>下一步：{windows ? '下载安装包' : '获取部署命令'}</button>
+        <button type="submit" className="btn" disabled={!panel}>下一步：{windows ? '下载安装包' : compose ? '获取 compose.yml' : '获取部署命令'}</button>
       </div>
     </form> : <>
       <div className="row mb-12">
@@ -208,6 +241,7 @@ function InstallDialog({ version, onClose }: { version?: string; onClose: () => 
         <span className="muted">{panel}</span>
         <button className="text-btn" onClick={() => setDeploy(false)}>修改安装选项</button>
       </div>
+      {dockerChoice}
       {!tag && <p className="banner warn">当前为预览版本，将使用<a href={releases} target="_blank" rel="noreferrer">最新稳定版</a>。首次发布前不可下载。</p>}
       {windows ? <>
         <h3>1. 下载并双击 Windows 安装包</h3>
@@ -220,13 +254,14 @@ function InstallDialog({ version, onClose }: { version?: string; onClose: () => 
           <code>{panel}</code>
           <CopyButton value={panel} label="复制面板地址" />
         </div>
-      </> : <>
+      </> : compose ? <ComposeInstall panel={panel} tag={tag} /> : <>
         <div className="space-between">
           <h3>1. 在目标设备运行命令</h3>
-          <CopyButton value={command} label="复制部署命令" />
+          <CopyButton key={command} value={command} label="复制部署命令" />
         </div>
-        <p className="hint">粘贴到 {terminal} 运行。命令从 GitHub 下载并校验<a href={links.script} target="_blank" rel="noreferrer">安装脚本</a>，{platform === 'Docker' ? '再从 GHCR 拉取镜像。' : '自动识别架构并核对安装包。'}仅用于首次安装。</p>
+        <p className="hint">粘贴到 {terminal} 运行。{verify ? '先校验再运行' : '直接运行'} GitHub 上的<a href={links.script} target="_blank" rel="noreferrer">安装脚本</a>，{platform === 'Docker' ? '从 GHCR 拉取镜像。' : '自动识别架构并核对安装包。'}</p>
         <pre className="log-box" tabIndex={0}>{command}</pre>
+        <label className="agent-verify"><input type="checkbox" checked={verify} onChange={e => setVerify(e.target.checked)} />执行前校验脚本 SHA256（命令较长）</label>
       </>}
       <PairingCode windows={windows} />
       <div className="space-between agent-footer">

@@ -59,6 +59,13 @@ if script -qec 'bash get-agent.sh linux https://panel.example.org' /dev/null </d
 for url in 'http://panel.example.org' 'https://127.0.0.1' 'https://name@domain' 'https://domain:65536' 'https://domain/path'; do
   if bash get-agent.sh docker "$url" 2>/dev/null; then exit 1; fi
 done
-printf 'mock-code\n' | script -qec 'bash get-agent.sh docker https://panel.example.org' /dev/null >/dev/null
+# Feed the script on stdin and the prompts on a separate pseudo-terminal, like curl | bash.
+printf 'mock-code\n' | script -qec 'cat get-agent.sh | bash -s -- docker https://panel.example.org' /dev/null >/dev/null
 [[ -f started ]]
+rm started enrolled
+printf 'docker\nhttps://panel.example.org\nmock-code\n' | script -qec 'cat get-agent.sh | bash' /dev/null >/dev/null
+[[ -f started ]]
+rm started enrolled
+sed '$d' get-agent.sh | bash -s -- docker https://panel.example.org
+[[ ! -e started && ! -e enrolled ]]
 echo 'Agent bootstrap: release selection, checksum failures and Docker enrollment passed'

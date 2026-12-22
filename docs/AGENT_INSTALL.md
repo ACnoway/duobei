@@ -2,6 +2,16 @@
 
 使用同一版本的服务端和 Agent。控制面自带本机节点，不需要再装一个 Agent。独立 Agent 用于其他机器主动连回面板；当前支持接入、心跳、重连与对账，尚不执行远程备份。不要把「在线」当作已经备份。
 
+## 从面板添加设备（首次安装）
+
+1. 在「设备」点击「添加设备」。只备份面板所在的机器请用「启用本机」。
+2. 选择 Docker、Linux、Windows 或 macOS；非容器安装还需选择目标 CPU 架构。确认地址是**目标机器可访问**的受信任 HTTPS 面板基址（域名或 IPv4，可带端口），反代需支持 `/agent/v1/` 及 WebSocket。通过 SSH 隧道进入面板时不要填 `127.0.0.1`。
+3. 点击「下一步：获取部署命令」→「复制部署命令」，将整段粘贴到目标机器的交互式终端执行。Docker 使用 Bash 和 Docker Engine，Linux 使用 Bash、curl、tar、sha256sum 和 systemd（root 或 sudo），Windows 使用管理员 PowerShell，macOS 在当前桌面用户的终端中运行。原生安装自动下载 GitHub Release 包并核对 SHA256；Docker 直接从 GHCR 拉取，无需下载 Compose 文件。私有镜像需先登录 GHCR。
+4. 终端显示 `Enrollment code` 后，在面板选填设备名称，点击「生成接入码」和「复制接入码」，粘贴到提示处并回车。面板填写的名称优先于设备主机名；留空时使用主机名。命令不含接入码，输入不回显。接入码仅可用一次，10 分钟内有效；关闭窗口或返回修改安装方式会清除页面显示，不会吊销未使用的码。
+5. 返回设备列表确认「在线」。如果未上线，请检查 HTTPS 地址、证书、反代与目标机器的服务日志，不要反复创建身份。Docker 可运行 `docker logs --tail 30 duobei-agent` 查看日志。
+
+正式版本面板使用同版本发布物（含预发布版本）；开发或预览面板默认选择最新稳定版，首次稳定版发布前无法直接下载安装。向导 Docker 方式使用 `docker run`，容器名 `duobei-agent`，身份卷 `duobei-agent-data`。不要清空身份卷，也不要直接改用下面独立的 Compose 卷重新注册。已有设备升级应沿用原安装方式、配置和身份。
+
 ## 下载与校验
 
 从 [GitHub Releases](https://github.com/ACnoway/duobei/releases) 下载所选版本的 `SHA256SUMS.txt` 及相应压缩包。在同一个目录执行 `sha256sum --check --ignore-missing SHA256SUMS.txt`，确认所下载的每个文件均为 OK。macOS 可用 `shasum -a 256 文件名`，Windows 可用 `Get-FileHash 文件名 -Algorithm SHA256`，逐一对照。解压后进入包目录。
@@ -20,7 +30,7 @@ docker compose -p duobei -f docker-compose.yml exec duobei cat /var/lib/duobei/s
 
 在宿主机访问 `http://127.0.0.1:8090` 初始化。将要备份的目录明确挂到 `/mnt/sources/子目录:ro`，容器使用 UID 10001。仓库与恢复目录使用独立卷。不要挂载 Docker 套接字，不要使用 `down -v`。跨机接入前用受信任的 HTTPS 反代面板和 `/agent/v1/`（含 WebSocket），不能把远程机器或容器自身的 localhost 当作控制面地址。
 
-**独立节点**：在目标机器解压同一 Compose 包。面板「设备」中生成接入码。以下命令使用 Bash，替换面板地址，首次注册时粘贴接入码，看到非空 `deviceId` 再启动。不要把接入码写进 `.env` 或服务参数。
+**独立节点（手动 Compose 方式）**：在目标机器解压同一 Compose 包。面板「设备 → 添加设备 → Docker」中进入第二步，只使用「生成接入码」，不再执行向导提供的 `docker run` 命令。以下命令使用 Bash，替换面板地址，首次注册时粘贴接入码，看到非空 `deviceId` 再启动。不要把接入码写进 `.env` 或服务参数。
 
 ```bash
 export DUOBEI_SERVER_URL=https://panel.example.com

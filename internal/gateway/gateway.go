@@ -237,9 +237,10 @@ func (g *Gateway) HandleEnroll(w http.ResponseWriter, r *http.Request) {
 			return ErrEnrollInvalid
 		}
 
-		name := req.Name
+		// Prefer the name chosen by the owner over the agent's automatic hostname.
+		name := nameHint
 		if name == "" {
-			name = nameHint
+			name = req.Name
 		}
 		if name == "" {
 			name = "remote-agent"

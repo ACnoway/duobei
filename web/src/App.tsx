@@ -85,10 +85,6 @@ export default function App() {
   const [kitPassphrase, setKitPassphrase] = useState('');
   const [kitBusy, setKitBusy] = useState(false);
 
-  // Enrollment state
-  const [enrollNameHint, setEnrollNameHint] = useState('');
-  const [enrollResult, setEnrollResult] = useState<{ token: string; expiresAt: number } | null>(null);
-
   // Endpoint creation
   const [epName, setEpName] = useState('');
   const [epKind, setEpKind] = useState<'rest_server' | 's3' | 'rclone' | 'webdav'>('rest_server');
@@ -208,7 +204,6 @@ export default function App() {
   }, [user, tab, refreshKey]);
 
   useEffect(() => {
-    if (tab !== 'nodes') setEnrollResult(null);
     window.scrollTo(0, 0);
     document.querySelector('.nav-btn.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }, [tab, draft, runId]);
@@ -344,29 +339,6 @@ export default function App() {
       flash('danger', err.message);
     } finally {
       setBusy('');
-    }
-  };
-
-  const handleCreateEnrollment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      const res = await apiFetch<{ token: string; expiresAt: number }>('/nodes/enrollments', {
-        method: 'POST',
-        body: { nameHint: enrollNameHint.trim() || 'node', ttlSeconds: 600 },
-      });
-      setEnrollResult(res);
-      flash('ok', '接入码已生成，10 分钟内有效（只显示这一次）');
-    } catch (err: any) {
-      flash('danger', err.message);
-    }
-  };
-
-  const handleCopyText = async (text: string, label = '命令') => {
-    try {
-      await navigator.clipboard.writeText(text);
-      flash('ok', `${label}已复制`);
-    } catch {
-      flash('warn', '浏览器没让自动复制，请手动选中复制');
     }
   };
 
@@ -847,31 +819,14 @@ export default function App() {
                 <h2>设备</h2>
                 <p className="page-subtitle">管理本机和远程接入的设备，查看备份工具是否安装。</p>
               </div>
-              <button className="btn" disabled={!!busy} onClick={handleEnableLocalNode}>{localNode ? '刷新本机' : '启用本机'}</button>
-            </div>
-            <AgentInstall version={sys?.version.version} />
-            <form onSubmit={handleCreateEnrollment} className="row mb-12">
-              <input
-                className="compact w-280"
-                value={enrollNameHint}
-                onChange={(e) => setEnrollNameHint(e.target.value)}
-                placeholder="给新设备起个名字（如 nas、vps-a）"
-              />
-              <button className="btn secondary" type="submit">生成接入码</button>
-            </form>
-            {enrollResult && (
-              <div className="banner ok">
-                <strong>新设备接入码已生成</strong>（有效至 {fmtTime(enrollResult.expiresAt)}）。请在目标机器的注册提示中粘贴，不要写入命令行或配置文件。
-                <div className="cmd-box">
-                  <code>{enrollResult.token}</code>
-                  <button className="btn secondary sm" type="button" onClick={() => handleCopyText(enrollResult.token, '接入码')}>复制接入码</button>
-                  <button className="btn secondary sm" type="button" onClick={() => setEnrollResult(null)}>隐藏</button>
-                </div>
+              <div className="row">
+                <button className="btn secondary" disabled={!!busy} onClick={handleEnableLocalNode}>{localNode ? '刷新本机' : '启用本机'}</button>
+                <AgentInstall version={sys?.version.version} onRefresh={refresh} />
               </div>
-            )}
+            </div>
 
             {ready && !nodes.length && (
-              <div className="empty-state">还没有设备。点右上角「启用本机」即可开始本机备份。</div>
+              <div className="empty-state">还没有设备。备份这台机器请点「启用本机」，接入其他机器请点「添加设备」。</div>
             )}
 
             {nodes.map((n) => (

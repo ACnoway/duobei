@@ -72,7 +72,7 @@ docker pull ghcr.io/acnoway/duobei:latest
 docker pull ghcr.io/acnoway/duobei-agent:latest
 ```
 
-**优先下载 [GitHub Releases](https://github.com/ACnoway/duobei/releases) 的 `duobei-compose_版本.tar.gz`，无需克隆源码。** 独立 Agent 安装包、Docker 注册命令与升级注意事项见[安装指南](docs/AGENT_INSTALL.md)。
+**优先下载 [GitHub Releases](https://github.com/ACnoway/duobei/releases) 的 `duobei-compose_版本.tar.gz`，无需克隆源码。** 接入其他机器时，在「设备 → 添加设备」选择 Docker、Linux、Windows 或 macOS，确认面板地址后复制部署命令，在目标机器粘贴运行。等终端提示再生成并粘贴一次性接入码。手动安装与升级见[安装指南](docs/AGENT_INSTALL.md)。
 
 新安装也可从仓库根目录使用 [Compose 模板](deploy/docker-compose.yml)。服务仅发布到宿主机 `127.0.0.1:8090`，自动模式首次初始化时生成主密钥，保存在独立的 `duobei_keys` 卷中。请单独备份密钥，不要执行会删除数据卷的 `down -v`。
 

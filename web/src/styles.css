@@ -560,6 +560,40 @@ code {
   color: #cfe0ff;
 }
 
+.agent-dialog {
+  width: min(680px, calc(100% - 24px));
+  max-height: 90dvh;
+  padding: clamp(16px, 3vw, 24px);
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  box-shadow: 0 24px 64px #0006;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+.agent-dialog::backdrop { background: rgb(3 8 20 / 76%); }
+.agent-dialog h2:focus { outline: none; }
+.agent-dialog h3 { margin: 0 0 6px; }
+.agent-dialog a { color: #93c5fd; font-size: 13px; }
+.agent-dialog .log-box { max-height: 165px; margin: 8px 0 18px; user-select: all; }
+.agent-platforms { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 10px 0 18px; }
+.agent-platforms button {
+  text-align: left;
+  background: var(--surface-2);
+  padding: 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  cursor: pointer;
+}
+.agent-platforms button:hover { background: var(--surface-hover); }
+.agent-platforms button[aria-pressed=true] { border-color: var(--primary); background: var(--primary-soft); }
+.agent-platforms button[aria-pressed=true] strong::after { content: '✓'; color: #93c5fd; float: right; }
+.agent-platforms span { display: block; color: var(--muted); margin-top: 4px; font-size: 12px; }
+.agent-pairing input { flex: 1 1 230px; min-width: 0; }
+.agent-footer { padding-top: 16px; margin-top: 18px; border-top: 1px solid var(--border); }
+
 .cmd-box {
   display: flex;
   gap: 10px;

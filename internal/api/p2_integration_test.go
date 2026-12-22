@@ -104,10 +104,15 @@ func TestP2RemoteAgentWSSEnrollRevokeLayoutWebhookAndRcloneRefresh(t *testing.T)
 	}
 	_ = json.Unmarshal(raw, &enr)
 
-	remoteAgentCfg := agent.Config{StateDir: filepath.Join(root, "remote-a"), WorkDir: filepath.Join(root, "remote-a-work"), Name: "vps-a"}
+	remoteAgentCfg := agent.Config{StateDir: filepath.Join(root, "remote-a"), WorkDir: filepath.Join(root, "remote-a-work"), Name: "container-hostname"}
 	idA, err := agent.Enroll(ctx, ts.URL, enr.Token, remoteAgentCfg, agent.TLSOptions{})
 	if err != nil || idA.DeviceID == "" {
 		t.Fatalf("remote agent enroll failed: %v", err)
+	}
+
+	var deviceName string
+	if err := db.SQL.QueryRow(`SELECT name FROM nodes WHERE id=?`, idA.DeviceID).Scan(&deviceName); err != nil || deviceName != "vps-a" {
+		t.Fatalf("owner's device name not applied: %q, err=%v", deviceName, err)
 	}
 
 	// Reusing the SAME token with a DIFFERENT device key must fail
@@ -174,7 +179,7 @@ func TestP2RemoteAgentWSSEnrollRevokeLayoutWebhookAndRcloneRefresh(t *testing.T)
 		"name": "DualViewFlow",
 		"steps": []map[string]any{{
 			"id": "capture", "op": "capture", "runnerId": localNodeID, "targetId": repoOut.ID,
-			"config": map[string]any{"paths": []string{root}},
+			"config":   map[string]any{"paths": []string{root}},
 			"schedule": map[string]any{"trigger": "cron", "expr": "0 1 * * *"},
 		}},
 	}, nil)
@@ -200,7 +205,9 @@ func TestP2RemoteAgentWSSEnrollRevokeLayoutWebhookAndRcloneRefresh(t *testing.T)
 	}
 	// Verify flow active rev remained 1!
 	_, raw = callAPI("GET", "/api/v1/flows/"+fOut.Flow.ID, nil, nil)
-	var fCheck struct{ Rev int `json:"rev"` }
+	var fCheck struct {
+		Rev int `json:"rev"`
+	}
 	_ = json.Unmarshal(raw, &fCheck)
 	if fCheck.Rev != 1 {
 		t.Fatalf("moving layout must not bump flow rev, got %d", fCheck.Rev)

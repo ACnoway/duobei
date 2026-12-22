@@ -1,5 +1,7 @@
 // Use the built console and a fake clipboard. Do not issue real enrollment codes or run installers.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { chromium } from 'playwright-core';
 import { preview } from 'vite';
 
@@ -44,16 +46,24 @@ try {
   }
   const panel = 'https://panel.example.com:8443';
   await address.fill(panel + '/');
-  for (const [platform, check] of [['Docker', 'ghcr.io/acnoway/duobei-agent:1.2.3-rc.1'], ['Linux', 'install-agent.sh'], ['Windows', 'install-agent.ps1'], ['macOS', 'launchctl bootstrap']]) {
+  await button(/^Windows/).click();
+  await page.getByLabel('目标设备架构').selectOption('arm64');
+  await button('下一步：下载安装包').click();
+  assert.equal(await dialog.locator('pre').count(), 0);
+  const release = 'https://github.com/ACnoway/duobei/releases/download/v1.2.3-rc.1';
+  assert.equal(await dialog.getByRole('link', { name: /下载 EXE/ }).getAttribute('href'), `${release}/duobei-agent-setup-windows-arm64.exe`);
+  assert.equal(await dialog.getByRole('link', { name: /SHA256/ }).getAttribute('href'), `${release}/SHA256SUMS.txt`);
+  await button('复制面板地址').click();
+  assert.equal(await page.evaluate(() => window.copied), panel);
+  await button('修改安装选项').click();
+  const digest = createHash('sha256').update(readFileSync('../deploy/get-agent.sh')).digest('hex');
+  for (const platform of ['Docker', 'Linux', 'macOS']) {
     await button(new RegExp('^' + platform)).click();
-    if (platform !== 'Docker') await page.getByLabel('目标设备架构').selectOption('arm64');
     await next.click();
     const command = await dialog.locator('pre').innerText();
-    assert.ok(command.includes(check) && command.includes(panel), platform);
-    if (platform !== 'Docker') {
-      assert.ok(command.includes('releases/download/v1.2.3-rc.1') && command.includes('SHA256SUMS.txt'));
-      assert.ok(command.includes(`_${platform === 'macOS' ? 'darwin' : platform.toLowerCase()}_arm64`));
-    }
+    assert.ok(command.includes(`bash "$f" ${platform.toLowerCase()} '${panel}' 1.2.3-rc.1`));
+    assert.ok(command.includes('https://raw.githubusercontent.com/ACnoway/duobei/v1.2.3-rc.1/deploy/get-agent.sh'));
+    assert.ok(!command.includes('\n') && command.includes(digest));
     await button('复制部署命令').click();
     assert.equal(await page.evaluate(() => window.copied), command);
     if (platform !== 'macOS') await button('修改安装选项').click();
@@ -83,7 +93,7 @@ try {
   await address.fill(panel);
   await next.click();
   await dialog.getByText(/首次发布前/).waitFor();
-  assert.ok((await dialog.locator('pre').innerText()).includes('duobei-agent:latest'));
+  assert.ok((await dialog.locator('pre').innerText()).includes('/master/deploy/get-agent.sh'));
   assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth));
   await button('返回设备列表').click();
   await dialog.waitFor({ state: 'detached' });

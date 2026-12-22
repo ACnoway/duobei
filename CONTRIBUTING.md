@@ -19,6 +19,11 @@ make all
 # 可通过 BROWSER_PATH 指定浏览器可执行文件；首次运行先在 web 下 npm ci。
 (cd web && npm run build && npm run test:restore && npm run test:hooks && npm run test:devices)
 
+# Linux：一键安装脚本离线回归（模拟下载与 Docker，不安装服务）
+bash tests/agent-bootstrap.sh
+
 # 运行全量单元与集成测试（需要本机安装 restic）
 go test -v ./...
 ```
+
+Windows Release 在 Linux 上使用 NSIS 3（`makensis`）和 `zip` 打包。`deploy/get-agent.sh` 的 SHA256 在构建前端时固定，修改后需重建面板。

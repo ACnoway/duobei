@@ -33,7 +33,10 @@ for name in duobei duobei-agent; do
         cp deploy/duobei-agent.service "$stage/"
         bash "$stage/install-agent.sh" check ;;
       darwin) sed 's|/usr/local/bin/duobei\b|/usr/local/bin/duobei-agent|g' deploy/macos/com.duobei.agent.plist > "$stage/com.duobei.agent.plist" ;;
-      windows) sed 's/duobei\.exe/duobei-agent.exe/g' deploy/windows/install-agent.ps1 > "$stage/install-agent.ps1" ;;
+      windows)
+        sed 's/duobei\.exe/duobei-agent.exe/g' deploy/windows/install-agent.ps1 > "$stage/install-agent.ps1"
+        makensis -V2 -NOCD -DARCH="$GOARCH" -DVERSION="$VERSION" deploy/windows/agent-setup.nsi
+        test -s "release-assets/duobei-agent-setup-windows-$GOARCH.exe" ;;
     esac
     if [[ $GOOS/$GOARCH == linux/amd64 ]]; then
       state=$(mktemp -d)

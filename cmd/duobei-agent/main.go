@@ -11,6 +11,13 @@ import (
 
 func main() {
 	args := os.Args[1:]
+	if len(args) == 1 && args[0] == "install-service" {
+		if err := installService(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	// Also accept the unified binary's syntax for existing service templates.
 	if len(args) > 0 && args[0] == "agent" {
 		args = args[1:]

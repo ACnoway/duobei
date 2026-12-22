@@ -5,12 +5,32 @@
 ## 从面板添加设备（首次安装）
 
 1. 在「设备」点击「添加设备」。只备份面板所在的机器请用「启用本机」。
-2. 选择 Docker、Linux、Windows 或 macOS；非容器安装还需选择目标 CPU 架构。确认地址是**目标机器可访问**的受信任 HTTPS 面板基址（域名或 IPv4，可带端口），反代需支持 `/agent/v1/` 及 WebSocket。通过 SSH 隧道进入面板时不要填 `127.0.0.1`。
-3. 点击「下一步：获取部署命令」→「复制部署命令」，将整段粘贴到目标机器的交互式终端执行。Docker 使用 Bash 和 Docker Engine，Linux 使用 Bash、curl、tar、sha256sum 和 systemd（root 或 sudo），Windows 使用管理员 PowerShell，macOS 在当前桌面用户的终端中运行。原生安装自动下载 GitHub Release 包并核对 SHA256；Docker 直接从 GHCR 拉取，无需下载 Compose 文件。私有镜像需先登录 GHCR。
-4. 终端显示 `Enrollment code` 后，在面板选填设备名称，点击「生成接入码」和「复制接入码」，粘贴到提示处并回车。面板填写的名称优先于设备主机名；留空时使用主机名。命令不含接入码，输入不回显。接入码仅可用一次，10 分钟内有效；关闭窗口或返回修改安装方式会清除页面显示，不会吊销未使用的码。
+2. 选择 Docker、Linux、Windows 或 macOS；Windows 需选择目标 CPU 架构，其他平台自动识别。确认地址是**目标机器可访问**的受信任 HTTPS 面板基址（域名或 IPv4，可带端口），反代需支持 `/agent/v1/` 及 WebSocket。通过 SSH 隧道进入面板时不要填 `127.0.0.1`。
+3. Linux、Docker 或 macOS 点「下一步：获取部署命令」→「复制部署命令」，将整行粘贴到交互终端执行。Windows 点「下一步：下载安装包」，核验 EXE 后双击并允许管理员安装，粘贴向导提供的面板地址。无需启用 PowerShell 脚本执行。
+4. 终端显示 `Enrollment code` 或安装窗口提示接入码后，在面板选填设备名称，点击「生成接入码」和「复制接入码」，粘贴到提示处并回车或点击安装。面板填写的名称优先于设备主机名；留空时使用主机名。命令不含接入码，输入不回显。接入码仅可用一次，10 分钟内有效；关闭窗口或返回修改安装方式会清除页面显示，不会吊销未使用的码。
 5. 返回设备列表确认「在线」。如果未上线，请检查 HTTPS 地址、证书、反代与目标机器的服务日志，不要反复创建身份。Docker 可运行 `docker logs --tail 30 duobei-agent` 查看日志。
 
 正式版本面板使用同版本发布物（含预发布版本）；开发或预览面板默认选择最新稳定版，首次稳定版发布前无法直接下载安装。向导 Docker 方式使用 `docker run`，容器名 `duobei-agent`，身份卷 `duobei-agent-data`。不要清空身份卷，也不要直接改用下面独立的 Compose 卷重新注册。已有设备升级应沿用原安装方式、配置和身份。
+
+## 一键安装：Linux、macOS 或 Docker
+
+面板的一行命令从 GitHub 仓库下载 [get-agent.sh](../deploy/get-agent.sh)，正式版固定 `v版本` 对应源码，预览版使用 `master`。**先以面板内置 SHA256 校验脚本，校验成功才执行**，不会将网络响应直接管道给 Bash。若预览面板落后于 master 导致校验失败，请先更新面板。脚本不接受接入码参数。
+
+也可从对应版本源码取得脚本，审阅后在目标主机运行（下面三种方式选一种，替换示例地址）：
+
+```bash
+bash get-agent.sh auto https://panel.example.com        # Linux 或 macOS，最新稳定版
+bash get-agent.sh docker https://panel.example.com      # Docker，最新稳定版
+bash get-agent.sh linux https://panel.example.com 1.2.3 # 固定版本，示例版本号
+```
+
+需要 Bash、curl 和 SHA256 工具。原生方式自动识别 amd64 / arm64、按版本下载 GitHub Release 独立包并核对清单，再解压安装。Linux 使用 systemd，需要 root 或 sudo；macOS 在登录桌面的普通用户终端运行，安装二进制需要 sudo。Docker 使用 Docker Engine 从 GHCR 拉取镜像，私有包需先登录 `ghcr.io`。首次安装失败请检查安装日志；Linux 已创建服务但注册未成功时，请使用下文的 `enroll` 流程，不要删除身份目录。
+
+## Windows 图形安装程序
+
+在面板或对应的 [Release](https://github.com/ACnoway/duobei/releases) 下载 `duobei-agent-setup-windows-amd64.exe` 或 `duobei-agent-setup-windows-arm64.exe`，使用同一版本的 `SHA256SUMS.txt` 核对。两者为 NSIS 图形安装包，内含对应架构的原生 Agent。Windows 需要管理员批准；安装器未使用 Authenticode 签名，若组织策略要求签名请联系管理员，不要关闭安全策略。安装无需 PowerShell、终端或额外下载脚本。
+
+仅首次安装使用。程序安装在系统的 `Program Files\Duobei Agent`，身份保存在其 `state` 子目录，访问仅限管理员、SYSTEM 和该服务。`DuobeiAgent` 以 LocalService 运行，自动启动，不开放脚本、Docker 控制或目录授权。接入码只在安装进程间临时传递，不写入服务参数、文件或系统环境变量。已有安装目录或同名服务时拒绝覆盖。若已经注册但未启动成功，在 Windows「服务」中查看 `DuobeiAgent`，不要重复注册。升级时先停止服务并保留身份，使用已校验的同架构 ZIP 替换二进制后重新启动。卸载时先在面板停用设备，再由管理员停止并删除 `DuobeiAgent` 服务；确认不需要原身份后再移除其专用目录。
 
 ## 下载与校验
 
@@ -49,7 +69,7 @@ Agent 无入站端口，首次注册和常驻进程使用同一 `remote_agent_da
 独立包命名 `duobei-agent_版本_系统_架构`，系统选 `linux`、`windows`、`darwin`，架构选 `amd64`、`arm64`。需要文件备份能力的节点另装 Restic 等工具。新装前请检查系统中没有同名服务；升级先停服务并保留现有身份与配置，换入已校验的可执行文件后重启。
 
 - **Linux / systemd**：在独立包根目录运行 `bash install-agent.sh check`，然后 `sudo bash install-agent.sh https://panel.example.com`。按提示粘贴接入码。仅安装独立节点，不改面板。服务名 `duobei-agent`，可用 `systemctl status duobei-agent` 检查。若初次注册未成功，修正 `/etc/duobei-standalone/agent.env`，获取新码再运行 `sudo bash install-agent.sh enroll`。身份在 `/var/lib/duobei-standalone/agent`。已用统一包安装的节点继续用原 `deploy/install.sh` 和 `/etc/duobei/agent.env` 管理，不混装。
-- **Windows / 管理员 PowerShell**：把 `duobei-agent.exe` 放入受管理员保护的 `C:\Program Files\Duobei`，在包目录执行 `$env:DUOBEI_ENROLL_TOKEN = Read-Host '接入码' -MaskInput`（PowerShell 7.1+），再执行 `.\install-agent.ps1 -ServerUrl https://panel.example.com`。注册后检查 `Get-Service DuobeiAgent`。不要设置系统级接入码。
+- **Windows ZIP / 手动安装（可选，管理员 PowerShell）**：把 `duobei-agent.exe` 放入受管理员保护的 `C:\Program Files\Duobei`，在包目录执行 `$env:DUOBEI_ENROLL_TOKEN = Read-Host '接入码' -MaskInput`（PowerShell 7.1+），再执行 `.\install-agent.ps1 -ServerUrl https://panel.example.com`。注册后检查 `Get-Service DuobeiAgent`。不要设置系统级接入码。
 - **macOS / 当前用户**：安装 `duobei-agent` 到 `/usr/local/bin`。将包内 plist 的 `DUOBEI_SERVER_URL` 修改为 HTTPS 面板基址，用 Bash 运行下面的注册命令，成功后再加载 LaunchAgent。
 
 ```bash

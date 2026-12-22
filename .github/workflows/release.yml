@@ -95,6 +95,9 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      - name: Install Windows installer compiler
+        if: matrix.goos == 'windows'
+        run: sudo apt-get update && sudo apt-get install -y nsis
       - name: Build and package release archive
         env:
           GOOS: ${{ matrix.goos }}
@@ -139,10 +142,12 @@ jobs:
           cp ../source/deploy/docker-compose{,.agent,.secret}.yml ../source/docs/AGENT_INSTALL.md ../source/LICENSE "$bundle/"
           printf 'DUOBEI_VERSION=%s\n' "$VERSION" > "$bundle/.env"
           tar -czf "$bundle.tar.gz" "$bundle"
-          files=({duobei,duobei-agent}_"$VERSION"_{linux,darwin}_{amd64,arm64}.tar.gz {duobei,duobei-agent}_"$VERSION"_windows_{amd64,arm64}.zip "$bundle.tar.gz")
+          files=({duobei,duobei-agent}_"$VERSION"_{linux,darwin}_{amd64,arm64}.tar.gz {duobei,duobei-agent}_"$VERSION"_windows_{amd64,arm64}.zip "$bundle.tar.gz" duobei-agent-setup-windows-{amd64,arm64}.exe)
           for file in "${files[@]}"; do
             test -s "$file"
-            if [[ $file == *.zip ]]; then
+            if [[ $file == *.exe ]]; then
+              test "$(head -c 2 "$file")" = MZ
+            elif [[ $file == *.zip ]]; then
               unzip -tq "$file"
             else
               tar -tzf "$file" > /dev/null
@@ -286,9 +291,9 @@ jobs:
             '### 服务端、独立 Agent、Compose 与校验' \
             '下载对应平台压缩包和 SHA256SUMS.txt，在同一目录核验：' \
             '```bash' 'sha256sum --check --ignore-missing SHA256SUMS.txt' '```' \
-            '独立节点下载 duobei-agent 包，容器部署下载 duobei-compose 包，接入步骤见包内 AGENT_INSTALL.md。' > ../release-body.md
+            'Windows 可直接下载 duobei-agent-setup-windows-对应架构.exe，不需要 PowerShell。其他平台可在面板「添加设备」中复制一键安装命令。' > ../release-body.md
           mapfile -t files < <(awk '{print $2}' SHA256SUMS.txt)
-          test "${#files[@]}" -eq 13
+          test "${#files[@]}" -eq 15
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Duobei $TAG" --prerelease="$IS_PRE" --generate-notes \
             --notes-file ../release-body.md "${files[@]}" SHA256SUMS.txt

@@ -575,7 +575,8 @@ code {
 .agent-dialog::backdrop { background: rgb(3 8 20 / 76%); }
 .agent-dialog h2:focus { outline: none; }
 .agent-dialog h3 { margin: 0 0 6px; }
-.agent-dialog a { color: #93c5fd; font-size: 13px; }
+.agent-dialog a:not(.btn) { color: #93c5fd; font-size: 13px; }
+.agent-dialog a.btn { text-decoration: none; color: white; }
 .agent-dialog .log-box { max-height: 165px; margin: 8px 0 18px; user-select: all; }
 .agent-platforms { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 10px 0 18px; }
 .agent-platforms button {

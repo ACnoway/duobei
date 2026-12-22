@@ -72,7 +72,7 @@ docker pull ghcr.io/acnoway/duobei:latest
 docker pull ghcr.io/acnoway/duobei-agent:latest
 ```
 
-**优先下载 [GitHub Releases](https://github.com/ACnoway/duobei/releases) 的 `duobei-compose_版本.tar.gz`，无需克隆源码。** 接入其他机器时，在「设备 → 添加设备」选择 Docker、Linux、Windows 或 macOS，确认面板地址后复制部署命令，在目标机器粘贴运行。等终端提示再生成并粘贴一次性接入码。手动安装与升级见[安装指南](docs/AGENT_INSTALL.md)。
+**优先下载 [GitHub Releases](https://github.com/ACnoway/duobei/releases) 的 `duobei-compose_版本.tar.gz`，无需克隆源码。** 接入其他机器时，在「设备 → 添加设备」选择 Docker、Linux、Windows 或 macOS，确认面板地址后复制一行命令（从 GitHub 下载并校验[安装脚本](deploy/get-agent.sh)），或直接下载 Windows 图形 EXE。等安装窗口或终端提示再生成并粘贴一次性接入码。手动安装与升级见[安装指南](docs/AGENT_INSTALL.md)。
 
 新安装也可从仓库根目录使用 [Compose 模板](deploy/docker-compose.yml)。服务仅发布到宿主机 `127.0.0.1:8090`，自动模式首次初始化时生成主密钥，保存在独立的 `duobei_keys` 卷中。请单独备份密钥，不要执行会删除数据卷的 `down -v`。
 
@@ -147,7 +147,7 @@ go test ./...
 
 - Linux：从源码构建目录或解压后的发布包根目录执行 `bash deploy/install.sh check`，确认文件后执行 `sudo bash deploy/install.sh install`。检查 `/etc/duobei/server.env` 后自行启用 `duobei-server`。主密钥默认在 `/etc/duobei/keys/master.key`，控制面本地节点使用 `/var/lib/duobei/local-agent`；独立 `duobei-agent` 使用 `/var/lib/duobei/agent`。旧安装须先停服并备份，核对旧密钥、节点身份归属和 `/etc/systemd/system` 中的旧单元再迁移。Nginx 模板适用 1.25.1+，请先替换域名和证书路径。
 - 独立 Agent：使用 HTTPS 控制面基址（不加 `/agent/v1/connect`）。首次注册才设置 `DUOBEI_ENROLL_TOKEN`，注册后立即移除。Linux 在 `/etc/duobei/agent.env` 配置 `DUOBEI_SERVER_URL`，再启用 `duobei-agent`。
-- Windows：将二进制放入受管理员保护的本地目录，使用管理员 PowerShell 运行 `deploy\install-agent.ps1 -ServerUrl https://panel.example.com -BinaryPath 'C:\Program Files\Duobei\duobei.exe'`（发布包内路径）。安装脚本先注册设备，再建立 `DuobeiAgent` 服务；启用系统长路径需显式传 `-EnableLongPaths`。
+- Windows：推荐在「设备 → 添加设备」下载对应架构的 EXE 双击安装，无需 PowerShell。手动使用统一包时，将二进制放入受管理员保护的本地目录，使用管理员 PowerShell 运行 `deploy\install-agent.ps1 -ServerUrl https://panel.example.com -BinaryPath 'C:\Program Files\Duobei\duobei.exe'`（发布包内路径）。安装脚本先注册设备，再建立 `DuobeiAgent` 服务；启用系统长路径需显式传 `-EnableLongPaths`。
 - macOS：将二进制放入 `/usr/local/bin/`，编辑 plist 内的 `DUOBEI_SERVER_URL`，用相同基址执行 `duobei agent --probe --server https://panel.example.com --state-dir "$HOME/Library/Application Support/Duobei"` 完成注册，再把 plist 安装至 `~/Library/LaunchAgents/`。日志位于 `~/Library/Logs/Duobei/agent.log`。
 
 | 场景 | 路径 |
@@ -156,7 +156,7 @@ go test ./...
 | 控制面多架构镜像与 Compose | [deploy/Dockerfile](deploy/Dockerfile)、[deploy/docker-compose.yml](deploy/docker-compose.yml) |
 | 大盘机 B 只追加 `rest-server` | [deploy/rest-server/docker-compose.yml](deploy/rest-server/docker-compose.yml) |
 | Nginx WSS / SSE 反向代理 | [deploy/nginx/duobei-wss.conf](deploy/nginx/duobei-wss.conf) |
-| Windows 桌面 Agent（Service + 长路径） | [deploy/windows/install-agent.ps1](deploy/windows/install-agent.ps1) |
+| Windows 桌面 Agent（Service + 长路径） | [EXE 安装器](deploy/windows/agent-setup.nsi)、[可选 PowerShell 脚本](deploy/windows/install-agent.ps1) |
 | macOS 桌面 Agent（LaunchAgent） | [deploy/macos/com.duobei.agent.plist](deploy/macos/com.duobei.agent.plist) |
 
 ---
@@ -165,4 +165,4 @@ go test ./...
 
 - **持续集成**（[.github/workflows/ci.yml](.github/workflows/ci.yml)）：每次推送 `master`/`main` 或发起 PR 时自动校验设计文档与参考模型、构建前端并运行 `go test -race ./...`。
 - **发布预演**（[Release](.github/workflows/release.yml)）：在 Actions 中手动选择分支并留空标签。仅验证和构建，不推送镜像或创建 Release。输入标签时，其指向必须与所选提交一致。
-- **正式发版**：推送 `vX.Y.Z` 或 `vX.Y.Z-rc.1` 等版本标签会触发发布，普通分支推送和手动预演不会发布。不要包含 `+build` 后缀。Release 包含 6 份通用包、6 份独立 Agent 包、1 份 Compose 包和 SHA256SUMS.txt。镜像只推送 `ghcr.io/acnoway/duobei` 和 `ghcr.io/acnoway/duobei-agent`，使用 GitHub 自带令牌，不需 Docker Hub 账号。GHCR 精确版本不带 `v`，预发布不更新 `latest` 等稳定别名。
+- **正式发版**：推送 `vX.Y.Z` 或 `vX.Y.Z-rc.1` 等版本标签会触发发布，普通分支推送和手动预演不会发布。不要包含 `+build` 后缀。Release 包含 6 份通用包、6 份独立 Agent 包、2 份 Windows Agent 图形安装程序、1 份 Compose 包和 SHA256SUMS.txt。镜像只推送 `ghcr.io/acnoway/duobei` 和 `ghcr.io/acnoway/duobei-agent`，使用 GitHub 自带令牌，不需 Docker Hub 账号。GHCR 精确版本不带 `v`，预发布不更新 `latest` 等稳定别名。

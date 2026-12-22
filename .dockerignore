@@ -1,5 +1,6 @@
 # Build context allowlist: no runtime state, local configuration or prebuilt UI.
 **
+!deploy/get-agent.sh
 !go.mod
 !go.sum
 !LICENSE

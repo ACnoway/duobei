@@ -10,15 +10,15 @@ import {
   RepoItem,
   RunItem,
   setCsrfToken,
-  SnapshotReplica,
   SystemInfo,
 } from './api';
+import RecoveryOverview, { Destination } from './RecoveryOverview';
+import SnapshotList from './SnapshotList';
 import RestorePage, { RestoreSource } from './RestorePage';
 import FlowDualEditor from './FlowDualEditor';
 import {
   auditDecisionLabel,
   endpointKindLabel,
-  fmtAgo,
   fmtBytes,
   fmtTime,
   formatLabel,
@@ -73,7 +73,7 @@ export default function App() {
   const [runs, setRuns] = useState<RunItem[]>([]);
   const [audit, setAudit] = useState<AuditItem[]>([]);
   const [notifications, setNotifications] = useState<any[]>([]);
-  const [overviewSummary, setOverviewSummary] = useState<any[]>([]);
+  const [overviewSummary, setOverviewSummary] = useState<Destination[]>([]);
   const [selfBackups, setSelfBackups] = useState<any[]>([]);
   const [maintPreview, setMaintPreview] = useState<any>(null);
   const [maintAdminPass, setMaintAdminPass] = useState('');
@@ -99,7 +99,6 @@ export default function App() {
   const [repoLocator, setRepoLocator] = useState('');
   const [repoPassword, setRepoPassword] = useState('');
   const [selectedRepoId, setSelectedRepoId] = useState('');
-  const [snapshots, setSnapshots] = useState<SnapshotReplica[]>([]);
 
   // Hook form
   const [hookName, setHookName] = useState('备份前脚本');
@@ -150,7 +149,6 @@ export default function App() {
   const [initialRepoId, setInitialRepoId] = useState('');
   const [draft, setDraft] = useState<FlowItem | 'new' | null>(null);
   const [busy, setBusy] = useState('');
-  const [snapshotBusy, setSnapshotBusy] = useState(false);
   const [repoBusy, setRepoBusy] = useState(false);
   const [runId, setRunId] = useState('');
   const [runError, setRunError] = useState('');
@@ -176,7 +174,7 @@ export default function App() {
     if (['overview', 'repos', 'flows', 'restore'].includes(tab)) list('/repositories', setRepos);
     if (tab === 'overview' || tab === 'flows') list('/flows', setFlows);
     if (tab === 'overview' || tab === 'runs') list('/runs', setRuns);
-    if (tab === 'overview') load<{ destinations: any[] }>('/overview/summary', data => setOverviewSummary(data.destinations ?? []));
+    if (tab === 'overview') load<{ destinations: Destination[] }>('/overview/summary', data => setOverviewSummary(data.destinations ?? []));
     if (tab === 'repos') list('/endpoints', setEndpoints);
     if (tab === 'hooks') list('/hooks', setHooksList);
     if (tab === 'settings') {
@@ -437,23 +435,10 @@ export default function App() {
     }
   };
 
-  const loadRepoSnapshots = async (repoId: string, refreshIndex = false) => {
-    setSnapshotBusy(true);
-    setSnapshots([]);
-    setSelectedRepoId(repoId);
-    try {
-      const res = await apiFetch<{ items: SnapshotReplica[] }>(
-        `/repositories/${repoId}/snapshots${refreshIndex ? '/refresh' : ''}`,
-        { method: refreshIndex ? 'POST' : 'GET' }
-      );
-      setSnapshots(res.items);
-      if (refreshIndex) flash('ok', `已重新读取快照列表，共 ${res.items.length} 份`);
-    } catch (err: any) {
-      setSelectedRepoId('');
-      flash('danger', err.message);
-    } finally {
-      setSnapshotBusy(false);
-    }
+  const openRestore = (repoId: string, replicaId?: string) => {
+    setRestoreSource({ repoId, replicaId });
+    setNotice(null);
+    setTab('restore');
   };
 
   const toggleGrant = async (repo: RepoItem, field: 'canWrite' | 'canMaintain') => {
@@ -473,10 +458,7 @@ export default function App() {
     if (!window.confirm(`确定将「${repo.name}」从面板中移除吗？硬盘上的仓库文件和备份数据不会被删除。`)) return;
     try {
       await apiFetch(`/repositories/${repo.id}/detach`, { method: 'POST' });
-      if (selectedRepoId === repo.id) {
-        setSelectedRepoId('');
-        setSnapshots([]);
-      }
+      if (selectedRepoId === repo.id) setSelectedRepoId('');
       refresh();
       flash('ok', '已从面板移除，原有文件未改动');
     } catch (err: any) {
@@ -579,6 +561,7 @@ export default function App() {
     return <div className="auth-wrap"><span className="muted">正在打开多备一份…</span></div>;
   }
 
+  const preview = sys?.version.version === 'preview';
   const revision = sys?.version.commit;
   const sourceLink = (
     <a
@@ -636,13 +619,14 @@ export default function App() {
           <div className="auth-brand">
             <div className="brand-icon"><Icon name="logo" size={18} /></div>
             <h2>登录多备一份</h2>
+            {preview && <span className="badge warn">测试环境</span>}
           </div>
           {notice && <div className={`banner ${notice.type}`}>{notice.text}</div>}
           <form onSubmit={handleLogin}>
-            <label>账号</label>
-            <input value={loginName} onChange={(e) => setLoginName(e.target.value)} required />
-            <label>密码</label>
-            <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+            <label htmlFor="login-name">账号</label>
+            <input id="login-name" autoComplete="username" value={loginName} onChange={(e) => setLoginName(e.target.value)} required />
+            <label htmlFor="login-password">密码</label>
+            <input id="login-password" autoComplete="current-password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
             <button className="btn block" type="submit">登录</button>
           </form>
           <div className="auth-footer">{sourceLink}</div>
@@ -684,7 +668,7 @@ export default function App() {
             <div className="brand-icon"><Icon name="logo" size={18} /></div>
             <div>
               <h1>多备一份</h1>
-              <span className="version-text">Duobei {sys?.version.version}</span>
+              {preview ? <span className="badge warn">测试环境 · {revision}</span> : <span className="version-text">Duobei {sys?.version.version}</span>}
             </div>
           </div>
           {sourceLink}
@@ -801,6 +785,9 @@ export default function App() {
                 </div>
               </section>
             )}
+            {overviewSummary.length > 0 && (
+              <RecoveryOverview destinations={overviewSummary} onRestore={openRestore} onRepositories={() => setTab('repos')} />
+            )}
             <div className="grid-4 metrics">
               <button className="stat" onClick={() => setTab('flows')}>
                 <span className="label">自动备份</span>
@@ -850,30 +837,6 @@ export default function App() {
                     </div>
                   );
                 })}
-              </section>
-            )}
-            {overviewSummary.length > 0 && (
-              <section className="card">
-                <h3>各仓库最新可恢复数据</h3>
-                <p className="hint">按数据实际备份的时间计算，补传时间不会影响这里。</p>
-                <div className="table-wrap">
-                  <table>
-                    <thead>
-                      <tr><th>仓库</th><th>已校验</th><th>待校验</th><th>最新备份时间</th><th>距今多久</th></tr>
-                    </thead>
-                    <tbody>
-                      {overviewSummary.map((d) => (
-                        <tr key={d.repoId}>
-                          <td><strong>{d.name}</strong></td>
-                          <td><span className="badge ok">{d.verifiedReplicas}</span></td>
-                          <td><span className={`badge ${d.unverifiedReplicas > 0 ? 'warn' : ''}`}>{d.unverifiedReplicas}</span></td>
-                          <td>{d.latestRestorableCapturedAt ? fmtTime(d.latestRestorableCapturedAt) : '还没有可用备份'}</td>
-                          <td>{d.rpoGapSeconds >= 0 ? fmtAgo(d.rpoGapSeconds) : '—'}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
               </section>
             )}
           </>
@@ -1014,7 +977,7 @@ export default function App() {
                     </div>
                     <div className="row">
                       {r.canWrite && <button className="btn secondary" onClick={() => newFlow(r.id)}>{draft ? '继续编辑' : '新建备份'}</button>}
-                      <button className="btn" disabled={snapshotBusy} aria-expanded={selectedRepoId === r.id} onClick={() => selectedRepoId === r.id ? setSelectedRepoId('') : loadRepoSnapshots(r.id)}>
+                      <button className="btn" aria-expanded={selectedRepoId === r.id} onClick={() => setSelectedRepoId(selectedRepoId === r.id ? '' : r.id)}>
                         {selectedRepoId === r.id ? '收起快照' : '查看快照'}
                       </button>
                     </div>
@@ -1078,40 +1041,7 @@ export default function App() {
                       </form>
                     )}
                   </details>
-                  {selectedRepoId === r.id && (
-                    <div className="inset">
-                      <div className="space-between section-head">
-                        <strong>快照列表</strong>
-                        <button className="btn secondary sm" disabled={snapshotBusy} onClick={() => loadRepoSnapshots(r.id, true)}>重新读取仓库</button>
-                      </div>
-                      {snapshotBusy ? <p role="status" className="muted mb-0">正在读取快照…</p> : snapshots.length === 0 ? <p className="muted mb-0">还没有快照</p> : (
-                        <div className="table-wrap">
-                          <table>
-                            <thead><tr><th>快照编号</th><th>备份时间</th><th>完整性</th><th>状态</th><th>操作</th></tr></thead>
-                            <tbody>
-                              {snapshots.map((s) => (
-                                <tr key={s.id}>
-                                  <td><code>{s.locator}</code></td>
-                                  <td>{fmtTime(s.capturedAt)}</td>
-                                  <td><span className={`badge ${s.complete ? 'ok' : 'danger'}`}>{s.complete ? '完整' : '不完整'}</span></td>
-                                  <td><StateBadge state={s.state} /></td>
-                                  <td>
-                                    {s.format === 'restic' && s.state !== 'forgotten' ? (
-                                      <button className="btn secondary sm" onClick={() => {
-                                        setRestoreSource({ repoId: r.id, replicaId: s.id });
-                                        setNotice(null);
-                                        setTab('restore');
-                                      }}>恢复此版本</button>
-                                    ) : '—'}
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      )}
-                    </div>
-                  )}
+                  {selectedRepoId === r.id && <SnapshotList repoId={r.id} onRestore={id => openRestore(r.id, id)} />}
                 </section>
               ))}
 

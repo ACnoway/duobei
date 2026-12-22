@@ -222,6 +222,33 @@ details.card > summary {
 }
 details[open] > summary { margin-bottom: 12px; }
 
+.recovery-overview {
+  border-color: var(--border-strong);
+  background: linear-gradient(120deg, rgba(59, 130, 246, 0.10), transparent 55%), var(--surface);
+}
+.recovery-overview h3 { display: flex; align-items: center; gap: 8px; }
+.recovery-overview h3 svg { color: #93c5fd; }
+.recovery-destination, .snapshot-item {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) minmax(155px, 1.4fr) minmax(105px, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 0;
+  border-top: 1px solid var(--border);
+  font-size: 14px;
+}
+.recovery-overview > p { margin-top: 4px; }
+.snapshot-list > .space-between:first-child { margin-bottom: 10px; }
+.snapshot-list input[type=search] { width: min(100%, 220px); padding: 6px 10px; }
+.snapshot-item { grid-template-columns: minmax(0, 1fr) 155px 94px; }
+.snapshot-item code { max-width: 100%; user-select: all; overflow-wrap: anywhere; }
+.snapshot-item:last-child { padding-bottom: 0; }
+@media (max-width: 960px) {
+  .snapshot-item, .recovery-destination { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+  .snapshot-item > div:first-child, .recovery-destination > :first-child, .recovery-destination > :nth-child(2) { grid-column: 1 / -1; }
+  .snapshot-list .btn.sm, .recovery-overview .btn.sm { min-height: 36px; }
+}
+
 .metrics { margin-bottom: 18px; }
 .metrics .stat {
   text-align: left;

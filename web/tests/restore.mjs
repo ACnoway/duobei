@@ -38,7 +38,12 @@ try {
     if (path === '/system') return reply({ initialized: true, version: {}, vault: { locked: false } });
     if (path === '/auth/me') return reply({ user: { login: 'test' }, csrfToken: 'test' });
     if (path === '/events') return route.fulfill({ contentType: 'text/event-stream', body: '' });
+    if (path === '/overview/summary') return reply({ destinations: [
+      { repoId: 'r', name: '本机仓库', verifiedReplicas: 2, unverifiedReplicas: 1, latestRestorableCapturedAt: versions[0].capturedAt, rpoGapSeconds: 3600 },
+      { repoId: 'slow', name: '归档仓库', verifiedReplicas: 0, unverifiedReplicas: 0, latestRestorableCapturedAt: 0, rpoGapSeconds: -1 },
+    ] });
     if (path === '/repositories') return reply({ items: repos });
+    if (path.endsWith('/snapshots/refresh')) return reply({ message: '仓库暂时不可用' }, 409);
     if (path === '/repositories/slow/snapshots') {
       await lateRepo;
       return reply({ items: [{ ...versions[0], id: 'old', repoId: 'slow' }] });
@@ -73,7 +78,11 @@ try {
     return reply({ items: [] });
   });
   await page.goto(server.resolvedUrls.local[0]);
-  await button('恢复数据').click();
+  await page.getByText('1 / 2 个仓库有可用版本').waitFor();
+  assert.ok(await button('选版本恢复').last().isDisabled());
+  await button('选版本恢复').first().click();
+  assert.equal(await repo.inputValue(), 'r');
+  await version.waitFor();
   const slow = page.waitForRequest('**/slow/snapshots');
   await repo.selectOption('slow');
   await slow;
@@ -123,8 +132,13 @@ try {
   await button('存储仓库').click();
   await button('查看快照').first().click();
   await button('恢复此版本').nth(1).waitFor();
+  const search = page.getByRole('searchbox', { name: '搜索快照编号' });
+  await search.fill('BBB');
+  assert.equal(await button('恢复此版本').count(), 1);
+  await button('重新读取仓库').click();
+  await page.getByText(/仍显示上次的索引/).waitFor();
   omitB = true;
-  await button('恢复此版本').nth(1).click();
+  await button('恢复此版本').click();
   await version.waitFor();
   assert.equal(await version.inputValue(), '');
   assert.equal(await button('浏览文件').count(), 0);

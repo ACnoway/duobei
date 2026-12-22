@@ -15,7 +15,9 @@ try {
   const cloud = dialog.getByRole('button', { name: /远端网盘/ });
   const errors = [], writes = [], repos = [];
   page.on('pageerror', err => errors.push(err.message));
-  let roots = [], reject = true;
+  let roots = [], reject = true, retry = true, releaseSlow;
+  const slow = new Promise(resolve => { releaseSlow = resolve; });
+  const browsed = [];
   await page.route('**/api/v1/**', route => {
     const req = route.request();
     const path = new URL(req.url()).pathname.slice('/api/v1'.length);
@@ -28,6 +30,21 @@ try {
       { id: 'remote', name: '独立设备', capabilities: { allowedRepos: ['/remote'] } },
     ] });
     if (path === '/repository-locations') return reply({ localRoots: ['/mnt/a', '/mnt/b'], rcloneRoots: roots, rcloneAvailable: true });
+    if (path === '/repository-locations/browse') {
+      const payload = req.postDataJSON();
+      browsed.push({ payload, method: req.method(), csrf: req.headers()['x-csrf-token'] });
+      const { kind, root, directory, query } = payload;
+      if (kind === 'rclone') {
+        if (root === 'drive:backups') return slow.then(() => reply({ items: ['过期目录'] }));
+        return reply({ items: ['网站', '长目录'.repeat(50)] });
+      }
+      if (directory === 'sites') {
+        if (retry) { retry = false; return reply({ message: '磁盘暂时不可用' }, 422); }
+        return reply({ items: ['blog'], totalBytes: 4096, freeBytes: 0 });
+      }
+      if (directory === 'sites/blog') return reply({ items: [] });
+      return reply({ items: query === 'none' ? [] : ['sites'], truncated: !query, totalBytes: 8192, freeBytes: 2048 });
+    }
     if (req.method() === 'POST') {
       const { name, locator } = req.postDataJSON();
       writes.push([path, locator, req.headers()['x-csrf-token'], !!req.headers()['idempotency-key']]);
@@ -52,9 +69,31 @@ try {
   await field('仓库名称').fill('移动硬盘');
   await field('仓库子目录').fill('../outside');
   assert.ok(await button('创建仓库').isDisabled());
-  await field('仓库子目录').fill('sites/blog');
+  await button('浏览目录').click();
+  await dialog.getByText(/仅列出前 200/).waitFor();
+  assert.match(await dialog.innerText(), /2.0 KB.*8.0 KB/);
+  await field('搜索当前目录').fill('none');
+  await button('搜索').click();
+  await dialog.getByText('没有匹配的目录。').waitFor();
+  await button('清空搜索').click();
+  await button('进入 sites').click();
+  await dialog.getByText(/磁盘暂时不可用/).waitFor();
+  await button('重试').click();
+  await dialog.getByText('0 B', { exact: true }).waitFor();
+  await button('进入 blog').click();
+  await dialog.getByText(/没有可列出的子目录/).waitFor();
+  await button('↑ 上一级').click();
+  await button('选择 blog').click();
+  assert.equal(await field('仓库名称').inputValue(), '移动硬盘');
+  assert.equal(await field('仓库子目录').inputValue(), 'sites/blog');
   await dialog.getByText('/mnt/b/sites/blog', { exact: true }).waitFor();
   await field('仓库密码（至少 8 位）').fill('fixture-only');
+  await button('浏览目录').click();
+  await button('进入 sites').waitFor();
+  await page.keyboard.press('Escape');
+  await button('浏览目录').waitFor();
+  assert.equal(await field('仓库子目录').inputValue(), 'sites/blog');
+  assert.equal(await field('仓库密码（至少 8 位）').inputValue(), 'fixture-only');
   await field('确认仓库密码').fill('different');
   await button('创建仓库').click();
   await dialog.getByText(/不一致/).waitFor();
@@ -73,11 +112,21 @@ try {
   await page.setViewportSize({ width: 360, height: 740 });
   await button('添加仓库').click();
   await cloud.click();
+  const requested = page.waitForRequest(req => req.url().endsWith('/repository-locations/browse'));
+  await button('浏览目录').click();
+  await requested;
   await dialog.getByLabel('已授权网盘').selectOption(roots[1]);
+  releaseSlow();
   await field('仓库名称').fill('异地');
   await field('仓库子目录').fill('sub/path');
   assert.ok(await button('创建仓库').isDisabled());
-  await field('仓库子目录').fill('网站');
+  await button('浏览目录').click();
+  await dialog.getByText('此位置暂未提供容量信息').waitFor();
+  assert.equal(await dialog.getByText('过期目录').count(), 0);
+  assert.equal(await dialog.getByRole('button', { name: /^进入 / }).count(), 0);
+  assert.ok(await dialog.evaluate(d => d.scrollWidth <= d.clientWidth));
+  await button('选择 网站').click();
+  assert.equal(await field('仓库子目录').inputValue(), '网站');
   await field('仓库密码（至少 8 位）').fill('fixture-only');
   await field('确认仓库密码').fill('fixture-only');
   assert.ok(await dialog.evaluate(d => d.scrollWidth <= d.clientWidth));
@@ -96,8 +145,14 @@ try {
     ['/repositories/imports', '/mnt/b/sites/blog', 'test', true],
     ['/repositories', 'rclone:other:bucket/backups/网站', 'test', true],
   ]);
+  for (const { payload, method, csrf } of browsed) {
+    assert.equal(method, 'POST');
+    assert.equal(csrf, 'test');
+    assert.deepEqual(Object.keys(payload).sort(), ['directory', 'kind', 'query', 'root']);
+  }
+  assert.deepEqual(browsed.at(-1).payload, { kind: 'rclone', root: roots[1], directory: '', query: '' });
   assert.deepEqual(errors, []);
-  console.log('Repositories: disk selection, read-only import, cloud setup, guards, mobile and flow handoff passed');
+  console.log('Repositories: storage selection, folder browsing, space, retry, isolation, import, mobile and flow handoff passed');
 } finally {
   await browser.close();
   await server?.close();

@@ -163,6 +163,15 @@ func testRepositoryRoundTrip(t *testing.T, cloud bool) {
 		t.Fatalf("expected 409 on second setup, got %d", rr2.Code)
 	}
 
+	browse := func(kind, root, dir, query string, headers map[string]string) *httptest.ResponseRecorder {
+		return doReq("POST", "/api/v1/repository-locations/browse", map[string]string{
+			"kind": kind, "root": root, "directory": dir, "query": query,
+		}, headers)
+	}
+	if resp := browse("local", repoRoot, "", "", nil); resp.Code != http.StatusForbidden {
+		t.Fatalf("unexpected access before enabling local node: %d", resp.Code)
+	}
+
 	// 2. Enable local node twice (must be idempotent)
 	rrNode1 := doReq("POST", "/api/v1/nodes/local", nil, nil)
 	if rrNode1.Code != http.StatusCreated {
@@ -180,6 +189,40 @@ func testRepositoryRoundTrip(t *testing.T, cloud bool) {
 	if node1.ID != node2.ID {
 		t.Fatalf("expected idempotent node ID, got %s vs %s", node1.ID, node2.ID)
 	}
+
+	t.Run("BrowseLocations", func(t *testing.T) {
+		kind, base := "local", repoRoot
+		if cloud {
+			kind, base = "rclone", "duobeifixture:repos"
+		}
+		if resp := browse(kind, base, "", "", map[string]string{"X-CSRF-Token": ""}); resp.Code != 403 {
+			t.Fatalf("missing CSRF accepted: %d", resp.Code)
+		}
+		if resp := browse(kind, base+"/legacy-repo", "", "", nil); resp.Code != 403 {
+			t.Fatalf("non-root accepted: %d", resp.Code)
+		}
+		if cloud {
+			if resp := browse(kind, base, "legacy-repo", "", nil); resp.Code != 403 {
+				t.Fatalf("nested remote accepted: %d", resp.Code)
+			}
+		}
+		for i := range 202 {
+			if err := os.Mkdir(filepath.Join(repoRoot, fmt.Sprintf("Folder-%03d", i)), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for query, count := range map[string]int{"": 200, "LEGACY": 1, "folder-20": 2, "absent": 0} {
+			resp := browse(kind, base, "", query, nil)
+			var result struct {
+				Items     []string
+				Truncated bool
+			}
+			if resp.Code != 200 || resp.Header().Get("Cache-Control") != "no-store" || json.Unmarshal(resp.Body.Bytes(), &result) != nil ||
+				len(result.Items) != count || result.Truncated != (query == "") || (query == "LEGACY" && result.Items[0] != "legacy-repo") {
+				t.Fatalf("browse %q failed: %d %s", query, resp.Code, resp.Body)
+			}
+		}
+	})
 
 	if cloud {
 		locations := doReq("GET", "/api/v1/repository-locations", nil, nil)
@@ -233,6 +276,11 @@ func testRepositoryRoundTrip(t *testing.T, cloud bool) {
 	_ = json.Unmarshal(rrImp.Body.Bytes(), &impResp)
 	if impResp.Repository.CanWrite || impResp.Repository.CanMaintain || impResp.ImportedSnapshots != 1 {
 		t.Fatalf("unexpected import result: %+v", impResp)
+	}
+	if !cloud {
+		if resp := browse("local", repoRoot, "legacy-repo", "", nil); resp.Code != 403 {
+			t.Fatalf("registered repository exposed: %d", resp.Code)
+		}
 	}
 	if err := os.WriteFile(filepath.Join(legacySrc, "new.txt"), []byte("legacy-v2"), 0600); err != nil {
 		t.Fatal(err)

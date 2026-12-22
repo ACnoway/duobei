@@ -36,16 +36,13 @@ func ValidateSnapshotPath(raw string) (string, error) {
 	if strings.ContainsRune(raw, 0) || strings.Contains(raw, `\`) {
 		return "", ErrUnsafeSnapshotPath
 	}
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "/" {
-		return "/", nil
-	}
-	for _, seg := range strings.Split(trimmed, "/") {
+	// Spaces can be part of a filename. Trimming may select a different file.
+	for _, seg := range strings.Split(raw, "/") {
 		if seg == ".." {
 			return "", ErrUnsafeSnapshotPath
 		}
 	}
-	cleaned := path.Clean("/" + trimmed)
+	cleaned := path.Clean("/" + raw)
 	if strings.HasPrefix(cleaned, "/..") {
 		return "", ErrUnsafeSnapshotPath
 	}
@@ -54,6 +51,15 @@ func ValidateSnapshotPath(raw string) (string, error) {
 
 // ListSnapshotEntries browses a fixed snapshot's file tree with pagination (read-only --no-lock supported).
 func (r *ResticEngine) ListSnapshotEntries(ctx context.Context, repoPath, password, cacheDir, snapshotID, subPath string, offset, limit int, readOnly bool) (*EntriesPage, error) {
+	return r.listSnapshot(ctx, repoPath, password, cacheDir, snapshotID, subPath, offset, limit, readOnly, false)
+}
+
+// ListSnapshotChildren pages over one directory, excluding the directory itself.
+func (r *ResticEngine) ListSnapshotChildren(ctx context.Context, repoPath, password, cacheDir, snapshotID, subPath string, offset, limit int, readOnly bool) (*EntriesPage, error) {
+	return r.listSnapshot(ctx, repoPath, password, cacheDir, snapshotID, subPath, offset, limit, readOnly, true)
+}
+
+func (r *ResticEngine) listSnapshot(ctx context.Context, repoPath, password, cacheDir, snapshotID, subPath string, offset, limit int, readOnly, childrenOnly bool) (*EntriesPage, error) {
 	if err := ValidateSnapshotID(snapshotID); err != nil {
 		return nil, err
 	}
@@ -76,7 +82,8 @@ func (r *ResticEngine) ListSnapshotEntries(ctx context.Context, repoPath, passwo
 		args = append(args, "--no-lock")
 	}
 	args = append(args, "--cache-dir", cacheDir, "ls", "--json", "--", snapshotID)
-	if cleanSub != "/" {
+	// Without an explicit root filter Restic walks the entire snapshot.
+	if childrenOnly || cleanSub != "/" {
 		args = append(args, cleanSub)
 	}
 
@@ -86,48 +93,29 @@ func (r *ResticEngine) ListSnapshotEntries(ctx context.Context, repoPath, passwo
 		return nil, fmt.Errorf("[%s] %s", class, msg)
 	}
 
-	var all []SnapshotEntry
+	page := &EntriesPage{Items: make([]SnapshotEntry, 0, limit)}
 	scanner := bufio.NewScanner(bytes.NewReader(stdout))
 	scanner.Buffer(make([]byte, 8192), 512*1024)
 	for scanner.Scan() {
-		var raw struct {
-			StructType string `json:"struct_type"`
-			Name       string `json:"name"`
-			Type       string `json:"type"`
-			Path       string `json:"path"`
-			Size       int64  `json:"size"`
-			Mtime      string `json:"mtime"`
+		var entry SnapshotEntry
+		if err := json.Unmarshal(scanner.Bytes(), &entry); err != nil {
+			return nil, errors.New("无法解析快照文件列表")
 		}
-		if err := json.Unmarshal(scanner.Bytes(), &raw); err != nil {
+		if entry.Path == "" || (childrenOnly && (entry.Path == cleanSub || path.Dir(entry.Path) != cleanSub)) {
 			continue
 		}
-		if raw.StructType == "snapshot" || raw.Path == "" {
-			continue
+		if page.Total >= offset && len(page.Items) < limit {
+			page.Items = append(page.Items, entry)
 		}
-		all = append(all, SnapshotEntry{
-			Name:  raw.Name,
-			Type:  raw.Type,
-			Path:  raw.Path,
-			Size:  raw.Size,
-			Mtime: raw.Mtime,
-		})
+		page.Total++
 	}
-
-	total := len(all)
-	if offset >= total {
-		return &EntriesPage{Items: []SnapshotEntry{}, Total: total, NextCursor: 0}, nil
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("快照文件列表读取不完整: %w", err)
 	}
-	end := offset + limit
-	next := end
-	if end >= total {
-		end = total
-		next = 0
+	if next := offset + len(page.Items); next < page.Total {
+		page.NextCursor = next
 	}
-	return &EntriesPage{
-		Items:      all[offset:end],
-		Total:      total,
-		NextCursor: next,
-	}, nil
+	return page, nil
 }
 
 // StreamSnapshotFile streams a single file directly from an exact Restic snapshot to w via `restic dump`.

@@ -55,6 +55,7 @@ const stateLabels: Record<string, string> = {
   pending: '等待中',
   unverified: '待校验',
   incomplete: '不完整',
+  forgotten: '已清理',
   paused: '已暂停',
   reconciling: '核对中',
   failed: '失败',
@@ -194,13 +195,6 @@ export function auditDecisionLabel(decision: string): string {
   if (decision.startsWith('allow')) return '允许';
   if (decision.startsWith('deny')) return '拒绝';
   return decision;
-}
-
-export function parentDir(path: string): string {
-  const clean = path.replace(/\/+$/, '');
-  if (!clean || clean === '/') return '/';
-  const idx = clean.lastIndexOf('/');
-  return idx <= 0 ? '/' : clean.slice(0, idx);
 }
 
 export type IconName =

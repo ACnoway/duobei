@@ -152,6 +152,15 @@ func (s *Server) handleReplicaEntries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	listEntries := s.restic.ListSnapshotEntries
+	switch r.URL.Query().Get("scope") {
+	case "children":
+		listEntries = s.restic.ListSnapshotChildren
+	case "": // Preserve legacy recursive root listings.
+	default:
+		writeErr(w, r, http.StatusUnprocessableEntity, "INVALID_SCOPE", "文件列表范围应为 children 或留空", "scope", "", false)
+		return
+	}
 	subPath := r.URL.Query().Get("path")
 	offset, _ := strconv.Atoi(r.URL.Query().Get("cursor"))
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
@@ -165,7 +174,7 @@ func (s *Server) handleReplicaEntries(w http.ResponseWriter, r *http.Request) {
 	if readID == "" {
 		return
 	}
-	page, err := s.restic.ListSnapshotEntries(r.Context(), repoLocator, string(passBytes), cacheDir, snapID, subPath, offset, limit, readOnly)
+	page, err := listEntries(r.Context(), repoLocator, string(passBytes), cacheDir, snapID, subPath, offset, limit, readOnly)
 	if !s.finishRestoreRead(w, r, readID, err == nil, 0) {
 		return
 	}

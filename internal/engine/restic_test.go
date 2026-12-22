@@ -124,6 +124,14 @@ func TestResticPositionalArguments(t *testing.T) {
 	if _, err := r.ListSnapshotEntries(ctx, root, "", cache, id, "dir", 0, 10, true); err != nil {
 		t.Fatal(err)
 	}
+	expectArgs("--no-lock", "--cache-dir", cache, "ls", "--json", "--", id, "/")
+	if _, err := r.ListSnapshotChildren(ctx, root, "", cache, id, "/", 0, 10, true); err != nil {
+		t.Fatal(err)
+	}
+	expectArgs("--no-lock", "--cache-dir", cache, "dump", "--", id, "/file ")
+	if err := r.StreamSnapshotFile(ctx, root, "", cache, id, "/file ", true, io.Discard); err != nil {
+		t.Fatal(err)
+	}
 	expectArgs("--no-lock", "--cache-dir", cache, "dump", "--", id, "/file")
 	if err := r.StreamSnapshotFile(ctx, root, "", cache, id, "file", true, io.Discard); err != nil {
 		t.Fatal(err)

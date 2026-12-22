@@ -4,9 +4,7 @@ import {
   AuditItem,
   EndpointItem,
   FlowItem,
-  getCsrfToken,
   HookItem,
-  JobItem,
   newIdempotencyKey,
   NodeItem,
   RepoItem,
@@ -15,6 +13,7 @@ import {
   SnapshotReplica,
   SystemInfo,
 } from './api';
+import RestorePage, { RestoreSource } from './RestorePage';
 import FlowDualEditor from './FlowDualEditor';
 import {
   auditDecisionLabel,
@@ -26,9 +25,7 @@ import {
   hookPhaseLabel,
   Icon,
   IconName,
-  parentDir,
   probeDiagnosisLabel,
-  provenanceLabel,
   recommendedModeLabel,
   serviceManagerLabel,
   StateBadge,
@@ -113,16 +110,7 @@ export default function App() {
   // Run detail viewer
   const [runDetail, setRunDetail] = useState<any>(null);
 
-  // Restore form + file tree browser
-  const [restoreRepoId, setRestoreRepoId] = useState('');
-  const [restoreSnaps, setRestoreSnaps] = useState<SnapshotReplica[]>([]);
-  const [restoreSnapId, setRestoreSnapId] = useState('');
-  const [restoreReplicaId, setRestoreReplicaId] = useState('');
-  const [restoreTargetDir, setRestoreTargetDir] = useState('');
-  const [restoreJob, setRestoreJob] = useState<JobItem | null>(null);
-  const [treeEntries, setTreeEntries] = useState<Array<{ name: string; type: string; path: string; size?: number }>>([]);
-  const [treeSubPath, setTreeSubPath] = useState('/');
-  const [treeNextCursor, setTreeNextCursor] = useState(0);
+  const [restoreSource, setRestoreSource] = useState<RestoreSource>({ repoId: '' });
 
   // Ops states
   const [patrols, setPatrols] = useState<any[]>([]);
@@ -585,87 +573,6 @@ export default function App() {
     setRunId(id);
     if (tab === 'runs' && id === runId) refresh();
     setTab('runs');
-  };
-
-  const handleSelectRestoreRepo = async (repoId: string) => {
-    setRestoreRepoId(repoId);
-    setRestoreSnapId('');
-    setRestoreReplicaId('');
-    setRestoreSnaps([]);
-    setTreeEntries([]);
-    setTreeSubPath('/');
-    setTreeNextCursor(0);
-    if (!repoId) return;
-    try {
-      const res = await apiFetch<{ items: SnapshotReplica[] }>(`/repositories/${repoId}/snapshots`);
-      setRestoreSnaps(res.items);
-      if (res.items.length > 0) {
-        setRestoreSnapId(res.items[0].locator);
-        setRestoreReplicaId(res.items[0].id);
-      }
-    } catch (err: any) {
-      flash('danger', err.message);
-    }
-  };
-
-  const loadReplicaTree = async (replicaId: string, subPath = '/', cursor = 0) => {
-    if (!replicaId) return;
-    try {
-      const res = await apiFetch<{ items: any[]; nextCursor: number }>(
-        `/replicas/${replicaId}/entries?path=${encodeURIComponent(subPath)}&cursor=${cursor}&limit=50`
-      );
-      setTreeSubPath(subPath);
-      setTreeEntries(res.items || []);
-      setTreeNextCursor(res.nextCursor || 0);
-    } catch (err: any) {
-      flash('danger', err.message);
-    }
-  };
-
-  const downloadSingleFile = async (replicaId: string, filePath: string) => {
-    try {
-      const res = await fetch('/api/v1/downloads', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': getCsrfToken() },
-        credentials: 'same-origin',
-        body: JSON.stringify({ replicaId, filePath }),
-      });
-      if (!res.ok) throw new Error(`下载失败（HTTP ${res.status}）`);
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filePath.split('/').pop() || 'file';
-      a.click();
-      URL.revokeObjectURL(url);
-    } catch (err: any) {
-      flash('danger', err.message);
-    }
-  };
-
-  const handleStartRestore = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setNotice(null);
-    try {
-      const res = await apiFetch<{ jobId: string }>('/restores', {
-        method: 'POST',
-        idempotencyKey: newIdempotencyKey(),
-        body: { repoId: restoreRepoId, snapshotId: restoreSnapId, targetDir: restoreTargetDir },
-      });
-      flash('ok', '已开始恢复，请稍候…');
-      for (let i = 0; i < 40; i++) {
-        const job = await apiFetch<JobItem>(`/jobs/${res.jobId}`);
-        setRestoreJob(job);
-        if (job.state === 'succeeded' || job.state === 'failed') {
-          if (job.state === 'succeeded') flash('ok', '已成功恢复到指定目录');
-          else flash('danger', job.error?.message || '恢复失败');
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 500));
-      }
-    } catch (err: any) {
-      flash('danger', err.message);
-    }
   };
 
   if (loading) {
@@ -1180,7 +1087,7 @@ export default function App() {
                       {snapshotBusy ? <p role="status" className="muted mb-0">正在读取快照…</p> : snapshots.length === 0 ? <p className="muted mb-0">还没有快照</p> : (
                         <div className="table-wrap">
                           <table>
-                            <thead><tr><th>快照编号</th><th>备份时间</th><th>完整性</th><th>状态</th></tr></thead>
+                            <thead><tr><th>快照编号</th><th>备份时间</th><th>完整性</th><th>状态</th><th>操作</th></tr></thead>
                             <tbody>
                               {snapshots.map((s) => (
                                 <tr key={s.id}>
@@ -1188,6 +1095,15 @@ export default function App() {
                                   <td>{fmtTime(s.capturedAt)}</td>
                                   <td><span className={`badge ${s.complete ? 'ok' : 'danger'}`}>{s.complete ? '完整' : '不完整'}</span></td>
                                   <td><StateBadge state={s.state} /></td>
+                                  <td>
+                                    {s.format === 'restic' && s.state !== 'forgotten' ? (
+                                      <button className="btn secondary sm" onClick={() => {
+                                        setRestoreSource({ repoId: r.id, replicaId: s.id });
+                                        setNotice(null);
+                                        setTab('restore');
+                                      }}>恢复此版本</button>
+                                    ) : '—'}
+                                  </td>
                                 </tr>
                               ))}
                             </tbody>
@@ -1434,101 +1350,10 @@ export default function App() {
           </div>
         )}
 
-        {tab === 'restore' && (
-          <>
-            <div className="card">
-              <h2>恢复数据</h2>
-              <p className="hint">选好仓库和版本后，可以只下载里面的单个文件，也可以把整份快照恢复到一个空目录。</p>
-              <form onSubmit={handleStartRestore}>
-                <label>从哪个仓库恢复</label>
-                <select value={restoreRepoId} onChange={(e) => handleSelectRestoreRepo(e.target.value)} required>
-                  <option value="">请选择仓库</option>
-                  {repos.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
-                </select>
-                <label>选择要恢复的版本</label>
-                <select
-                  value={restoreReplicaId}
-                  onChange={(e) => {
-                    const sel = restoreSnaps.find((x) => x.id === e.target.value);
-                    setRestoreReplicaId(e.target.value);
-                    setRestoreSnapId(sel?.locator || '');
-                  }}
-                  required
-                >
-                  <option value="">请选择快照</option>
-                  {restoreSnaps.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {fmtTime(s.capturedAt)} · {s.locator.slice(0, 10)} · {formatLabel(s.format)}{provenanceLabel(s.provenance) ? `（${provenanceLabel(s.provenance)}）` : ''}
-                    </option>
-                  ))}
-                </select>
-                <div className="row mb-12">
-                  <button
-                    className="btn secondary"
-                    type="button"
-                    disabled={!restoreReplicaId}
-                    onClick={() => loadReplicaTree(restoreReplicaId, '/', 0)}
-                  >
-                    浏览里面的文件
-                  </button>
-                </div>
-                <label>恢复到哪个空目录</label>
-                <input value={restoreTargetDir} onChange={(e) => setRestoreTargetDir(e.target.value)} required placeholder="/var/lib/duobei/restores/site-v1" />
-                <button className="btn" type="submit">开始恢复</button>
-              </form>
-              {restoreJob && (
-                <div className="inset-card">
-                  <div className="row">
-                    <span>恢复状态：</span>
-                    <StateBadge state={restoreJob.state} />
-                    <span className="mono-id">作业编号：{restoreJob.id}</span>
-                  </div>
-                  {restoreJob.error && <div className="banner danger mt-8 mb-0">{restoreJob.error.message}</div>}
-                </div>
-              )}
-            </div>
-
-            {treeEntries.length > 0 && (
-              <div className="card">
-                <div className="space-between section-head">
-                  <h3>快照里的文件：<code>{treeSubPath}</code></h3>
-                  <div className="row">
-                    {treeSubPath !== '/' && (
-                      <>
-                        <button className="btn secondary sm" onClick={() => loadReplicaTree(restoreReplicaId, parentDir(treeSubPath), 0)}>返回上一级</button>
-                        <button className="btn secondary sm" onClick={() => loadReplicaTree(restoreReplicaId, '/', 0)}>回到根目录</button>
-                      </>
-                    )}
-                    {treeNextCursor > 0 && (
-                      <button className="btn secondary sm" onClick={() => loadReplicaTree(restoreReplicaId, treeSubPath, treeNextCursor)}>下一页</button>
-                    )}
-                  </div>
-                </div>
-                <div className="table-wrap">
-                  <table>
-                    <thead><tr><th>类型</th><th>路径</th><th>大小</th><th>操作</th></tr></thead>
-                    <tbody>
-                      {treeEntries.map((en) => (
-                        <tr key={en.path}>
-                          <td><span className="badge">{en.type === 'file' ? '文件' : '目录'}</span></td>
-                          <td><code>{en.path}</code></td>
-                          <td>{en.type === 'file' ? fmtBytes(en.size) : '—'}</td>
-                          <td>
-                            {en.type === 'file' ? (
-                              <button className="btn secondary sm" onClick={() => downloadSingleFile(restoreReplicaId, en.path)}>下载</button>
-                            ) : (
-                              <button className="btn secondary sm" onClick={() => loadReplicaTree(restoreReplicaId, en.path, 0)}>打开</button>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
-          </>
-        )}
+        <RestorePage
+          active={tab === 'restore'} ready={ready} repos={repos} locked={!!sys?.vault.locked}
+          source={restoreSource} onSelect={setRestoreSource} onRepositories={() => setTab('repos')}
+        />
 
         {tab === 'engines' && (
           <>

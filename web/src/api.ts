@@ -177,7 +177,7 @@ export function newIdempotencyKey(): string {
 
 export async function apiFetch<T = any>(
   path: string,
-  options: { method?: string; body?: any; idempotencyKey?: string; ifMatch?: string } = {}
+  options: { method?: string; body?: any; idempotencyKey?: string; ifMatch?: string; signal?: AbortSignal } = {}
 ): Promise<T> {
   const method = options.method || 'GET';
   const headers: Record<string, string> = {};
@@ -196,6 +196,7 @@ export async function apiFetch<T = any>(
     method,
     headers,
     credentials: 'same-origin',
+    signal: options.signal,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
 

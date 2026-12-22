@@ -60,6 +60,9 @@ func TestP4WebRestoreManagedReceiverPatrolAndAutoCleanupGuardrails(t *testing.T)
 	_ = os.MkdirAll(restoreRoot, 0o755)
 	_ = os.MkdirAll(workDir, 0o755)
 
+	if err := os.Mkdir(filepath.Join(srcDir, "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	_ = os.WriteFile(filepath.Join(srcDir, "hello.txt"), []byte("duobei-v0.2-stream-download-ok\n"), 0o644)
 
 	keyFile := filepath.Join(root, "keys", "master.key")
@@ -185,6 +188,32 @@ func TestP4WebRestoreManagedReceiverPatrolAndAutoCleanupGuardrails(t *testing.T)
 	}
 	if helloSnapPath == "" {
 		t.Fatalf("hello.txt not found in snapshot entries: %+v", page.Items)
+	}
+	entriesURL := "/api/v1/replicas/" + rplB1 + "/entries?scope="
+	if bad := doReq("GET", entriesURL+"other", nil); bad.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("unexpected scope accepted: %d", bad.Code)
+	}
+	children := func(query string) engine.EntriesPage {
+		t.Helper()
+		resp := doReq("GET", entriesURL+"children&path="+query, nil)
+		var list engine.EntriesPage
+		if resp.Code != http.StatusOK || json.Unmarshal(resp.Body.Bytes(), &list) != nil || list.Items == nil {
+			t.Fatalf("listing %s: %d %s", query, resp.Code, resp.Body.String())
+		}
+		return list
+	}
+	if top := children("/"); top.Total != 1 || len(top.Items) != 1 || top.Items[0].Type != "dir" {
+		t.Fatalf("root leaked descendants: %+v", top)
+	}
+	dir := strings.TrimSuffix(helloSnapPath, "/hello.txt")
+	first := children(dir + "&limit=1")
+	last := children(dir + "&limit=1&cursor=1")
+	if first.Total != 2 || first.NextCursor != 1 || len(first.Items) != 1 || first.Items[0].Name != "empty" ||
+		last.Total != 2 || last.NextCursor != 0 || len(last.Items) != 1 || last.Items[0].Path != helloSnapPath {
+		t.Fatalf("unexpected child pages: %+v %+v", first, last)
+	}
+	if empty := children(dir + "/empty"); empty.Total != 0 || len(empty.Items) != 0 || empty.NextCursor != 0 {
+		t.Fatalf("empty directory listed itself: %+v", empty)
 	}
 	rrDL := doReq("POST", "/api/v1/downloads", map[string]any{"replicaId": rplB1, "filePath": helloSnapPath})
 	if rrDL.Code != http.StatusOK || rrDL.Body.String() != "duobei-v0.2-stream-download-ok\n" {

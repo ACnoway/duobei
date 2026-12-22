@@ -15,9 +15,9 @@ python3 docs/reference/check.py
 # 构建前端与 Go 单二进制
 make all
 
-# 恢复页、任务脚本与添加设备浏览器回归（模拟 API，不连接真实仓库、不执行脚本或安装 Agent）。需安装 Edge（Windows）或 Chromium。
+# 恢复页、任务脚本、添加设备与运行记录浏览器回归（模拟 API，不连接真实仓库、不执行脚本或安装 Agent）。需安装 Edge（Windows）或 Chromium。
 # 可通过 BROWSER_PATH 指定浏览器可执行文件；首次运行先在 web 下 npm ci。
-(cd web && npm run build && npm run test:restore && npm run test:hooks && npm run test:devices)
+(cd web && npm run build && npm run test:restore && npm run test:hooks && npm run test:devices && npm run test:runs)
 
 # Linux：一键安装脚本离线回归（模拟下载与 Docker，不安装服务）
 bash tests/agent-bootstrap.sh

@@ -14,6 +14,7 @@ import {
 } from './api';
 import AgentInstall from './AgentInstall';
 import RecoveryOverview, { Destination } from './RecoveryOverview';
+import RunHistory, { RunSelection } from './RunHistory';
 import SnapshotList from './SnapshotList';
 import RestorePage, { RestoreSource } from './RestorePage';
 import FlowDualEditor from './FlowDualEditor';
@@ -103,9 +104,6 @@ export default function App() {
   const [hookPhase, setHookPhase] = useState<'pre' | 'post_success' | 'finally'>('pre');
   const [hookBody, setHookBody] = useState('#!/bin/sh\necho "ok"\n');
 
-  // Run detail viewer
-  const [runDetail, setRunDetail] = useState<any>(null);
-
   const [restoreSource, setRestoreSource] = useState<RestoreSource>({ repoId: '' });
 
   // Ops states
@@ -120,7 +118,6 @@ export default function App() {
   const [syncJobs, setSyncJobs] = useState<any[]>([]);
   const [sshSources, setSshSources] = useState<any[]>([]);
   const [flowTemplates, setFlowTemplates] = useState<any[]>([]);
-  const [runReplay, setRunReplay] = useState<any>(null);
   const [syncPreview, setSyncPreview] = useState<any>(null);
 
   // Platform & relay states
@@ -147,8 +144,7 @@ export default function App() {
   const [draft, setDraft] = useState<FlowItem | 'new' | null>(null);
   const [busy, setBusy] = useState('');
   const [repoBusy, setRepoBusy] = useState(false);
-  const [runId, setRunId] = useState('');
-  const [runError, setRunError] = useState('');
+  const [selection, setSelection] = useState<RunSelection>();
 
   // Only load data needed by the active page.
   useEffect(() => {
@@ -206,7 +202,7 @@ export default function App() {
   useEffect(() => {
     window.scrollTo(0, 0);
     document.querySelector('.nav-btn.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }, [tab, draft, runId]);
+  }, [tab, draft]);
 
   useEffect(() => {
     (async () => {
@@ -243,17 +239,6 @@ export default function App() {
       setSseConnected(false);
     };
   }, [user]);
-
-  const selectedRunState = runs.find(run => run.id === runId)?.state;
-  useEffect(() => {
-    if (tab !== 'runs' || !runId) return;
-    let active = true;
-    setRunError('');
-    apiFetch(`/runs/${runId}`)
-      .then(data => { if (active) setRunDetail(data); })
-      .catch(err => { if (active) setRunError(err.message); });
-    return () => { active = false; };
-  }, [runId, tab, selectedRunState, refreshKey]);
 
   useEffect(() => {
     if (notice?.type !== 'ok') return;
@@ -509,13 +494,19 @@ export default function App() {
     setBusy(flowId);
     setNotice(null);
     try {
-      const res = await apiFetch<{ jobId: string; runId: string }>(`/flows/${flowId}/runs`, {
+      const res = await apiFetch<{ jobId: string; runId?: string }>(`/flows/${flowId}/runs`, {
         method: 'POST',
         idempotencyKey: newIdempotencyKey(),
         body: {},
       });
-      flash('ok', '已开始备份，正在打开运行日志');
-      openRunDetail(res.runId);
+      if (res.runId) {
+        openRunDetail(res.runId);
+      } else {
+        // A replayed idempotent request may return only the original job ID.
+        flash('ok', '备份请求已受理，请在运行记录中查看进度');
+        setTab('runs');
+        refresh();
+      }
     } catch (err: any) {
       flash('danger', err.message);
     } finally {
@@ -524,10 +515,7 @@ export default function App() {
   };
 
   const openRunDetail = (id: string) => {
-    setRunReplay(null);
-    setRunDetail(null);
-    setRunId(id);
-    if (tab === 'runs' && id === runId) refresh();
+    setSelection({ id, view: 'logs' });
     setTab('runs');
   };
 
@@ -1162,83 +1150,7 @@ export default function App() {
         )}
 
         {tab === 'runs' && (
-          <div className="card">
-            <div className="space-between section-head">
-              <div>
-                <h2>运行记录</h2>
-                <p className="page-subtitle">每次备份的日志和结果都在这里，密码和密钥会自动隐藏。</p>
-              </div>
-              <button className="btn secondary" onClick={refresh}>刷新</button>
-            </div>
-            {runId && (
-              <section className="inset mb-12">
-                <div className="space-between">
-                  <div className="row">
-                    <strong>{runDetail?.flowName || '运行日志'}</strong>
-                    <span className="mono-id">{runId}</span>
-                    {runDetail && <StateBadge state={runDetail.run.state} />}
-                  </div>
-                  <div className="row">
-                    <button className="btn secondary sm" onClick={refresh}>刷新日志</button>
-                    <button className="btn secondary sm" onClick={() => setRunId('')}>关闭</button>
-                  </div>
-                </div>
-                <div className="log-box mt-12">
-                  {runError || (!runDetail ? '正在读取日志…' : !runDetail.logs?.length ? '暂无日志' : runDetail.logs.map((l: any) => `[#${l.seq}][${l.level}] ${l.message}`).join('\n'))}
-                </div>
-              </section>
-            )}
-            {runReplay && (
-              <div className="inset-card mb-12">
-                <div className="space-between">
-                  <h3 className="mb-0">
-                    当时的配置（第 {runReplay.pinnedFlowRev} 版，只读）
-                    {runReplay.configDrifted ? ` · 现在已更新到第 ${runReplay.currentActiveRev} 版` : ''}
-                  </h3>
-                  <button className="btn secondary sm" onClick={() => setRunReplay(null)}>关闭</button>
-                </div>
-                <p className="hint">只用来回看当时实际跑了什么，不会重新执行。校验码：<code>{String(runReplay.digest || '').slice(0, 16)}</code> · 共 {runReplay.historicalSteps?.length || 0} 步</p>
-                <pre className="json-box">
-                  {JSON.stringify({ steps: runReplay.historicalSteps, attempts: runReplay.attempts }, null, 2)}
-                </pre>
-              </div>
-            )}
-            {ready && !runs.length ? (
-              <div className="empty-state">还没有运行记录。发布任务后可以手动跑一次，或者开启自动定时。</div>
-            ) : (
-              <div className="table-wrap">
-                <table>
-                  <thead><tr><th>任务 / 版本</th><th>状态</th><th>开始时间</th><th>记录编号</th><th>操作</th></tr></thead>
-                  <tbody>
-                    {runs.map((rn) => (
-                      <tr key={rn.id}>
-                        <td>
-                          <strong>{rn.flowName}</strong>{' '}
-                          <span className="badge">第 {rn.flowRev} 版</span>{' '}
-                          {rn.triggerKey.startsWith('schedule:') && <span className="badge ok">自动定时</span>}
-                        </td>
-                        <td><StateBadge state={rn.state} /></td>
-                        <td>{fmtTime(rn.startedAt)}</td>
-                        <td><span className="mono-id">{rn.id}</span></td>
-                        <td>
-                          <div className="row">
-                            <button className="btn secondary sm" onClick={() => openRunDetail(rn.id)}>查看日志</button>
-                            <button className="btn secondary sm" onClick={async () => {
-                              try {
-                                const rp = await apiFetch<any>(`/runs/${rn.id}/replay`);
-                                setRunId('');
-                                setRunReplay(rp);
-                              } catch (e: any) { flash('danger', e.message); }
-                            }}>当时配置</button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
+          <RunHistory runs={runs} ready={ready} refresh={refresh} selection={selection} onSelect={setSelection} />
         )}
 
         <RestorePage

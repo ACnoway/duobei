@@ -146,6 +146,38 @@ export interface RunItem {
   finishedAt?: number;
 }
 
+export interface RunDetail {
+  run: Omit<RunItem, 'flowName'>;
+  flowName: string;
+  stepRuns: { id: string; stepId: string }[];
+  attempts: {
+    id: string;
+    stepRunId: string;
+    attemptNo: number;
+    state: string;
+    result?: {
+      safeMessage?: string;
+      snapshotId?: string;
+      complete?: boolean;
+      filesNew?: number;
+      filesChanged?: number;
+      dataAddedBytes?: number;
+    };
+  }[];
+  logs: { id: number; attemptId: string; seq: number; level: string; message: string; createdAt: number }[];
+}
+
+export interface RunReplay {
+  runId: string;
+  flowName: string;
+  pinnedFlowRev: number;
+  currentActiveRev: number;
+  configDrifted: boolean;
+  digest: string;
+  historicalSteps: FlowItem['steps'] | null;
+  attempts: unknown[] | null;
+}
+
 export interface JobItem {
   id: string;
   kind: string;

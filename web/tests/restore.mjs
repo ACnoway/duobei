@@ -48,7 +48,10 @@ try {
       await lateRepo;
       return reply({ items: [{ ...versions[0], id: 'old', repoId: 'slow' }] });
     }
-    if (path === '/repositories/r/snapshots') return reply({ items: versions.filter(s => !omitB || s.id !== 'b') });
+    if (path === '/repositories/r/snapshots') {
+      const older = Array.from({ length: 7 }, (_, i) => ({ ...versions[0], id: `old-${i}`, locator: String(i).repeat(64) }));
+      return reply({ items: [...versions.filter(s => !omitB || s.id !== 'b'), ...older] });
+    }
     if (path.endsWith('/entries')) {
       assert.equal(searchParams.get('scope'), 'children');
       if (path.includes('/a/')) {
@@ -132,6 +135,9 @@ try {
   await button('存储仓库').click();
   await button('查看快照').first().click();
   await button('恢复此版本').nth(1).waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 360);
+  await button('下一页').click();
+  await page.getByText('第 11–11 项，共 11 项').waitFor();
   const search = page.getByRole('searchbox', { name: '搜索快照编号' });
   await search.fill('BBB');
   assert.equal(await button('恢复此版本').count(), 1);

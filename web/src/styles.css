@@ -239,8 +239,9 @@ details[open] > summary { margin-bottom: 12px; }
 }
 .recovery-overview > p { margin-top: 4px; }
 .snapshot-list > .space-between:first-child { margin-bottom: 10px; }
-.snapshot-list input[type=search] { width: min(100%, 220px); padding: 6px 10px; }
+.snapshot-list input[type=search] { width: 220px; max-width: 100%; padding: 6px 10px; }
 .snapshot-item { grid-template-columns: minmax(0, 1fr) 155px 94px; }
+.snapshot-list .snapshot-item .muted { display: block; margin-top: 0; }
 .snapshot-item code { max-width: 100%; user-select: all; overflow-wrap: anywhere; }
 .snapshot-item:last-child { padding-bottom: 0; }
 @media (max-width: 960px) {

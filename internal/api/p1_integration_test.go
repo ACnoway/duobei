@@ -794,6 +794,13 @@ func testRepositoryRoundTrip(t *testing.T, cloud bool) {
 		a["schedule"] = map[string]any{"trigger": "interval", "seconds": 600, "select": "all", "selectionWindow": "previous_day"}
 		publish(422) // never reinterpret a rolling prototype window
 		a["schedule"].(map[string]any)["selectionWindow"] = "since_previous"
+		for _, invalid := range []int{-1, 4} {
+			spec["defaults"] = map[string]int{"copyRetries": invalid}
+			if r := doReq("POST", "/api/v1/flows/preview", spec, nil); r.Code != 422 || !bytes.Contains(r.Body.Bytes(), []byte("INVALID_COPY_RETRIES")) {
+				t.Fatalf("unexpected retry validation: %d %s", r.Code, r.Body)
+			}
+		}
+		spec["defaults"] = map[string]int{"copyRetries": 3}
 		id := publish(200)
 		count := func(query string, want int) {
 			t.Helper()
@@ -893,7 +900,11 @@ func testRepositoryRoundTrip(t *testing.T, cloud bool) {
 		wait("a", "verified")
 		wait("b", "pending")
 		execSQL(t, `DELETE FROM maintenance_holds WHERE holder_id='busy'`)
-		// A lost mount must not initialize a replacement destination.
+		request := map[string]any{"flowId": id, "flowRev": 1, "stepId": "b", "batchId": batch, "sourceRepoId": managedRepo.ID, "targetRepoId": second.ID, "mode": "online", "retryFailedOnly": true}
+		if r := doReq("POST", "/api/v1/replications", request, nil); r.Code != 409 {
+			t.Fatalf("retried a pending copy: %d %s", r.Code, r.Body)
+		}
+		// A lost mount must not initialize a replacement destination or arm a retry.
 		if err := os.Rename(second.Locator, second.Locator+".away"); err != nil {
 			t.Fatal(err)
 		}
@@ -907,12 +918,32 @@ func testRepositoryRoundTrip(t *testing.T, cloud bool) {
 		}
 		scan()
 		count(`SELECT count(*) FROM flow_runs WHERE flow_id=? AND trigger_key LIKE 'on_success:%'`, 2)
-		request := map[string]any{"flowId": id, "flowRev": 1, "stepId": "b", "batchId": batch, "sourceRepoId": managedRepo.ID, "targetRepoId": second.ID, "mode": "online"}
+		count(`SELECT count(*) FROM deliveries WHERE flow_id=? AND retry_at IS NOT NULL`, 0)
 		var details struct{ Steps []store.FlowStep }
 		resp := doReq("GET", "/api/v1/flows/"+id, nil, nil)
 		if resp.Code != 200 || json.Unmarshal(resp.Body.Bytes(), &details) != nil || len(details.Steps) != 3 || details.Steps[1].StepID != "b" || details.Steps[1].FailedCopies != 1 {
 			t.Fatalf("failed delivery count: %s", resp.Body)
 		}
+		// Removing the branch must not hide the old version's pinned failure.
+		spec["steps"] = spec["steps"].([]map[string]any)[2:]
+		if r := doReq("PUT", "/api/v1/flows/"+id, spec, map[string]string{"If-Match": `"v1"`}); r.Code != 200 {
+			t.Fatalf("republish: %d %s", r.Code, r.Body)
+		}
+		failures := "/api/v1/flows/" + id + "/failed-copies"
+		var page struct{ Items []scheduler.ReplicationSpec }
+		resp = doReq("GET", failures, nil, nil)
+		if resp.Code != 200 || json.Unmarshal(resp.Body.Bytes(), &page) != nil || len(page.Items) != 1 {
+			t.Fatalf("failed copies: %d %s", resp.Code, resp.Body)
+		}
+		item := page.Items[0]
+		if item.FlowRev != 1 || item.StepID != "b" || item.BatchID != batch || item.SourceRepoID != managedRepo.ID || item.TargetRepoID != second.ID {
+			t.Fatalf("pinned failure: %+v", item)
+		}
+		request["flowRev"] = 2
+		if r := doReq("POST", "/api/v1/replications", request, nil); r.Code != 409 {
+			t.Fatalf("wrong revision: %d %s", r.Code, r.Body)
+		}
+		request["flowRev"] = 1
 		request["mode"] = "archive"
 		if r := doReq("POST", "/api/v1/replications", request, nil); r.Code != 409 {
 			t.Fatalf("changed mode: %d %s", r.Code, r.Body)
@@ -920,6 +951,12 @@ func testRepositoryRoundTrip(t *testing.T, cloud bool) {
 		request["mode"] = "online"
 		if r := doReq("POST", "/api/v1/replications", request, nil); r.Code != 200 {
 			t.Fatalf("retry: %d %s", r.Code, r.Body)
+		}
+		if r := doReq("POST", "/api/v1/replications", request, nil); r.Code != 409 {
+			t.Fatalf("duplicate retry: %d %s", r.Code, r.Body)
+		}
+		if r := doReq("GET", failures, nil, nil); r.Code != 200 || !bytes.Contains(r.Body.Bytes(), []byte(`"items":[]`)) {
+			t.Fatalf("stale failures: %d %s", r.Code, r.Body)
 		}
 		count(`SELECT count(*) FROM batches WHERE flow_id=?`, 1)
 		count(`SELECT count(*) FROM deliveries WHERE flow_id=? AND state='verified' AND output_id IS NOT NULL`, 2)

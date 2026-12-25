@@ -68,4 +68,23 @@ func TestCaptureClockMigrationDisarmsLegacyFlows(t *testing.T) {
 	if err != nil || !safe {
 		t.Fatalf("existing schedules changed on v10 upgrade: %v", err)
 	}
+	if _, err := conn.Exec(`UPDATE flow_versions SET defaults_json='{"retries":3}';
+        INSERT INTO endpoints(id,owner_id,kind,node_id,config_json) VALUES('e','u','node_local','n','{}');
+        INSERT INTO repositories(id,endpoint_id,locator,physical_key,origin) VALUES('src','e','src','src','managed'),('dst','e','dst','dst','managed');
+        INSERT INTO batches(id,flow_id,captured_at,complete,provenance) VALUES('b','f',1,1,'captured');
+        INSERT INTO replicas(id,batch_id,repo_id,format,locator,state) VALUES('p','b','src','restic','aaaaaaaa','verified_upload');
+        INSERT INTO deliveries(flow_id,rev,step_id,target_id,batch_id,state,required,source_replica_id) VALUES('f',1,'copy','dst','b','failed',1,'p');`); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range ms {
+		if m.Version == 11 {
+			if _, err := conn.Exec(m.SQL); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	err = conn.QueryRow(`SELECT retry_count=0 AND retry_at IS NULL AND state='failed' AND required=1 AND source_replica_id='p' FROM deliveries`).Scan(&safe)
+	if err != nil || !safe {
+		t.Fatalf("v11 changed or armed an existing failure: %v", err)
+	}
 }

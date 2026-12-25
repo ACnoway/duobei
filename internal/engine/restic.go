@@ -44,8 +44,10 @@ type Snapshot struct {
 }
 
 var (
-	ErrInvalidSnapshotID = errors.New("snapshot ID must be 8 to 64 hexadecimal characters")
-	snapshotIDPattern    = regexp.MustCompile(`^[0-9a-fA-F]{8,64}$`)
+	errSnapshotListTimeout = errors.New("[timeout] restic snapshots timed out")
+	errRepositoryLocked    = errors.New("[repo_locked] repository is locked by another operation")
+	ErrInvalidSnapshotID   = errors.New("snapshot ID must be 8 to 64 hexadecimal characters")
+	snapshotIDPattern      = regexp.MustCompile(`^[0-9a-fA-F]{8,64}$`)
 )
 
 // ValidateSnapshotID accepts only explicit Restic IDs or their hexadecimal prefixes.
@@ -192,6 +194,12 @@ func (r *ResticEngine) ListSnapshots(ctx context.Context, repoPath, password, ca
 	stdout, stderr, code, runErr := r.runCaptured(ctx, repoPath, password, args, 60*time.Second)
 	if runErr != nil || code != 0 {
 		class, msg := classifyResticError(code, stderr, stdout, password)
+		if class == "repo_locked" {
+			return nil, errRepositoryLocked
+		}
+		if class == "tool_error" && errors.Is(runErr, context.DeadlineExceeded) && ctx.Err() == nil {
+			return nil, errSnapshotListTimeout
+		}
 		return nil, fmt.Errorf("[%s] %s", class, msg)
 	}
 	trimmed := bytes.TrimSpace(stdout)
@@ -563,6 +571,9 @@ func (r *ResticEngine) runCaptured(ctx context.Context, repoPath, password strin
 			code = -1
 		}
 	}
+	if err != nil && runCtx.Err() != nil {
+		err = runCtx.Err()
+	}
 	if err != nil && IsRclone(repoPath) {
 		class, msg := classifyResticError(code, stderr.Bytes(), stdout.Bytes(), password)
 		if class == "tool_error" {
@@ -608,8 +619,10 @@ func classifyResticError(exitCode int, stderr, stdout []byte, password string) (
 		return "disk_full", "target storage has no space left"
 	case strings.Contains(lower, "permission denied"):
 		return "permission_denied", "permission denied while accessing path or repository"
-	case strings.Contains(lower, "unable to create lock") || strings.Contains(lower, "repository is already locked"):
+	case exitCode == 11 || strings.Contains(lower, "repository is already locked"):
 		return "repo_locked", "repository is locked by another operation"
+	case strings.Contains(lower, "unable to create lock"):
+		return "lock_failed", "could not create repository lock"
 	case exitCode == 3:
 		return "source_unreadable", "incomplete snapshot: some source files could not be read"
 	default:

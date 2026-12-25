@@ -56,6 +56,17 @@ type ForgetResult struct {
 	PruneMessage  string   `json:"pruneMessage,omitempty"`
 }
 
+func copyListFailure(sid, phase string, err error) *CopyResult {
+	class := phase + "_copy_list_failed"
+	switch {
+	case errors.Is(err, errRepositoryLocked):
+		class = "repo_locked"
+	case errors.Is(err, errSnapshotListTimeout):
+		class = "timeout"
+	}
+	return &CopyResult{Outcome: "failed", SourceSnapshotID: sid, RetryClass: class, SafeMessage: "cannot inspect target snapshots"}
+}
+
 // CopySnapshot copies an exact snapshot ID from source repository to an independent target repository.
 // Never uses `latest`; identifies true target snapshot ID even when snapshot was previously copied.
 func (r *ResticEngine) CopySnapshot(ctx context.Context, spec CopySpec) (*CopyResult, error) {
@@ -86,7 +97,12 @@ func (r *ResticEngine) CopySnapshot(ctx context.Context, spec CopySpec) (*CopyRe
 	}
 
 	// Check if already present on target before copy (matching by id or original).
-	preSnaps, _ := r.ListSnapshots(ctx, spec.DstRepoPath, spec.DstPassword, spec.CacheDir, false)
+	preSnaps, err := r.ListSnapshots(ctx, spec.DstRepoPath, spec.DstPassword, spec.CacheDir, false)
+	if err != nil {
+		// An earlier copy might have finished before its caller timed out.
+		// A failed lookup is not evidence that the snapshot is absent.
+		return copyListFailure(sid, "pre", err), err
+	}
 	if existingID := findCopiedSnapshot(preSnaps, sid); existingID != "" {
 		return &CopyResult{
 			Outcome:          "succeeded",
@@ -105,6 +121,9 @@ func (r *ResticEngine) CopySnapshot(ctx context.Context, spec CopySpec) (*CopyRe
 	stdout, stderr, code, runErr := r.runDualCaptured(ctx, spec.DstRepoPath, spec.DstPassword, spec.SrcRepoPath, spec.SrcPassword, copyArgs, timeout)
 	if runErr != nil || code != 0 {
 		class, msg := classifyResticError(code, stderr, stdout, spec.DstPassword)
+		if errors.Is(runErr, context.DeadlineExceeded) && ctx.Err() == nil && class == "tool_error" {
+			class, msg = "timeout", "restic copy timed out"
+		}
 		msg = Redact(msg, []string{spec.SrcPassword, spec.DstPassword})
 		return &CopyResult{Outcome: "failed", SourceSnapshotID: sid, RetryClass: class, SafeMessage: msg}, fmt.Errorf("[%s] %s", class, msg)
 	}
@@ -112,7 +131,7 @@ func (r *ResticEngine) CopySnapshot(ctx context.Context, spec CopySpec) (*CopyRe
 	// Resolve true target snapshot ID from target repository snapshot metadata.
 	postSnaps, err := r.ListSnapshots(ctx, spec.DstRepoPath, spec.DstPassword, spec.CacheDir, false)
 	if err != nil {
-		return &CopyResult{Outcome: "failed", SourceSnapshotID: sid, RetryClass: "post_copy_list_failed", SafeMessage: err.Error()}, err
+		return copyListFailure(sid, "post", err), err
 	}
 	targetID := findCopiedSnapshot(postSnaps, sid)
 	if targetID == "" {
@@ -235,6 +254,9 @@ func (r *ResticEngine) runDualCaptured(ctx context.Context, dstRepo, dstPass, sr
 		} else {
 			code = -1
 		}
+	}
+	if err != nil && runCtx.Err() != nil {
+		err = runCtx.Err()
 	}
 	return stdout.Bytes(), stderr.Bytes(), code, err
 }

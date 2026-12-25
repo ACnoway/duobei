@@ -129,6 +129,8 @@ func (p *replication) copyOnline(ctx context.Context, r *Runner, srcPass, dstPas
 		CacheDir: cacheDir, SourceSnapshotID: p.snapshot, InitTargetIfEmpty: !p.pinned,
 	})
 	if err != nil {
+		// Never infer a transient failure from raw tool output or retry a cancelled job.
+		p.transient = ctx.Err() == nil && copyResult != nil && (copyResult.RetryClass == "repo_locked" || copyResult.RetryClass == "timeout")
 		return nil, err
 	}
 	if err := engine.ValidateSnapshotID(copyResult.TargetSnapshotID); err != nil {

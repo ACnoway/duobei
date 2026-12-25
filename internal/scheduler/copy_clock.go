@@ -87,17 +87,20 @@ func queueCopies(ctx context.Context, tx *sql.Tx, run, batch, replica string) er
 // input and online mode, even if the operator has published a newer version.
 func (p *replication) claimDelivery(ctx context.Context, tx *sql.Tx) (string, error) {
 	var input string
-	err := tx.QueryRowContext(ctx, `UPDATE deliveries SET state='transferring'
+	err := tx.QueryRowContext(ctx, `UPDATE deliveries SET state='transferring',retry_at=NULL,
+		retry_count=retry_count+CASE WHEN ?=1 AND state='failed' THEN 1 ELSE 0 END
 		WHERE flow_id=? AND rev=? AND step_id=? AND target_id=? AND batch_id=?
 		AND source_replica_id IS NOT NULL AND required=1
 		AND (SELECT paused FROM system_state WHERE id=1)=0
 		AND EXISTS(SELECT 1 FROM flows f WHERE f.id=deliveries.flow_id AND f.owner_id=?
-			AND ((?=1 AND deliveries.state='pending' AND f.active_rev=deliveries.rev AND f.enabled=1)
-			OR (?=0 AND (deliveries.state IN ('pending','failed') OR
-				(deliveries.state='waiting_window' AND f.active_rev<>deliveries.rev)))))
-		RETURNING source_replica_id`, p.FlowID, p.FlowRev, p.StepID, p.TargetRepoID, p.BatchID, p.owner, p.automatic, p.automatic).Scan(&input)
+			AND ((?=1 AND f.active_rev=deliveries.rev AND f.enabled=1 AND
+				(deliveries.state='pending' OR (deliveries.state='failed' AND retry_at<=? AND retry_count<?)))
+			OR (?=0 AND (deliveries.state='failed' OR (?=0 AND (deliveries.state='pending' OR
+				(deliveries.state='waiting_window' AND f.active_rev<>deliveries.rev)))))))
+		RETURNING source_replica_id,retry_count`, p.automatic, p.FlowID, p.FlowRev, p.StepID, p.TargetRepoID, p.BatchID,
+		p.owner, p.automatic, store.NowMillis(), p.retryLimit, p.automatic, p.RetryFailedOnly).Scan(&input, &p.retryCount)
 	if errors.Is(err, sql.ErrNoRows) {
-		if p.automatic {
+		if p.automatic || p.RetryFailedOnly {
 			return "", store.ErrConflict
 		}
 		// Never let a manual request with a different rev overwrite a pinned
@@ -122,20 +125,21 @@ func (p *replication) claimDelivery(ctx context.Context, tx *sql.Tx) (string, er
 	return input, nil
 }
 
-// Try the oldest pending input on each branch. Buffer before claiming: SQLite
+// Try the oldest eligible input on each branch. Buffer before claiming: SQLite
 // uses one connection. A blocked destination must not starve other branches.
 func (r *Runner) DispatchDueCopies(ctx context.Context) error {
 	if !r.vault.IsUnlocked() {
 		return nil
 	}
-	rows, err := r.db.SQL.QueryContext(ctx, `SELECT owner_id,flow_id,rev,step_id,batch_id,source_id,target_id FROM (
-		SELECT f.owner_id,d.flow_id,d.rev,d.step_id,d.batch_id,t.source_id,d.target_id,b.captured_at,
+	rows, err := r.db.SQL.QueryContext(ctx, `SELECT owner_id,flow_id,rev,step_id,batch_id,source_id,target_id,defaults_json FROM (
+		SELECT f.owner_id,d.flow_id,d.rev,d.step_id,d.batch_id,t.source_id,d.target_id,b.captured_at,v.defaults_json,
 		row_number() OVER (PARTITION BY d.flow_id,d.step_id ORDER BY b.captured_at,b.id) AS pos
 		FROM deliveries d JOIN flows f ON f.id=d.flow_id AND f.active_rev=d.rev AND f.enabled=1
+		JOIN flow_versions v ON v.flow_id=d.flow_id AND v.rev=d.rev
 		JOIN flow_steps t ON t.flow_id=d.flow_id AND t.rev=d.rev AND t.step_id=d.step_id
 		JOIN batches b ON b.id=d.batch_id AND b.flow_id=d.flow_id
-		WHERE d.state='pending' AND d.source_replica_id IS NOT NULL AND (SELECT paused FROM system_state WHERE id=1)=0
-	) WHERE pos=1 ORDER BY captured_at,batch_id,step_id`)
+		WHERE (d.state='pending' OR (d.state='failed' AND d.retry_at<=?)) AND d.source_replica_id IS NOT NULL AND (SELECT paused FROM system_state WHERE id=1)=0
+	) WHERE pos=1 ORDER BY captured_at,batch_id,step_id`, store.NowMillis())
 	if err != nil {
 		return err
 	}
@@ -144,8 +148,14 @@ func (r *Runner) DispatchDueCopies(ctx context.Context) error {
 	for rows.Next() {
 		p := &replication{automatic: true}
 		p.Mode = "online"
-		if err := rows.Scan(&p.owner, &p.FlowID, &p.FlowRev, &p.StepID, &p.BatchID, &p.SourceRepoID, &p.TargetRepoID); err != nil {
+		var raw string
+		var defaults flow.Defaults
+		if err := rows.Scan(&p.owner, &p.FlowID, &p.FlowRev, &p.StepID, &p.BatchID, &p.SourceRepoID, &p.TargetRepoID, &raw); err != nil {
 			return err
+		}
+		// Only this revision's explicit copy budget applies. Legacy retries is unrelated.
+		if json.Unmarshal([]byte(raw), &defaults) == nil && defaults.CopyRetries > 0 && defaults.CopyRetries <= flow.MaxCopyRetries {
+			p.retryLimit = defaults.CopyRetries
 		}
 		due = append(due, p)
 	}

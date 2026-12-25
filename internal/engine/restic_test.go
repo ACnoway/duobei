@@ -8,9 +8,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestResticSnapshotID(t *testing.T) {
@@ -143,5 +145,31 @@ func TestResticPositionalArguments(t *testing.T) {
 	expectArgs("--cache-dir", cache, "forget", "--", id, "01234567")
 	if _, err := r.ForgetAndPrune(ctx, ForgetSpec{CacheDir: cache, SnapshotIDs: []string{id, "01234567"}}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCopyRetryClassification(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell Restic stand-in")
+	}
+	root := t.TempDir()
+	r := ResticEngine{Binary: filepath.Join(root, "restic")}
+	spec := CopySpec{CacheDir: root, SourceSnapshotID: "aaaaaaaa", Timeout: 100 * time.Millisecond}
+	marker := r.Binary + ".copied"
+	for _, tc := range []struct{ script, class string }{
+		{`case " $* " in *" snapshots "*) echo 'permission denied' >&2; exit 1;; *) touch "$0.copied";; esac`, "pre_copy_list_failed"},
+		{`case " $* " in *" snapshots "*) echo '[]';; *) exec sleep 5;; esac`, "timeout"},
+		{`case " $* " in *" snapshots "*) echo '[]';; *) echo 'no space left on device' >&2; exit 11;; esac`, "disk_full"},
+	} {
+		if err := os.WriteFile(r.Binary, []byte("#!/bin/sh\n"+tc.script+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		res, err := r.CopySnapshot(t.Context(), spec)
+		if err == nil || res == nil || res.RetryClass != tc.class {
+			t.Fatalf("want %s, got %+v, %v", tc.class, res, err)
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatal("copied despite failed target lookup")
+		}
 	}
 }

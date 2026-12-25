@@ -2,6 +2,7 @@ package api
 
 import (
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 func (s *Server) registerP3Routes() {
 	s.mux.Handle("GET /api/v1/batches", s.requireAuth(false, http.HandlerFunc(s.handleListBatches)))
 	s.mux.Handle("GET /api/v1/batches/{id}/replicas", s.requireAuth(false, http.HandlerFunc(s.handleGetBatchReplicas)))
+	s.mux.Handle("GET /api/v1/flows/{id}/failed-copies", s.requireAuth(false, http.HandlerFunc(s.handleFailedCopies)))
 	s.mux.Handle("POST /api/v1/replications", s.requireAuth(true, http.HandlerFunc(s.handleReplicateBatch)))
 
 	s.mux.Handle("POST /api/v1/repositories/{id}/kits", s.requireAuth(true, http.HandlerFunc(s.handleExportKit)))
@@ -141,6 +143,83 @@ func (s *Server) handleGetBatchReplicas(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{"batch": b, "replicas": replicas})
 }
 
+// Include failed pinned inputs even when the step is no longer in the active revision.
+func (s *Server) handleFailedCopies(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id, actor := r.PathValue("id"), getSession(ctx).UserID
+	// A retry may remove a row while the operator pages through the queue.
+	// Use the last sort key, not an offset or a reference to a still-failed row.
+	type position struct {
+		At                  int64
+		Batch, Step, Target string
+	}
+	var after position
+	raw := r.URL.Query().Get("cursor")
+	if raw != "" {
+		data, err := base64.RawURLEncoding.DecodeString(raw)
+		if err != nil || json.Unmarshal(data, &after) != nil || after.Batch == "" || after.Step == "" || after.Target == "" {
+			writeErr(w, r, http.StatusBadRequest, "INVALID_CURSOR", "无效的分页游标", "cursor", "", false)
+			return
+		}
+	}
+	const pageSize = 20
+	type failedCopy struct {
+		FlowRev      int    `json:"flowRev"`
+		StepID       string `json:"stepId"`
+		BatchID      string `json:"batchId"`
+		SourceRepoID string `json:"sourceRepoId"`
+		TargetRepoID string `json:"targetRepoId"`
+		CapturedAt   int64  `json:"capturedAt"`
+		RetryCount   int    `json:"retryCount"`
+		RetryAt      *int64 `json:"retryAt,omitempty"`
+	}
+	readError := func() {
+		writeErr(w, r, http.StatusInternalServerError, "DB_ERROR", "查询失败复制记录出错", "", "", false)
+	}
+	var owned bool
+	if err := s.db.SQL.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM flows WHERE id=? AND owner_id=?)`, id, actor).Scan(&owned); err != nil {
+		readError()
+		return
+	}
+	if !owned {
+		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "流程不存在", "", "", false)
+		return
+	}
+	rows, err := s.db.SQL.QueryContext(ctx, `SELECT d.rev,d.step_id,d.batch_id,p.repo_id,d.target_id,b.captured_at,d.retry_count,
+		CASE WHEN f.active_rev=d.rev THEN d.retry_at END
+		FROM deliveries d JOIN flows f ON f.id=d.flow_id
+		JOIN batches b ON b.id=d.batch_id AND b.flow_id=f.id
+		JOIN replicas p ON p.id=d.source_replica_id AND p.batch_id=b.id
+		WHERE d.flow_id=? AND f.owner_id=? AND d.state='failed' AND d.required=1 AND d.source_replica_id IS NOT NULL
+		AND (?='' OR (b.captured_at,b.id,d.step_id,d.target_id)<(?,?,?,?))
+		ORDER BY b.captured_at DESC,b.id DESC,d.step_id DESC,d.target_id DESC LIMIT ?`, id, actor, raw, after.At, after.Batch, after.Step, after.Target, pageSize+1)
+	if err != nil {
+		readError()
+		return
+	}
+	defer rows.Close()
+	items := make([]failedCopy, 0, pageSize+1)
+	for rows.Next() {
+		var c failedCopy
+		if err := rows.Scan(&c.FlowRev, &c.StepID, &c.BatchID, &c.SourceRepoID, &c.TargetRepoID, &c.CapturedAt, &c.RetryCount, &c.RetryAt); err != nil {
+			readError()
+			return
+		}
+		items = append(items, c)
+	}
+	if rows.Err() != nil {
+		readError()
+		return
+	}
+	out := map[string]any{"items": items[:min(pageSize, len(items))]}
+	if len(items) > pageSize {
+		last := items[pageSize-1]
+		data, _ := json.Marshal(position{last.CapturedAt, last.BatchID, last.StepID, last.TargetRepoID})
+		out["nextCursor"] = base64.RawURLEncoding.EncodeToString(data)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 func (s *Server) handleReplicateBatch(w http.ResponseWriter, r *http.Request) {
 	sess := getSession(r.Context())
 	var req scheduler.ReplicationSpec
@@ -168,7 +247,11 @@ func (s *Server) handleReplicateBatch(w http.ResponseWriter, r *http.Request) {
 		} else if errors.Is(err, store.ErrConflict) || errors.Is(err, scheduler.ErrNodeSlotExhausted) || errors.Is(err, scheduler.ErrWriterWaiting) {
 			status = http.StatusConflict
 		}
-		writeErr(w, r, status, "REPLICATE_FAILED", err.Error(), "", "", true)
+		message := err.Error()
+		if req.RetryFailedOnly {
+			message = "补传未确认成功，请核对批次状态、仓库授权和设备可用性"
+		}
+		writeErr(w, r, status, "REPLICATE_FAILED", message, "", "", true)
 		return
 	}
 	_ = s.db.RecordAudit(r.Context(), sess.UserID, "batch.replicate", req.BatchID+"->"+req.TargetRepoID, "allow", getReqID(r.Context()))

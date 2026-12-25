@@ -11,7 +11,8 @@ import {
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import TaskHooks from './TaskHooks';
-import { apiFetch, FlowItem, HookBindings, HookItem, NodeItem, RepoItem } from './api';
+import FailedCopies, { copyKey, CopyNotice } from './FailedCopies';
+import { apiFetch, FailedCopy, FlowItem, HookBindings, HookItem, NodeItem, RepoItem } from './api';
 import { fmtTime, stepOpLabel, storageLabel } from './ui';
 
 export interface StepDraft {
@@ -176,10 +177,50 @@ function formatPreviewTime(value: string) {
   return Number.isNaN(parsed) ? value : fmtTime(parsed);
 }
 
+// App remounts FlowDualEditor when entering/leaving a draft. Keep only live POSTs across those mounts.
+const activeCopies = new Set<string>();
+const copyListeners = new Set<(flowId: string, finished: boolean) => void>();
+
 export default function FlowDualEditor(props: Props) {
   const { draft, flows, repos, nodes, ready, running, blocked, onNew, onEdit, onSaved, onTriggerRun, onFlash } = props;
   const [pending, setPending] = useState('');
+  const [failedFlowId, setFailedFlowId] = useState('');
+  const failedFlow = flows.find(f => f.id === failedFlowId);
+  const [sending, setSending] = useState(() => new Set(activeCopies));
+  const [copyRefresh, refreshCopies] = React.useReducer(n => n + 1, 0);
+  React.useLayoutEffect(() => {
+    if (draft) return;
+    const update = (flowId: string, finished: boolean) => {
+      setSending(new Set(activeCopies));
+      if (finished && failedFlowId === flowId) refreshCopies();
+    };
+    copyListeners.add(update);
+    return () => { copyListeners.delete(update); };
+  }, [draft, failedFlowId]);
   if (draft) return <Editor {...props} existing={draft === 'new' ? undefined : draft} />;
+
+  const retryCopy = async (flow: FlowItem, item: FailedCopy): Promise<CopyNotice | undefined> => {
+    const key = copyKey(flow.id, item);
+    if (blocked || activeCopies.has(key)) return;
+    activeCopies.add(key);
+    copyListeners.forEach(update => update(flow.id, false));
+    const { flowRev, stepId, batchId, sourceRepoId, targetRepoId } = item;
+    try {
+      await apiFetch('/replications', {
+        method: 'POST',
+        body: { flowId: flow.id, flowRev, stepId, batchId, sourceRepoId, targetRepoId, mode: 'online', retryFailedOnly: true },
+      });
+      return { ok: true, text: `批次 ${batchId} 补传成功。` };
+    } catch (err) {
+      const status = (err as { status?: number }).status;
+      const reason = status === 409 ? '仓库忙碌或批次状态已变化' : status === 423 ? '保险库已锁定' : '补传未确认成功';
+      return { ok: false, text: `批次 ${batchId}：${reason}。请刷新列表核对状态，必要时再手动补传。` };
+    } finally {
+      activeCopies.delete(key);
+      copyListeners.forEach(update => update(flow.id, true));
+      onSaved();
+    }
+  };
 
   const toggle = async (f: FlowItem) => {
     setPending(f.id);
@@ -230,7 +271,7 @@ export default function FlowDualEditor(props: Props) {
                 {f.enabled && !!c.nextAt && <span title="按当前浏览器时区显示"> · 下次选版：{fmtTime(c.nextAt)}</span>}
                 {(isTimed(c.schedule.trigger) || !!c.waitingCopies) && <span className="badge">候选 {c.waitingCopies ?? 0} 批</span>}
                 {!!c.pendingCopies && <span className="badge warn">待传 {c.pendingCopies} 批</span>}
-                {!!c.failedCopies && <span className="badge warn">失败 {c.failedCopies} 批，请查看运行记录</span>}
+                {!!c.failedCopies && <span className="badge warn">失败 {c.failedCopies} 批</span>}
                 {c.dispatchError && <span className="badge warn">{c.dispatchError}</span>}
               </div>)}
               {f.enabled && !!step?.nextAt && (
@@ -242,6 +283,7 @@ export default function FlowDualEditor(props: Props) {
               )}
             </div>
             <div className="row">
+              <button className="btn secondary" aria-haspopup="dialog" onClick={() => setFailedFlowId(f.id)}>失败复制</button>
               <button className="btn secondary" disabled={!!pending} onClick={() => onEdit(f)}>编辑</button>
               {(f.enabled || !unavailable) && (
                 <button className="btn secondary" disabled={!!pending || (!f.enabled && blocked)} onClick={() => toggle(f)}>
@@ -255,6 +297,8 @@ export default function FlowDualEditor(props: Props) {
           </div>
         );
       })}
+      {failedFlow && <FailedCopies key={failedFlow.id} flow={failedFlow} repos={repos} blocked={blocked}
+        sending={sending} refreshKey={copyRefresh} onRetry={retryCopy} onFlash={onFlash} onClose={() => setFailedFlowId('')} />}
     </section>
   );
 }
@@ -267,6 +311,7 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
   const [timezone, setTimezone] = useState(existing?.defaults?.timezone || 'Asia/Shanghai');
   const [missed, setMissed] = useState(existing?.defaults?.missed || 'merge');
   const retries = existing ? existing.defaults?.retries ?? 0 : 3;
+  const [copyRetries, setCopyRetries] = useState(existing?.defaults?.copyRetries ?? 0);
   const [steps, setSteps] = useState<StepDraft[]>(() => {
     if (!existing) {
       const step = defaultStep(0, nodes, repos);
@@ -339,7 +384,7 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
   const toFlowSpec = () => ({
     schema: 1,
     name: flowName,
-    defaults: { timezone, missed, retries },
+    defaults: { timezone, missed, retries, copyRetries: hasCopies ? copyRetries : undefined },
     steps: steps.map((st) => {
       const cfg: Record<string, any> =
         st.op === 'capture'
@@ -708,6 +753,13 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
           {selectedStep && stepFields(selectedStep)}
         </div>
       ) : steps.map(stepFields)}
+      {hasCopies && <label>复制失败自动重试次数
+        <select className="w-280" value={copyRetries} onChange={e => setCopyRetries(Number(e.target.value))}>
+          <option value={0}>0 次（默认关闭）</option>
+          {[1, 2, 3].map(count => <option key={count} value={count}>最多 {count} 次</option>)}
+        </select>
+        <span className="field-hint">所有复制分支共用。仅定时备份的自动复制遇到 Restic 临时锁冲突、超时等可识别的临时错误时重试，首次等待约 30 秒，之后每次翻倍。手动补传失败不自动重试。</span>
+      </label>}
       <details>
         <summary>错过定时怎么办：{missedLabel(missed)}</summary>
         <select aria-label="错过定时的处理方式" className="w-280" value={missed} onChange={e => setMissed(e.target.value as typeof missed)}>

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"time"
 
 	"github.com/ACnoway/duobei/internal/agent"
@@ -16,6 +17,7 @@ import (
 )
 
 type ReplicationSpec struct {
+	RetryFailedOnly    bool   `json:"retryFailedOnly,omitempty"`
 	Mode               string `json:"mode"`
 	FlowID             string `json:"flowId"`
 	FlowRev            int    `json:"flowRev"`
@@ -41,6 +43,8 @@ type replication struct {
 	srcSecret, dstSecret        string
 	capturedAt                  int64
 	automatic, pinned           bool
+	retryCount, retryLimit      int
+	transient                   bool
 	sourceNative, targetNative  string
 }
 
@@ -98,6 +102,9 @@ func (p *replication) claim(ctx context.Context, tx *sql.Tx, locks *LockManager)
 	key := "repl:" + p.StepID + ":" + p.BatchID + ":" + p.run
 	if p.automatic {
 		key = "on_success:" + p.StepID + ":" + p.BatchID
+		if p.retryCount > 0 {
+			key += fmt.Sprintf(":retry:%d", p.retryCount)
+		}
 	}
 	err = tx.QueryRowContext(ctx, `INSERT INTO flow_runs(id,flow_id,rev,trigger_key,state,started_at)
 		SELECT ?,s.flow_id,s.rev,?,'running',? FROM flow_steps s JOIN flows f ON f.id=s.flow_id
@@ -160,7 +167,15 @@ func (p *replication) finish(ctx context.Context, tx *sql.Tx, result *ReplicateR
 		message := "复制成功，已核对目标快照映射"
 		if result == nil {
 			message = "复制失败，请检查两端仓库身份、授权及可用空间，修复后按原批次补传"
-			if err := replicationRow(tx.ExecContext(ctx, `UPDATE deliveries SET state='failed' WHERE flow_id=? AND rev=? AND step_id=? AND target_id=? AND batch_id=? AND state='transferring'`, p.FlowID, p.FlowRev, p.StepID, p.TargetRepoID, p.BatchID)); err != nil {
+			var retryAt *int64
+			if p.automatic && p.transient && p.retryCount < p.retryLimit {
+				// Persist jitter once, in the same commit as failure and lock release.
+				delay := (30 * time.Second) << p.retryCount
+				at := time.Now().Add(delay + rand.N(delay/4)).UnixMilli()
+				retryAt = &at
+				message = "复制遇到临时锁冲突或超时，已安排退避重试；请在任务的「失败复制」中核对当前状态"
+			}
+			if err := replicationRow(tx.ExecContext(ctx, `UPDATE deliveries SET state='failed',retry_at=? WHERE flow_id=? AND rev=? AND step_id=? AND target_id=? AND batch_id=? AND state='transferring'`, retryAt, p.FlowID, p.FlowRev, p.StepID, p.TargetRepoID, p.BatchID)); err != nil {
 				return err
 			}
 		}
@@ -195,6 +210,9 @@ func (r *Runner) ReplicateBatch(ctx context.Context, owner string, spec Replicat
 		return nil, errors.New("unsupported replication mode")
 	}
 	bound := spec.FlowID != "" || spec.StepID != "" || spec.FlowRev != 0
+	if spec.RetryFailedOnly && (!bound || spec.Mode == "archive") {
+		return nil, store.ErrConflict
+	}
 	if bound && (spec.FlowID == "" || spec.StepID == "" || spec.FlowRev <= 0) {
 		return nil, errors.New("flowId, flowRev and stepId must be supplied together")
 	}

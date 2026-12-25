@@ -28,10 +28,13 @@ func (e *ValidationError) Error() string {
 	return e.Message
 }
 
+const MaxCopyRetries = 3
+
 type Defaults struct {
-	Timezone string `json:"timezone,omitempty"`
-	Missed   string `json:"missed,omitempty"`
-	Retries  int    `json:"retries,omitempty"`
+	CopyRetries int    `json:"copyRetries,omitempty"`
+	Timezone    string `json:"timezone,omitempty"`
+	Missed      string `json:"missed,omitempty"`
+	Retries     int    `json:"retries,omitempty"`
 }
 
 type ScheduleSpec struct {
@@ -88,6 +91,9 @@ func Compile(spec FlowSpec) (*CompiledFlow, error) {
 	}
 	if spec.Schema == 0 {
 		spec.Schema = 1
+	}
+	if spec.Defaults.CopyRetries < 0 || spec.Defaults.CopyRetries > MaxCopyRetries {
+		return nil, &ValidationError{Code: "INVALID_COPY_RETRIES", Message: "复制失败自动重试次数须为 0 到 3", Field: "defaults.copyRetries"}
 	}
 	if spec.Defaults.Timezone == "" {
 		spec.Defaults.Timezone = "Asia/Shanghai"

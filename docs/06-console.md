@@ -21,9 +21,12 @@
 - **整份恢复**：输入服务器允许范围内的空目录，核对版本与目的地后再提交。请求同时携带 `repoId`、`replicaId`、`snapshotId` 和 `targetDir`。作业卡单独显示本次来源、目标和状态，切换侧栏再回来仍可查看；查询失败可重新查询，不会重复发起恢复。页面刷新或退出不保留作业卡，也不会取消已提交的作业。
 - **加载与异常**：概览会加载设备、仓库、任务、运行记录和最新可恢复摘要；其他页面按需加载。实时更新连接后会刷新当前页面；部分请求失败时保留已有数据并提供重试，不会把普通接口错误当成登录失效。
 
-## 本机定时采集接口
+## 本机定时采集与复制接口
 
 - `GET /api/v1/flows` 的每项及详情中的 `flow` 包含 `defaults`。列表与详情的 `steps[]` 返回 `schedule`、可选 `nextAt`（UTC 毫秒）和 `dispatchError`。编辑器回填时区、补跑策略、锚点、表达式、周期及选版字段。复制步骤的 `nextAt` 表示下次选版时间，`waitingCopies`、`pendingCopies` 和 `failedCopies` 分别为本版已固定输入的候选、待传和失败数量（零时省略，不含运行中）。点「加一步」默认添加采集成功后复制的分支。「立即备份」仅采集；「运行记录」单列自动复制与手动补传，结果包含批次及两端仓库编号。
+- `defaults.copyRetries` 为 0–3 的整数，默认关闭；超出范围预览或发布返回 `422 INVALID_COPY_RETRIES`。适用范围见[失败处理](03-scheduler.md#copy-retry)。等待退避的批次仍计入 `failedCopies`。自动重试触发键为 `on_success:<步骤>:<批次>:retry:<次数>`，每次独立保留运行结果。
+- `GET /api/v1/flows/{id}/failed-copies` 仅列当前用户该流程所有版本的固定失败交付，每页最多 20 条，按采集时间、批次、步骤、目标倒序。返回 `items`，每项包含 `flowRev`、`stepId`、`batchId`、`sourceRepoId`、`targetRepoId`、`capturedAt`、`retryCount` 和可选 `retryAt`（仅本版，暂停时仍保留；时间均为 UTC 毫秒）。有下一页则将 `nextCursor` 原样作为下次的 `cursor` 参数。无权或不存在返回 404，无效游标返回 400。
+- 「手动补传」向 `POST /api/v1/replications` 提交以上五个标识字段、`flowId`、`mode: "online"`、`retryFailedOnly: true`。后者要求原交付仍在失败状态，拒绝退回普通复制。同步成功返回 200；状态变化或资源冲突返回 409，密钥库锁定返回 423。单任务暂停仍可手动补传，全局暂停时不可接管。
 - `PATCH /api/v1/flows/{id}/state` 提交 `{"enabled":true}` 或 `{"enabled":false}`，控制台携带当前版本 `If-Match: "v2"`（示例）。版本过期返回 412；超出[本机时钟范围](03-scheduler.md#local-clock)返回 422 `SCHEDULE_UNAVAILABLE`。v8 以前的版本缺少时区，需重新发布。
 - `schedule:<版本>:<原计划毫秒>` 和 `on_success:<步骤>:<批次>` 为系统保留的触发键，手动请求不能指定。`capture.changed` SSE 不携带业务内容，收到后重新查询流程和运行列表。`dispatchError` 表示还未派发；已派发的运行失败查对应作业与日志。
 

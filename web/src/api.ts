@@ -105,12 +105,23 @@ export interface SnapshotReplica {
   };
 }
 
+export interface FailedCopy {
+  flowRev: number;
+  stepId: string;
+  batchId: string;
+  sourceRepoId: string;
+  targetRepoId: string;
+  capturedAt: number;
+  retryCount: number;
+  retryAt?: number;
+}
+
 export interface FlowItem {
   id: string;
   name: string;
   enabled: boolean;
   activeRev: number;
-  defaults?: { timezone?: string; missed?: 'merge' | 'replay' | 'skip'; retries?: number };
+  defaults?: { timezone?: string; missed?: 'merge' | 'replay' | 'skip'; retries?: number; copyRetries?: number };
   steps: Array<{
     id: string;
     op: 'capture' | 'replicate' | 'verify' | 'evict';

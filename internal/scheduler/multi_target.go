@@ -115,9 +115,18 @@ type ReplicateResult struct {
 
 func (p *replication) copyOnline(ctx context.Context, r *Runner, srcPass, dstPass string) (*ReplicateResult, error) {
 	cacheDir := filepath.Join(r.agentCfg.WorkDir, "cache", "copy-"+p.TargetRepoID)
+	if p.pinned {
+		// A missing mount or replaced repository is not a request to initialize a new one.
+		for _, repo := range []struct{ path, password, native string }{{p.source, srcPass, p.sourceNative}, {p.target, dstPass, p.targetNative}} {
+			cfg, err := r.restic.ProbeReadOnly(ctx, repo.path, repo.password, cacheDir)
+			if err != nil || cfg.ID != repo.native {
+				return nil, errors.New("cannot confirm scheduled repository identity")
+			}
+		}
+	}
 	copyResult, err := r.restic.CopySnapshot(ctx, engine.CopySpec{
 		SrcRepoPath: p.source, SrcPassword: srcPass, DstRepoPath: p.target, DstPassword: dstPass,
-		CacheDir: cacheDir, SourceSnapshotID: p.snapshot, InitTargetIfEmpty: true,
+		CacheDir: cacheDir, SourceSnapshotID: p.snapshot, InitTargetIfEmpty: !p.pinned,
 	})
 	if err != nil {
 		return nil, err

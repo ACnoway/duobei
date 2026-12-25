@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -39,14 +40,25 @@ type replication struct {
 	source, target, snapshot    string
 	srcSecret, dstSecret        string
 	capturedAt                  int64
+	automatic, pinned           bool
+	sourceNative, targetNative  string
 }
 
 // Resolve and lock exactly the input we will give Restic. No credentials are
 // decrypted and no external tools are run inside the transaction.
 func (p *replication) claim(ctx context.Context, tx *sql.Tx, locks *LockManager) error {
-	var input, node string
+	var input, node, fixed string
+	if p.FlowID != "" {
+		var err error
+		fixed, err = p.claimDelivery(ctx, tx)
+		if err != nil {
+			return err
+		}
+		p.pinned = fixed != ""
+	}
+
 	err := tx.QueryRowContext(ctx, `
-		SELECT p.id,p.locator,b.captured_at,src.locator,src.secret_ref,dst.locator,coalesce(dst.secret_ref,''),n.id
+		SELECT p.id,p.locator,b.captured_at,src.locator,src.secret_ref,dst.locator,coalesce(dst.secret_ref,''),n.id,coalesce(src.native_id,''),coalesce(dst.native_id,'')
 		FROM batches b JOIN replicas p ON p.batch_id=b.id
 		JOIN repositories src ON src.id=p.repo_id AND src.detached_at IS NULL
 		JOIN repositories dst ON dst.id=? AND dst.detached_at IS NULL AND dst.can_write=1
@@ -56,12 +68,12 @@ func (p *replication) claim(ctx context.Context, tx *sql.Tx, locks *LockManager)
 		JOIN credentials c ON c.id=src.secret_ref AND c.owner_id=a.owner_id AND c.revoked_at IS NULL
 		WHERE a.owner_id=? AND b.id=? AND b.complete=1 AND src.id=? AND src.id<>dst.id
 		AND p.format='restic' AND p.state IN ('verified_upload','verified','imported_readonly')
-		AND (?='' OR n.id=?)
+		AND (?='' OR n.id=?) AND (?='' OR p.id=?)
 		AND ((?='archive' AND dst.secret_ref IS NULL) OR EXISTS (
 			SELECT 1 FROM credentials d WHERE d.id=dst.secret_ref AND d.owner_id=a.owner_id AND d.revoked_at IS NULL))
 		AND (b.flow_id IS NULL OR EXISTS (SELECT 1 FROM flows f WHERE f.id=b.flow_id AND f.owner_id=a.owner_id))
-		ORDER BY p.id LIMIT 1`, p.TargetRepoID, p.owner, p.BatchID, p.SourceRepoID, p.RunnerNodeID, p.RunnerNodeID, p.Mode).
-		Scan(&input, &p.snapshot, &p.capturedAt, &p.source, &p.srcSecret, &p.target, &p.dstSecret, &node)
+		ORDER BY p.id LIMIT 1`, p.TargetRepoID, p.owner, p.BatchID, p.SourceRepoID, p.RunnerNodeID, p.RunnerNodeID, fixed, fixed, p.Mode).
+		Scan(&input, &p.snapshot, &p.capturedAt, &p.source, &p.srcSecret, &p.target, &p.dstSecret, &node, &p.sourceNative, &p.targetNative)
 	if errors.Is(err, sql.ErrNoRows) {
 		return store.ErrNotFound
 	}
@@ -83,10 +95,14 @@ func (p *replication) claim(ctx context.Context, tx *sql.Tx, locks *LockManager)
 
 	now := store.NowMillis()
 	p.run, p.stepRun, p.holder = store.NewID("run"), store.NewID("sr"), store.NewID("att")
+	key := "repl:" + p.StepID + ":" + p.BatchID + ":" + p.run
+	if p.automatic {
+		key = "on_success:" + p.StepID + ":" + p.BatchID
+	}
 	err = tx.QueryRowContext(ctx, `INSERT INTO flow_runs(id,flow_id,rev,trigger_key,state,started_at)
 		SELECT ?,s.flow_id,s.rev,?,'running',? FROM flow_steps s JOIN flows f ON f.id=s.flow_id
 		WHERE f.owner_id=? AND s.flow_id=? AND s.rev=? AND s.step_id=? AND s.op='replicate'
-		AND s.source_id=? AND s.target_id=? AND s.runner_id=? RETURNING id`, p.run, "repl:"+p.StepID+":"+p.BatchID+":"+p.run,
+		AND s.source_id=? AND s.target_id=? AND s.runner_id=? RETURNING id`, p.run, key,
 		now, p.owner, p.FlowID, p.FlowRev, p.StepID, p.SourceRepoID, p.TargetRepoID, node).Scan(&p.run)
 	if errors.Is(err, sql.ErrNoRows) {
 		return store.ErrNotFound
@@ -139,7 +155,19 @@ func (p *replication) finish(ctx context.Context, tx *sql.Tx, result *ReplicateR
 		}
 		state, runState = "succeeded", "success"
 	}
-	if err := replicationRow(tx.ExecContext(ctx, `UPDATE attempts SET state=? WHERE id=? AND state='running'`, state, p.holder)); err != nil {
+	var details any
+	if p.pinned {
+		message := "复制成功，已核对目标快照映射"
+		if result == nil {
+			message = "复制失败，请检查两端仓库身份、授权及可用空间，修复后按原批次补传"
+			if err := replicationRow(tx.ExecContext(ctx, `UPDATE deliveries SET state='failed' WHERE flow_id=? AND rev=? AND step_id=? AND target_id=? AND batch_id=? AND state='transferring'`, p.FlowID, p.FlowRev, p.StepID, p.TargetRepoID, p.BatchID)); err != nil {
+				return err
+			}
+		}
+		data, _ := json.Marshal(map[string]string{"batchId": p.BatchID, "sourceRepoId": p.SourceRepoID, "targetRepoId": p.TargetRepoID, "safeMessage": message})
+		details = string(data)
+	}
+	if err := replicationRow(tx.ExecContext(ctx, `UPDATE attempts SET state=?,result_json=? WHERE id=? AND state='running'`, state, details, p.holder)); err != nil {
 		return err
 	}
 	if err := replicationRow(tx.ExecContext(ctx, `UPDATE step_runs SET state=? WHERE id=? AND state='running'`, state, p.stepRun)); err != nil {
@@ -177,6 +205,10 @@ func (r *Runner) ReplicateBatch(ctx context.Context, owner string, spec Replicat
 	if err := r.db.WithTx(ctx, func(tx *sql.Tx) error { return p.claim(ctx, tx, r.locks) }); err != nil {
 		return nil, err
 	}
+	return p.runClaimed(ctx, r)
+}
+
+func (p *replication) runClaimed(ctx context.Context, r *Runner) (*ReplicateResult, error) {
 	result, err := p.execute(ctx, r)
 	if err == nil {
 		return result, nil
@@ -191,15 +223,22 @@ func (r *Runner) ReplicateBatch(ctx context.Context, owner string, spec Replicat
 	return nil, err
 }
 
-func (p *replication) execute(ctx context.Context, r *Runner) (*ReplicateResult, error) {
-	paths := []string{p.source, p.target}
+func (r *Runner) validateCopyPaths(source, target string) error {
+	paths := []string{source, target}
 	for _, path := range paths {
 		if canon, err := agent.ValidateAllowedPath(path, r.agentCfg.AllowedRepos); err != nil || canon != path {
-			return nil, agent.ErrPathNotAllowed
+			return agent.ErrPathNotAllowed
 		}
 	}
 	if agent.CheckNoOverlap(paths[:1], paths[1:]) != nil || agent.CheckNoOverlap(paths, append(r.agentCfg.LocalExclusions(), r.db.Path)) != nil {
-		return nil, agent.ErrPathOverlap
+		return agent.ErrPathOverlap
+	}
+	return nil
+}
+
+func (p *replication) execute(ctx context.Context, r *Runner) (*ReplicateResult, error) {
+	if err := r.validateCopyPaths(p.source, p.target); err != nil {
+		return nil, err
 	}
 	srcPass, err := r.vault.DecryptCredential(ctx, p.srcSecret)
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -73,7 +74,7 @@ type RestoreRequest struct {
 
 // TriggerManualCapture starts a P1 single-step local capture run against the pinned flow revision.
 func (r *Runner) TriggerManualCapture(ctx context.Context, actorID, flowID, triggerKey, requestID string) (*RunTriggerResult, error) {
-	if strings.HasPrefix(triggerKey, "schedule:") {
+	if strings.HasPrefix(triggerKey, "schedule:") || strings.HasPrefix(triggerKey, "on_success:") {
 		return nil, errors.New("reserved schedule trigger key")
 	}
 	return r.triggerCapture(ctx, actorID, flowID, triggerKey, requestID, nil)
@@ -321,7 +322,9 @@ func (r *Runner) executeCapture(ctx context.Context, jobID, flowID, runID, stepR
 			markFailed("收尾脚本失败，快照已保留")
 		}
 	}
-	_ = r.CommitCaptureResult(context.Background(), jobID, flowID, runID, stepRunID, attemptID, repoID, 1, res)
+	if err := r.CommitCaptureResult(context.Background(), jobID, flowID, runID, stepRunID, attemptID, repoID, 1, res); err != nil {
+		log.Printf("[duobei] cannot commit capture %s; check result and retained holds: %v", runID, err)
+	}
 }
 
 func (r *Runner) performCapture(ctx context.Context, flowID, runID, attemptID, repoID, repoPath, secretRef string, capCfg flow.CaptureConfig, writeLog func(string, string)) *engine.BackupResult {
@@ -562,6 +565,11 @@ func (r *Runner) CommitCaptureResult(ctx context.Context, jobID, flowID, runID, 
 				VALUES(?,?,?,'restic',?,?,?)
 			`, replicaID, batchID, repoID, res.SnapshotID, replicaState, string(metaBytes)); err != nil {
 				return err
+			}
+			if attemptState == "succeeded" {
+				if err := queueCopies(ctx, tx, runID, batchID, replicaID); err != nil {
+					return err
+				}
 			}
 		}
 

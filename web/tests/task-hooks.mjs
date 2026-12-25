@@ -30,7 +30,22 @@ try {
     if (path === '/events') return route.fulfill({ contentType: 'text/event-stream', body: '' });
     if (path === '/hooks') return reply({ items: options.map(h => ({ ...h, digest: 'fixture' })) });
     if (path === '/nodes') return reply({ items: [{ id: 'local', isLocal: true, name: '本机', capabilities: { scriptsEnabled: true } }] });
-    if (path === '/repositories') return reply({ items: [{ id: 'repo', name: '测试仓库', canWrite: true }] });
+    if (path === '/repositories') return reply({ items: [
+      { id: 'repo', name: '测试仓库', canWrite: true }, { id: 'target', name: '第二硬盘', canWrite: true },
+    ] });
+    if (path === '/flows/flow/state') {
+      assert.equal(request.headers()['if-match'], '"v2"');
+      assert.deepEqual(request.postDataJSON(), { enabled: true });
+      task.enabled = true;
+      return reply({});
+    }
+    if (path === '/flows/flow' && request.postDataJSON().steps.length === 2) {
+      Object.assign(task, request.postDataJSON(), { activeRev: 2 });
+      task.steps.reverse(); // the capture need not sort first
+      task.steps[0].pendingCopies = 2;
+      task.steps[0].failedCopies = 1;
+      return reply({ flow: task, rev: 2 });
+    }
     if (path === '/flows') return reply({ items: [task] });
     if (path === '/flows/flow/layout') return reply({ layoutRev: 0, layout: {} });
     if (path === '/flows/preview' || path === '/flows/flow') {
@@ -58,6 +73,25 @@ try {
   const expected = { pre: { id: 'first', rev: 1 }, finally: { id: 'last', rev: 3 } };
   assert.deepEqual(submissions, [expected, expected]);
   console.log('Task scripts: device filtering, pinned version, library round-trip, canvas and publication passed');
+
+  delete task.steps[0].config.hooks;
+  task.steps[0].schedule = { trigger: 'interval', seconds: 3600 };
+  await page.reload();
+  await button('备份任务').click();
+  await button('编辑').click();
+  await button('加一步').click();
+  await button('保存并发布').click();
+  await page.getByText('待传 2 批').waitFor();
+  await page.getByText('失败 1 批，请查看运行记录').waitFor();
+  const branch = task.steps[0];
+  assert.equal(branch.sourceId, 'repo');
+  assert.equal(branch.targetId, 'target');
+  assert.deepEqual(branch.requires, ['capture']);
+  assert.deepEqual(branch.config, { obligation: 'every' });
+  assert.deepEqual(branch.schedule, { trigger: 'on_success', select: 'all' });
+  await button('开启定时').click();
+  await button('暂停定时').waitFor();
+  console.log('On-success copy: defaults, pending and failed counts, revision and activation passed');
 } finally {
   await browser.close();
   await server?.close();

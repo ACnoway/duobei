@@ -2,6 +2,12 @@
 
 [设计目录](README.md) · [可执行核心 DDL](reference/core.sql) · [调度规则](03-scheduler.md)
 
+## v9 升级：固定复制输入
+
+`deliveries.source_replica_id` 引用采集成功时登记的源副本。旧记录保持 NULL，不追溯派发。v8 已启用的单步任务保持原定时。升级前备份数据库与配套密钥，旧程序不能直接打开 v9 数据库。
+
+定时采集的副本、每个直接复制分支的必达记录（`pending`）和采集成功状态同事务提交。仅当前启用版本的待传项可自动抢占；`transferring` 与运行、固定输入和锁一起提交。确认成功转 `verified`，失败转 `failed`，未确认不自动重发。详见[调度约定](03-scheduler.md#local-clock)。
+
 ## v8 升级：本机采集时钟
 
 `0008_capture_clock.sql` 在 `flow_versions` 增加 `defaults_json`，随版本保存时区、错过窗口策略和重试配置；`step_schedules.dispatch_error` 保存脱敏的派发阻塞原因。旧版未存默认值，迁移不猜测原时区，保留规则和历史游标，清空计划时间并暂停流程。旧流程需确认并重新发布后才能启用。`system_state` 缺省时补入未暂停行，已有灾备暂停不变；运行时无法读取该行则禁止派发。

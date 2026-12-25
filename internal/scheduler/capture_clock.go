@@ -16,7 +16,7 @@ import (
 	"github.com/ACnoway/duobei/internal/store"
 )
 
-var errUnsupportedSchedule = errors.New("目前仅支持「本机、单步、在线备份」自动定时，请检查设备、可写仓库、时区、定时规则及错过补跑设置（需选合为一次）")
+var errUnsupportedSchedule = errors.New("目前仅支持本机在线采集定时，可附加直接复制分支，请检查设备、可写仓库、时区、定时规则及错过补跑设置（需选合为一次）")
 
 func onlineCapture(cfg flow.CaptureConfig) bool {
 	return len(cfg.Paths) > 0 && (cfg.Consistency == "" || cfg.Consistency == "online") && cfg.MaintenanceWindow == nil
@@ -71,9 +71,10 @@ func nextCapture(ruleJSON, defaultsJSON string, after time.Time, anchor int64) (
 // must not postpone an existing deadline. A flow pause discards the deadline.
 func (r *Runner) SetCaptureEnabled(ctx context.Context, owner, id string, rev int, enabled bool, now time.Time) error {
 	var first any
+	var capture string
 	if enabled {
 		var rule, defaults, config, repo string
-		err := r.db.SQL.QueryRowContext(ctx, `SELECT s.rule_json,v.defaults_json,t.config_json,r.locator
+		err := r.db.SQL.QueryRowContext(ctx, `SELECT t.step_id,s.rule_json,v.defaults_json,t.config_json,r.locator
 			FROM flow_steps t JOIN step_schedules s USING(flow_id,rev,step_id)
 			JOIN flow_versions v USING(flow_id,rev)
 			JOIN nodes n ON n.id=t.runner_id AND n.is_local=1 AND n.revoked_at IS NULL
@@ -81,7 +82,7 @@ func (r *Runner) SetCaptureEnabled(ctx context.Context, owner, id string, rev in
 			JOIN endpoints e ON e.id=r.endpoint_id AND e.kind='node_local' AND e.node_id=n.id AND e.owner_id=n.owner_id
 			JOIN credentials c ON c.id=r.secret_ref AND c.owner_id=n.owner_id AND c.revoked_at IS NULL
 			WHERE t.flow_id=? AND t.rev=? AND n.owner_id=? AND t.op='capture' AND t.source_id IS NULL
-			AND (SELECT count(*) FROM flow_steps WHERE flow_id=t.flow_id AND rev=t.rev)=1`, id, rev, owner).Scan(&rule, &defaults, &config, &repo)
+			AND NOT EXISTS(SELECT 1 FROM step_dependencies d WHERE d.flow_id=t.flow_id AND d.rev=t.rev AND d.step_id=t.step_id)`, id, rev, owner).Scan(&capture, &rule, &defaults, &config, &repo)
 		if errors.Is(err, sql.ErrNoRows) {
 			return errUnsupportedSchedule
 		}
@@ -104,6 +105,11 @@ func (r *Runner) SetCaptureEnabled(ctx context.Context, owner, id string, rev in
 		}
 	}
 	return r.db.WithTx(ctx, func(tx *sql.Tx) error {
+		if enabled {
+			if err := r.checkCopyPlan(ctx, tx, id, rev, capture); err != nil {
+				return err
+			}
+		}
 		res, err := tx.ExecContext(ctx, `UPDATE flows SET enabled=? WHERE id=? AND owner_id=? AND active_rev=?`, enabled, id, owner, rev)
 		if err != nil {
 			return err
@@ -112,7 +118,7 @@ func (r *Runner) SetCaptureEnabled(ctx context.Context, owner, id string, rev in
 			return store.ErrConflict
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE step_schedules SET next_at=?,dispatch_error=NULL
-			WHERE flow_id=? AND rev=? AND (next_at IS NULL OR NOT ?)`, first, id, rev, enabled)
+			WHERE flow_id=? AND rev=? AND (NOT ? OR (step_id=? AND next_at IS NULL))`, first, id, rev, enabled, capture)
 		return err
 	})
 }
@@ -127,8 +133,7 @@ type captureDue struct {
 func (d *captureDue) claim(ctx context.Context, tx *sql.Tx) error {
 	res, err := tx.ExecContext(ctx, `UPDATE step_schedules SET cursor_at=next_at,next_at=?,dispatch_error=NULL
 		WHERE flow_id=? AND rev=? AND step_id=? AND next_at=?
-		AND EXISTS(SELECT 1 FROM flows WHERE id=? AND active_rev=? AND enabled=1)
-		AND (SELECT COUNT(*) FROM flow_steps t WHERE t.flow_id=step_schedules.flow_id AND t.rev=step_schedules.rev)=1`,
+		AND EXISTS(SELECT 1 FROM flows WHERE id=? AND active_rev=? AND enabled=1)`,
 		d.next, d.id, d.rev, d.stepID, d.at, d.id, d.rev)
 	if err != nil {
 		return err
@@ -201,6 +206,9 @@ func (r *Runner) RunCaptureClock(ctx context.Context) {
 	defer ticker.Stop()
 	defer r.scheduled.Wait()
 	for ctx.Err() == nil {
+		if err := r.DispatchDueCopies(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("[duobei] copy clock scan failed: %v", err)
+		}
 		if err := r.DispatchDueCaptures(ctx, time.Now()); err != nil && ctx.Err() == nil {
 			log.Printf("[duobei] capture clock scan failed: %v", err)
 		}

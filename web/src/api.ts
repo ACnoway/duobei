@@ -124,6 +124,8 @@ export interface FlowItem {
     };
     nextAt?: number;
     dispatchError?: string;
+    pendingCopies?: number;
+    failedCopies?: number;
     config: {
       paths?: string[];
       hooks?: HookBindings;
@@ -157,6 +159,9 @@ export interface RunDetail {
     state: string;
     result?: {
       safeMessage?: string;
+      batchId?: string;
+      sourceRepoId?: string;
+      targetRepoId?: string;
       snapshotId?: string;
       complete?: boolean;
       filesNew?: number;

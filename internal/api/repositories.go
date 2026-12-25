@@ -467,16 +467,24 @@ func (s *Server) handleDetachRepository(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Check all three kinds of claims atomically with the soft detach.
+	// Never strand an automatic delivery. A capture that was already running
+	// when paused or superseded can still enqueue against its pinned revision.
 	now := store.NowMillis()
 	var detachedID string
 	err = s.db.SQL.QueryRowContext(r.Context(), `UPDATE repositories SET detached_at=? WHERE id=?
 		AND NOT EXISTS (SELECT 1 FROM repo_holds WHERE repo_id=repositories.id)
 		AND NOT EXISTS (SELECT 1 FROM active_restore_repos WHERE repo_id=repositories.id)
 		AND NOT EXISTS (SELECT 1 FROM maintenance_holds WHERE repo_id=repositories.id)
+		AND NOT EXISTS (SELECT 1 FROM flow_steps t JOIN flows f ON f.id=t.flow_id
+			WHERE t.op='replicate' AND repositories.id IN (t.source_id,t.target_id) AND (
+				(f.enabled=1 AND f.active_rev=t.rev) OR
+				EXISTS(SELECT 1 FROM flow_runs r WHERE r.flow_id=t.flow_id AND r.rev=t.rev
+					AND r.state='running' AND r.trigger_key GLOB 'schedule:*') OR
+				EXISTS(SELECT 1 FROM deliveries d WHERE d.flow_id=t.flow_id AND d.rev=t.rev AND d.step_id=t.step_id
+					AND d.source_replica_id IS NOT NULL AND d.state<>'verified')))
 		RETURNING id`, now, repoID).Scan(&detachedID)
 	if errors.Is(err, sql.ErrNoRows) {
-		writeErr(w, r, http.StatusConflict, "REPO_BUSY", "这个仓库还有任务正在运行，暂时不能移除", "", "", true)
+		writeErr(w, r, http.StatusConflict, "REPO_BUSY", "仓库仍在使用，请等待任务结束。如有关联的自动复制，请先暂停定时并补传未完成的批次", "", "", true)
 		return
 	}
 	if err != nil {

@@ -743,5 +743,169 @@ func testRepositoryRoundTrip(t *testing.T, cloud bool) {
 		if j := waitJob(jobID); j.State != "succeeded" {
 			t.Fatalf("restart capture: %s", j.ErrorJSON)
 		}
+		state(false, 3, 200)
+	})
+
+	t.Run("AutomaticCopyBranches", func(t *testing.T) {
+		newRepo := func(name string) store.Repository {
+			t.Helper()
+			resp := doReq("POST", "/api/v1/repositories", map[string]string{
+				"name": name, "locator": filepath.Join(repoRoot, name), "password": "fixture-" + name,
+			}, nil)
+			var repo store.Repository
+			if resp.Code != 201 || json.Unmarshal(resp.Body.Bytes(), &repo) != nil || repo.ID == "" {
+				t.Fatalf("create target: %s", resp.Body)
+			}
+			return repo
+		}
+		first, second := newRepo("first"), newRepo("second")
+		branch := func(id, target string) map[string]any {
+			return map[string]any{"id": id, "runnerId": node1.ID, "op": "replicate", "sourceId": managedRepo.ID,
+				"targetId": target, "requires": []string{"take"}, "config": map[string]string{"obligation": "every"},
+				"schedule": map[string]string{"trigger": "on_success", "select": "all"}}
+		}
+		a, b := branch("a", first.ID), branch("b", second.ID)
+		spec := map[string]any{"name": "two branches", "steps": []map[string]any{a, b, {
+			"op": "capture", "id": "take", "runnerId": node1.ID, "targetId": managedRepo.ID,
+			"config": map[string]any{"paths": []string{srcDir}}, "schedule": map[string]any{"trigger": "interval", "seconds": 3600},
+		}}}
+		publish := func(want int) string {
+			t.Helper()
+			r := doReq("POST", "/api/v1/flows", spec, nil)
+			var out struct{ Flow store.Flow }
+			if r.Code != 201 || json.Unmarshal(r.Body.Bytes(), &out) != nil {
+				t.Fatalf("publish: %d %s", r.Code, r.Body)
+			}
+			r = doReq("PATCH", "/api/v1/flows/"+out.Flow.ID+"/state", map[string]bool{"enabled": true}, nil)
+			if r.Code != want {
+				t.Fatalf("enable: %d %s", r.Code, r.Body)
+			}
+			return out.Flow.ID
+		}
+		b["requires"] = []string{"a"}
+		publish(422)
+		b["requires"] = []string{"take"}
+		b["targetId"] = first.ID
+		publish(422)
+		b["targetId"] = second.ID
+		b["config"] = map[string]string{"mode": "archive"}
+		publish(422)
+		delete(b, "config")
+		id := publish(200)
+		count := func(query string, want int) {
+			t.Helper()
+			var n int
+			if err := db.SQL.QueryRow(query, id).Scan(&n); err != nil || n != want {
+				t.Fatalf("%s: got %d want %d: %v", query, n, want, err)
+			}
+		}
+		count(`SELECT count(*) FROM step_schedules WHERE flow_id=? AND next_at IS NOT NULL AND step_id<>'take'`, 0)
+		// Only this schedule is due. Do not allow a caller to forge the clock prefix.
+		if r := doReq("POST", "/api/v1/flows/"+id+"/runs", map[string]string{"triggerKey": "schedule:1:10"}, nil); r.Code == 202 {
+			t.Fatal("accepted forged schedule")
+		}
+		execSQL(t, `UPDATE step_schedules SET next_at=? WHERE flow_id=? AND step_id='take'`, store.NowMillis()-10, id)
+		if err := runner.DispatchDueCaptures(ctx, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		var job string
+		if err := db.SQL.QueryRow(`SELECT j.id FROM jobs j JOIN flow_runs f ON f.id=j.ref_id WHERE f.flow_id=?`, id).Scan(&job); err != nil {
+			t.Fatal(err)
+		}
+		if j := waitJob(job); j.State != "succeeded" {
+			t.Fatalf("capture: %s", j.ErrorJSON)
+		}
+		count(`SELECT count(*) FROM deliveries WHERE flow_id=? AND required=1 AND state='pending' AND source_replica_id IS NOT NULL`, 2)
+		var batch, input string
+		if err := db.SQL.QueryRow(`SELECT batch_id,source_replica_id FROM deliveries WHERE flow_id=? LIMIT 1`, id).Scan(&batch, &input); err != nil {
+			t.Fatal(err)
+		}
+		restarted := scheduler.NewRunner(db, v, resticEng, agentCfg)
+		scan := func() {
+			t.Helper()
+			errs := make(chan error, 2)
+			for range 2 {
+				go func() { errs <- restarted.DispatchDueCopies(ctx) }()
+			}
+			for range 2 {
+				if err := <-errs; err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		wait := func(step, state string) {
+			t.Helper()
+			deadline := time.Now().Add(30 * time.Second)
+			for {
+				var got string
+				if err := db.SQL.QueryRow(`SELECT state FROM deliveries WHERE flow_id=? AND step_id=?`, id, step).Scan(&got); err != nil {
+					t.Fatal(err)
+				}
+				if got == state {
+					return
+				}
+				if got != "transferring" || time.Now().After(deadline) {
+					t.Fatalf("%s: got %s want %s", step, got, state)
+				}
+				time.Sleep(30 * time.Millisecond)
+			}
+		}
+		path := "/api/v1/flows/" + id + "/state"
+		if doReq("PATCH", path, map[string]bool{"enabled": false}, nil).Code != 200 {
+			t.Fatal("pause")
+		}
+		scan()
+		count(`SELECT count(*) FROM flow_runs WHERE flow_id=?`, 1)
+		for _, repo := range []string{managedRepo.ID, second.ID} {
+			if r := doReq("POST", "/api/v1/repositories/"+repo+"/detach", nil, nil); r.Code != 409 {
+				t.Fatalf("detach during pending copy: %d %s", r.Code, r.Body)
+			}
+		}
+		if doReq("PATCH", path, map[string]bool{"enabled": true}, nil).Code != 200 {
+			t.Fatal("resume")
+		}
+		execSQL(t, `INSERT INTO maintenance_holds VALUES(?,'busy',1)`, second.ID)
+		execSQL(t, `UPDATE repositories SET can_write=0 WHERE id=?`, first.ID)
+		scan()
+		count(`SELECT count(*) FROM flow_runs WHERE flow_id=?`, 1)
+		execSQL(t, `UPDATE repositories SET can_write=1 WHERE id=?`, first.ID)
+		scan()
+		wait("a", "verified")
+		wait("b", "pending")
+		execSQL(t, `DELETE FROM maintenance_holds WHERE holder_id='busy'`)
+		// A lost mount must not initialize a replacement destination.
+		if err := os.Rename(second.Locator, second.Locator+".away"); err != nil {
+			t.Fatal(err)
+		}
+		scan()
+		wait("b", "failed")
+		if _, err := os.Stat(second.Locator); !os.IsNotExist(err) {
+			t.Fatalf("missing target recreated: %v", err)
+		}
+		if err := os.Rename(second.Locator+".away", second.Locator); err != nil {
+			t.Fatal(err)
+		}
+		scan()
+		count(`SELECT count(*) FROM flow_runs WHERE flow_id=? AND trigger_key LIKE 'on_success:%'`, 2)
+		request := map[string]any{"flowId": id, "flowRev": 1, "stepId": "b", "batchId": batch, "sourceRepoId": managedRepo.ID, "targetRepoId": second.ID, "mode": "online"}
+		var details struct{ Steps []store.FlowStep }
+		resp := doReq("GET", "/api/v1/flows/"+id, nil, nil)
+		if resp.Code != 200 || json.Unmarshal(resp.Body.Bytes(), &details) != nil || len(details.Steps) != 3 || details.Steps[1].StepID != "b" || details.Steps[1].FailedCopies != 1 {
+			t.Fatalf("failed delivery count: %s", resp.Body)
+		}
+		request["mode"] = "archive"
+		if r := doReq("POST", "/api/v1/replications", request, nil); r.Code != 409 {
+			t.Fatalf("changed mode: %d %s", r.Code, r.Body)
+		}
+		request["mode"] = "online"
+		if r := doReq("POST", "/api/v1/replications", request, nil); r.Code != 200 {
+			t.Fatalf("retry: %d %s", r.Code, r.Body)
+		}
+		count(`SELECT count(*) FROM batches WHERE flow_id=?`, 1)
+		count(`SELECT count(*) FROM deliveries WHERE flow_id=? AND state='verified' AND output_id IS NOT NULL`, 2)
+		var n int
+		if err := db.SQL.QueryRow(`SELECT count(*) FROM step_inputs WHERE batch_id=? AND replica_id=?`, batch, input).Scan(&n); err != nil || n != 3 {
+			t.Fatalf("pinned inputs: %d %v", n, err)
+		}
 	})
 }

@@ -76,7 +76,7 @@ function defaultStep(idx: number, nodes: NodeItem[], repos: RepoItem[]): StepDra
     sqliteText: '',
     consistency: 'online',
     obligation: 'every',
-    trigger: idx === 0 ? 'interval' : 'cron',
+    trigger: idx === 0 ? 'interval' : 'on_success',
     seconds: 21600,
     expr: '0 1 * * *',
     selectionWindow: 'previous_day',
@@ -135,7 +135,7 @@ export default function FlowDualEditor(props: Props) {
       <div className="space-between section-head">
         <div>
           <h2>备份任务</h2>
-          <p className="page-subtitle">目前只有「本机、单步、在线备份」支持自动定时；暂停不会中断正在运行的任务。</p>
+          <p className="page-subtitle">本机在线备份可开启定时，成功后可自动复制到其他硬盘仓库。「立即备份」仅采集，不触发复制。</p>
         </div>
         <button className="btn" disabled={!ready} onClick={onNew}>新建备份</button>
       </div>
@@ -143,11 +143,16 @@ export default function FlowDualEditor(props: Props) {
         <div className="empty-state">还没有备份任务。新建一个后，可以先手动跑一次看看效果，再打开自动备份。</div>
       )}
       {flows.map(f => {
-        const step = f.steps[0];
+        const step = f.steps.find(s => s.op === 'capture');
+        const copies = f.steps.filter(s => s.op === 'replicate');
         const manual = step?.schedule.trigger === 'manual';
         const target = repos.find(r => r.id === step?.targetId);
         const local = nodes.some(n => n.id === step?.runnerId && n.isLocal);
-        const schedulable = local && f.steps.length === 1 && step.op === 'capture' && !manual && !!f.defaults?.timezone
+        const schedulable = step && local && !manual && !!f.defaults?.timezone
+          && f.steps.length === copies.length + 1 && copies.every(c => c.runnerId === step.runnerId
+            && c.sourceId === step.targetId && c.requires?.length === 1 && c.requires[0] === step.id
+            && c.schedule.trigger === 'on_success' && (!c.schedule.select || c.schedule.select === 'all')
+            && (!c.config?.obligation || c.config.obligation === 'every'))
           && step.schedule.trigger !== 'on_success' && step.config?.consistency !== 'maintenance'
           && (!f.defaults?.missed || f.defaults.missed === 'merge');
         return (
@@ -162,6 +167,11 @@ export default function FlowDualEditor(props: Props) {
                 {step && !manual && ` · ${scheduleLabel(step)} · ${f.defaults?.timezone || '未设置时区'}`}
               </div>
               {step?.config?.hooks && <div className="muted-line">已绑定 {Object.keys(step.config.hooks).length} 个自定义脚本</div>}
+              {copies.map(c => <div className="muted-line" key={c.id}>
+                复制到 {repos.find(r => r.id === c.targetId)?.name || c.targetId} · {scheduleLabel(c)}
+                {!!c.pendingCopies && <span className="badge warn">待传 {c.pendingCopies} 批</span>}
+                {!!c.failedCopies && <span className="badge warn">失败 {c.failedCopies} 批，请查看运行记录</span>}
+              </div>)}
               {f.enabled && !!step?.nextAt && (
                 <div className="muted-line" title="按当前浏览器时区显示">下次备份：{fmtTime(step.nextAt)}</div>
               )}
@@ -292,7 +302,7 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
           anchor: st.anchor,
           seconds: st.trigger === 'interval' || st.trigger === 'calendar' ? st.seconds : undefined,
           expr: st.trigger === 'cron' ? st.expr : undefined,
-          selectionWindow: st.selectionWindow || undefined,
+          selectionWindow: st.trigger === 'on_success' ? undefined : st.selectionWindow || undefined,
           select: st.select || undefined,
         },
       };
@@ -305,9 +315,11 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
     const ns = defaultStep(steps.length, nodes, repos);
     let index = steps.length + 1;
     while (steps.some(s => s.id === ns.id)) ns.id = `step_${++index}`;
-    ns.sourceId = selectedStep?.targetId || ns.sourceId;
-    ns.targetId = repos.find(r => r.canWrite && !r.locator?.startsWith('rclone:') && r.id !== ns.sourceId)?.id || '';
-    ns.requires = selectedStep ? [selectedStep.id] : [];
+    const parent = steps.find(s => s.op === 'capture') || selectedStep;
+    ns.runnerId = parent?.runnerId || ns.runnerId;
+    ns.sourceId = parent?.targetId || ns.sourceId;
+    ns.targetId = repos.find(r => r.canWrite && !r.locator?.startsWith('rclone:') && !steps.some(s => s.targetId === r.id))?.id || '';
+    ns.requires = parent ? [parent.id] : [];
     markChanged();
     setLayoutDirty(true);
     setSteps((prev) => [...prev, ns]);
@@ -662,7 +674,7 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
           <option value="skip">直接跳过</option>
         </select>
       </details>
-      <p className="hint">点「保存并发布」时会自动检查配置，发布后自动备份默认是暂停状态。目前仅「本机、单步、在线备份」支持自动定时，且错过定时需选「合为一次补备份」。</p>
+      <p className="hint">点「保存并发布」时会自动检查配置，发布后自动备份默认是暂停状态。本机在线备份请选择「合为一次补备份」。自动复制仅支持直接依赖采集的硬盘仓库，选「上一步完成后」、全部版本和每批必达。重新发布后旧版待传批次需手动补传。</p>
       <div className="row">
         <button className="btn" disabled={!!issue} onClick={handlePublish}>{working === 'publish' ? '发布中…' : '保存并发布'}</button>
         <button className="btn secondary" disabled={!!issue} onClick={handlePreview}>{working === 'preview' ? '计算中…' : '预览时间表'}</button>

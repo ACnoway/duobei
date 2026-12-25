@@ -17,6 +17,8 @@ function group(state: string) {
 }
 
 function trigger(key: string) {
+  if (key.startsWith('on_success:')) return '自动复制';
+  if (key.startsWith('repl:')) return '手动复制';
   if (key.startsWith('schedule:')) return '自动定时';
   return key.startsWith('manual:') ? '手动启动' : '其他触发';
 }
@@ -187,6 +189,7 @@ function Logs({ detail, paused }: { detail: RunDetail; paused: boolean }) {
       return <div key={a.id} className="run-attempt">
         <div className="row"><span>步骤 {step || a.stepRunId} · 第 {a.attemptNo} 次尝试</span><StateBadge state={a.state} /></div>
         {result?.safeMessage && <div>{result.safeMessage}</div>}
+        {result?.batchId && <div className="muted-line">批次 <code>{result.batchId}</code> · {result.sourceRepoId} → {result.targetRepoId}</div>}
         {result?.snapshotId && <>
           <div>{result.complete ? '完整快照' : '不完整快照'} <code>{result.snapshotId}</code></div>
           <div className="muted">新增 {result.filesNew ?? 0} 个文件 · 修改 {result.filesChanged ?? 0} 个文件 · 新增数据 {fmtBytes(result.dataAddedBytes ?? 0)}</div>

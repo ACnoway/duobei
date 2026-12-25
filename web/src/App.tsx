@@ -749,16 +749,17 @@ export default function App() {
                 </div>
                 {flows.slice(0, 4).map(f => {
                   const last = runs.find(r => r.flowId === f.id);
+                  const capture = f.steps.find(s => s.op === 'capture');
                   return (
                     <div key={f.id} className="list-entry space-between">
                       <div>
                         <strong>{f.name}</strong>
-                        <div className="muted-line">{!f.enabled ? '未开启定时' : f.steps[0]?.dispatchError || `下次备份：${fmtTime(f.steps[0]?.nextAt)}`}</div>
+                        <div className="muted-line">{!f.enabled ? '未开启定时' : capture?.dispatchError || `下次备份：${fmtTime(capture?.nextAt)}`}</div>
                       </div>
                       <div className="row">
                         {last && (
                           <button className="text-btn" onClick={() => openRunDetail(last.id)}>
-                            上次 {fmtTime(last.startedAt)} <StateBadge state={last.state} />
+                            上次{last.triggerKey.startsWith('on_success:') || last.triggerKey.startsWith('repl:') ? '复制' : '备份'} {fmtTime(last.startedAt)} <StateBadge state={last.state} />
                           </button>
                         )}
                         <button className="btn" disabled={blocked || !!busy} onClick={() => handleTriggerRun(f.id)}>

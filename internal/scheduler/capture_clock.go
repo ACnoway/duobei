@@ -48,9 +48,9 @@ func (r *Runner) validateCapturePaths(ctx context.Context, cfg flow.CaptureConfi
 	return nil
 }
 
-// A capture reads live state, not historical inputs. Merge any overdue ticks
-// into one run, keeping the original interval/calendar phase after downtime.
-func nextCapture(ruleJSON, defaultsJSON string, after time.Time, anchor int64) (int64, error) {
+// Advance strictly after the requested instant while preserving the interval
+// or calendar phase. Captures skip to now; copy branches advance by window.
+func nextScheduleTime(ruleJSON, defaultsJSON string, after time.Time, anchor int64) (int64, error) {
 	var rule flow.ScheduleSpec
 	var defaults flow.Defaults
 	if json.Unmarshal([]byte(ruleJSON), &rule) != nil || json.Unmarshal([]byte(defaultsJSON), &defaults) != nil ||
@@ -68,12 +68,12 @@ func nextCapture(ruleJSON, defaultsJSON string, after time.Time, anchor int64) (
 }
 
 // SetCaptureEnabled arms the active version only. Repeating an enable request
-// must not postpone an existing deadline. A flow pause discards the deadline.
+// must not postpone an existing deadline. A pause discards only the capture deadline.
 func (r *Runner) SetCaptureEnabled(ctx context.Context, owner, id string, rev int, enabled bool, now time.Time) error {
 	var first any
-	var capture string
+	var capture, defaults string
 	if enabled {
-		var rule, defaults, config, repo string
+		var rule, config, repo string
 		err := r.db.SQL.QueryRowContext(ctx, `SELECT t.step_id,s.rule_json,v.defaults_json,t.config_json,r.locator
 			FROM flow_steps t JOIN step_schedules s USING(flow_id,rev,step_id)
 			JOIN flow_versions v USING(flow_id,rev)
@@ -99,14 +99,14 @@ func (r *Runner) SetCaptureEnabled(ctx context.Context, owner, id string, rev in
 		if err := r.validateCapturePaths(ctx, cfg, repo); err != nil {
 			return errors.New("备份目录、SQLite 文件或仓库不在允许范围内，或者和系统目录重叠")
 		}
-		first, err = nextCapture(rule, defaults, now, now.UnixMilli())
+		first, err = nextScheduleTime(rule, defaults, now, now.UnixMilli())
 		if err != nil {
 			return err
 		}
 	}
 	return r.db.WithTx(ctx, func(tx *sql.Tx) error {
 		if enabled {
-			if err := r.checkCopyPlan(ctx, tx, id, rev, capture); err != nil {
+			if err := r.armCopyPlan(ctx, tx, id, rev, capture, defaults, now); err != nil {
 				return err
 			}
 		}
@@ -118,7 +118,7 @@ func (r *Runner) SetCaptureEnabled(ctx context.Context, owner, id string, rev in
 			return store.ErrConflict
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE step_schedules SET next_at=?,dispatch_error=NULL
-			WHERE flow_id=? AND rev=? AND (NOT ? OR (step_id=? AND next_at IS NULL))`, first, id, rev, enabled, capture)
+			WHERE flow_id=? AND rev=? AND armed_at IS NULL AND (NOT ? OR (step_id=? AND next_at IS NULL))`, first, id, rev, enabled, capture)
 		return err
 	})
 }
@@ -153,6 +153,7 @@ func (r *Runner) DispatchDueCaptures(ctx context.Context, now time.Time) error {
 	rows, err := r.db.SQL.QueryContext(ctx, `SELECT f.id,f.owner_id,s.rev,s.step_id,s.rule_json,v.defaults_json,s.next_at
 		FROM step_schedules s JOIN flows f ON f.id=s.flow_id AND f.active_rev=s.rev
 		JOIN flow_versions v ON v.flow_id=s.flow_id AND v.rev=s.rev
+		JOIN flow_steps t ON t.flow_id=s.flow_id AND t.rev=s.rev AND t.step_id=s.step_id AND t.op='capture'
 		WHERE f.enabled=1 AND s.next_at<=? AND (SELECT paused FROM system_state WHERE id=1)=0
 		ORDER BY s.next_at,f.id`, now.UnixMilli())
 	if err != nil {
@@ -174,7 +175,7 @@ func (r *Runner) DispatchDueCaptures(ctx context.Context, now time.Time) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		d.next, err = nextCapture(d.rule, d.defaults, now, d.at)
+		d.next, err = nextScheduleTime(d.rule, d.defaults, now, d.at)
 		if err == nil {
 			key := fmt.Sprintf("schedule:%d:%d", d.rev, d.at)
 			_, err = r.triggerCapture(ctx, d.owner, d.id, key, key, &d)
@@ -206,11 +207,17 @@ func (r *Runner) RunCaptureClock(ctx context.Context) {
 	defer ticker.Stop()
 	defer r.scheduled.Wait()
 	for ctx.Err() == nil {
+		now := time.Now()
+		if err := r.EvaluateDueCopyWindows(ctx, now); err != nil && ctx.Err() == nil {
+			log.Printf("[duobei] copy window scan failed: %v", err)
+		}
+		// A live capture cannot be reconstructed later. Give it the first
+		// chance to claim the write lock before draining a copy backlog.
+		if err := r.DispatchDueCaptures(ctx, now); err != nil && ctx.Err() == nil {
+			log.Printf("[duobei] capture clock scan failed: %v", err)
+		}
 		if err := r.DispatchDueCopies(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("[duobei] copy clock scan failed: %v", err)
-		}
-		if err := r.DispatchDueCaptures(ctx, time.Now()); err != nil && ctx.Err() == nil {
-			log.Printf("[duobei] capture clock scan failed: %v", err)
 		}
 		select {
 		case <-ctx.Done():

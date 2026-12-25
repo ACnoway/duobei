@@ -45,4 +45,27 @@ func TestCaptureClockMigrationDisarmsLegacyFlows(t *testing.T) {
 	if err != nil || !safe {
 		t.Fatalf("unsafe migration: %v", err)
 	}
+
+	// After review on v8/v9, neither an active capture nor an immediate
+	// branch may be rearmed, postponed or disabled by the copy-clock upgrade.
+	if _, err := conn.Exec(`UPDATE flows SET enabled=1;
+		UPDATE step_schedules SET next_at=2000;
+		INSERT INTO flow_steps VALUES('f',1,'copy','replicate','n',NULL,NULL,'{}');
+		INSERT INTO step_schedules(flow_id,rev,step_id,rule_json) VALUES('f',1,'copy','{"trigger":"on_success"}');`); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range ms {
+		if m.Version == 9 || m.Version == 10 {
+			if _, err := conn.Exec(m.SQL); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	err = conn.QueryRow(`SELECT enabled=1 AND a.armed_at IS NULL AND a.next_at=2000 AND a.cursor_at=900
+		AND b.armed_at IS NULL AND b.next_at IS NULL AND b.cursor_at IS NULL
+		FROM flows f JOIN step_schedules a ON a.flow_id=f.id JOIN step_schedules b ON b.flow_id=f.id
+		WHERE a.step_id='s' AND b.step_id='copy'`).Scan(&safe)
+	if err != nil || !safe {
+		t.Fatalf("existing schedules changed on v10 upgrade: %v", err)
+	}
 }

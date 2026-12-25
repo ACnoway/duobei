@@ -122,3 +122,34 @@ func TestSevenDay28Vs1AndCrossMonthCatchup(t *testing.T) {
 		t.Fatalf("expected 5 DST previews, got %d err=%v", len(dstList), err)
 	}
 }
+
+func TestCopyWindowPreviewBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		date  string
+		hours int
+	}{{"2026-03-08T00:00:00-05:00", 23}, {"2026-11-01T00:00:00-04:00", 25}} {
+		start, err := time.Parse(time.RFC3339, tc.date)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rule := flow.ScheduleSpec{Trigger: "cron", Expr: "0 2 * * *", SelectionWindow: "closed_days"}
+		points, err := flow.NextTriggers(rule, "America/New_York", start.Add(12*time.Hour), 2)
+		if err != nil || len(points) != 2 || points[0].StartMs != start.UnixMilli() || points[0].EndMs != start.Add(time.Duration(tc.hours)*time.Hour).UnixMilli() || points[1].StartMs != points[0].EndMs {
+			t.Fatalf("%s: incorrect closed days: %+v: %v", tc.date, points, err)
+		}
+	}
+	after := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	for _, rule := range []flow.ScheduleSpec{
+		{Trigger: "interval", Seconds: 60, Anchor: "2026-12-01T00:00:01.123456Z", SelectionWindow: "since_previous"},
+		{Trigger: "cron", Expr: "0 0 29 2 *", SelectionWindow: "since_previous"},
+	} {
+		list, err := flow.NextTriggers(rule, "UTC", after, 2)
+		if err != nil || len(list) != 2 || list[0].StartMs != after.UnixMilli() || list[0].EndMs != list[1].StartMs {
+			t.Fatalf("preview: %+v %v", list, err)
+		}
+		restart, err := flow.NextTriggers(rule, "UTC", time.UnixMilli(list[0].FireAtMs), 1)
+		if err != nil || len(restart) != 1 || restart[0] != list[1] {
+			t.Fatalf("resume: %+v vs %+v: %v", restart, list[1], err)
+		}
+	}
+}

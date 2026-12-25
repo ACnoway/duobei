@@ -502,10 +502,12 @@ func (r *Runner) performCapture(ctx context.Context, flowID, runID, attemptID, r
 // CommitCaptureResult atomically records attempt outcome, batch/replica, and releases holds.
 // Deduplicated by (attempt_id, local_seq) so duplicate receipts never create duplicate replicas.
 func (r *Runner) CommitCaptureResult(ctx context.Context, jobID, flowID, runID, stepRunID, attemptID, repoID string, localSeq int, res *engine.BackupResult) error {
-	now := store.NowMillis()
 	resJSON, _ := json.Marshal(res)
 
 	return r.db.WithTx(ctx, func(tx *sql.Tx) error {
+		// Stamp the batch after acquiring the single writer, so a concurrent
+		// window close cannot overtake a result waiting on the connection.
+		now := store.NowMillis()
 		// Deduplicate receipt via unique (attempt_id, local_seq) in events table.
 		var dup int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM events WHERE attempt_id=? AND local_seq=?`, attemptID, localSeq).Scan(&dup); err != nil {

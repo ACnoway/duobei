@@ -481,7 +481,7 @@ func (s *Server) handleDetachRepository(w http.ResponseWriter, r *http.Request) 
 				EXISTS(SELECT 1 FROM flow_runs r WHERE r.flow_id=t.flow_id AND r.rev=t.rev
 					AND r.state='running' AND r.trigger_key GLOB 'schedule:*') OR
 				EXISTS(SELECT 1 FROM deliveries d WHERE d.flow_id=t.flow_id AND d.rev=t.rev AND d.step_id=t.step_id
-					AND d.source_replica_id IS NOT NULL AND d.state<>'verified')))
+					AND d.source_replica_id IS NOT NULL AND d.required=1 AND d.state<>'verified')))
 		RETURNING id`, now, repoID).Scan(&detachedID)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeErr(w, r, http.StatusConflict, "REPO_BUSY", "仓库仍在使用，请等待任务结束。如有关联的自动复制，请先暂停定时并补传未完成的批次", "", "", true)

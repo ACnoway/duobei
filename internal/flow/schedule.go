@@ -48,18 +48,30 @@ func NextTriggers(rule ScheduleSpec, tzName string, after time.Time, count int) 
 	if err != nil {
 		return nil, err
 	}
+	var list []TriggerPreview
 	switch rule.Trigger {
 	case "", "manual", "on_success":
 		return []TriggerPreview{}, nil
 	case "interval":
-		return nextIntervalTriggers(rule, loc, after, count)
+		list, err = nextIntervalTriggers(rule, loc, after, count)
 	case "calendar":
-		return nextCalendarTriggers(rule, loc, after, count)
+		list, err = nextCalendarTriggers(rule, loc, after, count)
 	case "cron":
-		return nextCronTriggers(rule, loc, after, count)
+		list, err = nextCronTriggers(rule, loc, after, count)
 	default:
 		return nil, fmt.Errorf("unsupported trigger %q", rule.Trigger)
 	}
+	// Both preview and execution start at activation (or the last durable
+	// tick), never at an inferred previous cron tick or a rolling 24h offset.
+	if rule.SelectionWindow == "since_previous" || rule.SelectionWindow == "closed_days" {
+		previous := after.In(loc)
+		for i, point := range list {
+			fire := time.UnixMilli(point.FireAtMs).In(loc)
+			list[i] = buildPreview(rule, loc, fire, previous)
+			previous = fire
+		}
+	}
+	return list, err
 }
 
 // ExpandDueWindows returns all trigger points strictly after `cursor` and <= `cutoff`.
@@ -214,7 +226,9 @@ func nextIntervalTriggers(rule ScheduleSpec, loc *time.Location, after time.Time
 		if err != nil {
 			return nil, fmt.Errorf("invalid anchor RFC3339: %w", err)
 		}
-		anchor = parsed
+		// Schedule cursors use UTC milliseconds. A fractional remainder
+		// would otherwise generate the same tick again on resume.
+		anchor = parsed.Truncate(time.Millisecond)
 	}
 	var cur time.Time
 	if anchor.After(after) {
@@ -292,6 +306,10 @@ func buildPreview(rule ScheduleSpec, loc *time.Location, fire, prevFire time.Tim
 	todayMidnight := time.Date(y, mo, d, 0, 0, 0, 0, loc)
 
 	switch rule.SelectionWindow {
+	case "closed_days":
+		py, pm, pd := prevFire.Date()
+		winStart = time.Date(py, pm, pd, 0, 0, 0, 0, loc)
+		winEnd = todayMidnight
 	case "previous_day":
 		winStart = todayMidnight.AddDate(0, 0, -1)
 		winEnd = todayMidnight
@@ -400,15 +418,22 @@ func nextCronTriggers(rule ScheduleSpec, loc *time.Location, after time.Time, co
 	}
 	// Start scanning from next minute boundary
 	cur := after.In(loc).Truncate(time.Minute).Add(time.Minute)
-	limit := cur.AddDate(2, 0, 0)
+	// Even a leap day constrained to a weekday can recur decades later.
+	// Skip whole nonmatching local days, stopping at offset transitions.
+	limit := cur.AddDate(41, 0, 0)
 	out := make([]TriggerPreview, 0, count)
 
 	var prevFire time.Time
 	for cur.Before(limit) && len(out) < count {
-		if !cm.month[int(cur.Month())] || !cm.dom[cur.Day()] || !cm.dow[int(cur.Weekday())] || !cm.hour[cur.Hour()] {
+		dateMatches := cm.month[int(cur.Month())] && cm.dom[cur.Day()] && cm.dow[int(cur.Weekday())]
+		if !dateMatches || !cm.hour[cur.Hour()] {
 			// Truncate(time.Hour) rounds in UTC and skips :00 in fractional zones.
-			next := cur.Add(time.Duration(60-cur.Minute()) * time.Minute)
-			if _, end := cur.ZoneBounds(); !end.IsZero() && end.Before(next) {
+			minutes := 60 - cur.Minute()
+			if !dateMatches {
+				minutes += (23 - cur.Hour()) * 60
+			}
+			next := cur.Add(time.Duration(minutes) * time.Minute)
+			if _, end := cur.ZoneBounds(); end.After(cur) && end.Before(next) {
 				next = end
 			}
 			cur = next

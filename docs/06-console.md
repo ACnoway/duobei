@@ -23,7 +23,7 @@
 
 ## 本机定时采集接口
 
-- `GET /api/v1/flows` 的每项及详情中的 `flow` 包含 `defaults`。列表与详情的 `steps[]` 返回 `schedule`、可选 `nextAt`（UTC 毫秒）和 `dispatchError`。编辑器回填时区、补跑策略、锚点、表达式、周期及选版字段。直接复制步骤的 `pendingCopies` 和 `failedCopies` 为本版已固定输入的待传和失败数量（零时省略，不含运行中）。点「加一步」默认添加采集成功后复制的分支。「立即备份」仅采集；「运行记录」单列自动复制与手动补传，结果包含批次及两端仓库编号。
+- `GET /api/v1/flows` 的每项及详情中的 `flow` 包含 `defaults`。列表与详情的 `steps[]` 返回 `schedule`、可选 `nextAt`（UTC 毫秒）和 `dispatchError`。编辑器回填时区、补跑策略、锚点、表达式、周期及选版字段。复制步骤的 `nextAt` 表示下次选版时间，`waitingCopies`、`pendingCopies` 和 `failedCopies` 分别为本版已固定输入的候选、待传和失败数量（零时省略，不含运行中）。点「加一步」默认添加采集成功后复制的分支。「立即备份」仅采集；「运行记录」单列自动复制与手动补传，结果包含批次及两端仓库编号。
 - `PATCH /api/v1/flows/{id}/state` 提交 `{"enabled":true}` 或 `{"enabled":false}`，控制台携带当前版本 `If-Match: "v2"`（示例）。版本过期返回 412；超出[本机时钟范围](03-scheduler.md#local-clock)返回 422 `SCHEDULE_UNAVAILABLE`。v8 以前的版本缺少时区，需重新发布。
 - `schedule:<版本>:<原计划毫秒>` 和 `on_success:<步骤>:<批次>` 为系统保留的触发键，手动请求不能指定。`capture.changed` SSE 不携带业务内容，收到后重新查询流程和运行列表。`dispatchError` 表示还未派发；已派发的运行失败查对应作业与日志。
 

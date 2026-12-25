@@ -124,6 +124,7 @@ export interface FlowItem {
     };
     nextAt?: number;
     dispatchError?: string;
+    waitingCopies?: number;
     pendingCopies?: number;
     failedCopies?: number;
     config: {
@@ -132,6 +133,7 @@ export interface FlowItem {
       excludes?: string[];
       sqlite?: string[];
       consistency?: 'online' | 'maintenance';
+      mode?: string;
       obligation?: 'every' | 'selected' | 'extra';
     };
   }>;

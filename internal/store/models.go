@@ -98,6 +98,7 @@ type FlowStep struct {
 	Schedule      json.RawMessage `json:"schedule"`
 	NextAt        *int64          `json:"nextAt,omitempty"`
 	DispatchError string          `json:"dispatchError,omitempty"`
+	WaitingCopies int             `json:"waitingCopies,omitempty"`
 	PendingCopies int             `json:"pendingCopies,omitempty"`
 	FailedCopies  int             `json:"failedCopies,omitempty"`
 }

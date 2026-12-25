@@ -491,6 +491,8 @@ func (s *Server) loadFlowSteps(ctx context.Context, flowID string, rev int) ([]s
 		SELECT flow_id, rev, step_id, op, runner_id, source_id, target_id, config_json,
 		       COALESCE(rule_json,'{"trigger":"manual"}'), next_at, COALESCE(dispatch_error,''),
 		       (SELECT count(*) FROM deliveries d WHERE d.flow_id=t.flow_id AND d.rev=t.rev AND d.step_id=t.step_id
+		        AND d.source_replica_id IS NOT NULL AND d.state='waiting_window'),
+		       (SELECT count(*) FROM deliveries d WHERE d.flow_id=t.flow_id AND d.rev=t.rev AND d.step_id=t.step_id
 		        AND d.source_replica_id IS NOT NULL AND d.state='pending'),
 		       (SELECT count(*) FROM deliveries d WHERE d.flow_id=t.flow_id AND d.rev=t.rev AND d.step_id=t.step_id
 		        AND d.source_replica_id IS NOT NULL AND d.state='failed')
@@ -506,7 +508,7 @@ func (s *Server) loadFlowSteps(ctx context.Context, flowID string, rev int) ([]s
 		var st store.FlowStep
 		var src, tgt sql.NullString
 		var cfg, rule string
-		if err := rows.Scan(&st.FlowID, &st.Rev, &st.StepID, &st.Op, &st.RunnerID, &src, &tgt, &cfg, &rule, &st.NextAt, &st.DispatchError, &st.PendingCopies, &st.FailedCopies); err != nil {
+		if err := rows.Scan(&st.FlowID, &st.Rev, &st.StepID, &st.Op, &st.RunnerID, &src, &tgt, &cfg, &rule, &st.NextAt, &st.DispatchError, &st.WaitingCopies, &st.PendingCopies, &st.FailedCopies); err != nil {
 			return nil, err
 		}
 		st.Schedule = json.RawMessage(rule)

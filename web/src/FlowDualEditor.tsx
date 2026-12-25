@@ -26,7 +26,7 @@ export interface StepDraft {
   excludesText: string;
   sqliteText: string;
   consistency: 'online' | 'maintenance';
-  obligation: 'every' | 'selected' | 'extra';
+  obligation?: 'every' | 'selected' | 'extra';
   trigger: 'manual' | 'on_success' | 'interval' | 'calendar' | 'cron';
   seconds: number;
   expr: string;
@@ -79,7 +79,7 @@ function defaultStep(idx: number, nodes: NodeItem[], repos: RepoItem[]): StepDra
     trigger: idx === 0 ? 'interval' : 'on_success',
     seconds: 21600,
     expr: '0 1 * * *',
-    selectionWindow: 'previous_day',
+    selectionWindow: idx === 0 ? 'previous_day' : '',
     select: 'all',
   };
 }
@@ -99,6 +99,70 @@ function scheduleLabelFromValues(trigger: StepDraft['trigger'], seconds?: number
 
 function scheduleLabel(step: FlowItem['steps'][number]) {
   return scheduleLabelFromValues(step.schedule.trigger, step.schedule.seconds, step.schedule.expr);
+}
+
+type FlowStep = FlowItem['steps'][number];
+
+const immediateCopy = { select: 'all', obligation: 'every', selectionWindow: '', label: '全部版本' } as const;
+const timedCopies = [
+  { select: 'all', obligation: 'every', selectionWindow: 'since_previous', label: '时段内全部版本' },
+  { select: 'latest_in_window', obligation: 'selected', selectionWindow: 'since_previous', label: '每个时段最后一份' },
+  { select: 'last_per_day', obligation: 'selected', selectionWindow: 'closed_days', label: '每天最后一份（已结束的自然日）' },
+] as const;
+
+function isTimed(trigger: StepDraft['trigger']) {
+  return trigger === 'interval' || trigger === 'calendar' || trigger === 'cron';
+}
+
+// Reading a prototype must not migrate it. Only on_success historically allowed implicit defaults.
+function copyPolicy(schedule: FlowStep['schedule'], obligation?: string) {
+  if (schedule.trigger === 'on_success' && !schedule.selectionWindow && (!schedule.select || schedule.select === 'all')
+    && (!obligation || obligation === 'every')) return immediateCopy;
+  if (isTimed(schedule.trigger)) return timedCopies.find(p => p.select === schedule.select
+    && p.obligation === obligation && p.selectionWindow === schedule.selectionWindow);
+}
+
+function policyFields({ select, obligation, selectionWindow }: typeof immediateCopy | typeof timedCopies[number]) {
+  return { select, obligation, selectionWindow };
+}
+
+function triggerChange(step: StepDraft, trigger: StepDraft['trigger']): Partial<StepDraft> {
+  const patch: Partial<StepDraft> = { trigger };
+  if (trigger === 'calendar') patch.seconds = Math.max(1, Math.floor(step.seconds / 86400)) * 86400;
+  if (step.op !== 'replicate' || trigger === 'manual') return patch;
+
+  if (trigger === 'on_success') return { ...patch, ...policyFields(immediateCopy) };
+  // Only switch a known immediate preset to timed defaults. Keep custom windows intact.
+  if (!isTimed(step.trigger) && copyPolicy({ ...step, trigger: 'on_success' }, step.obligation)) {
+    return { ...patch, ...policyFields(timedCopies[0]) };
+  }
+  return patch;
+}
+
+function automaticIssue(flow: Pick<FlowItem, 'steps' | 'defaults'>, nodes: NodeItem[], repos: RepoItem[]) {
+  const capture = flow.steps.find(s => s.op === 'capture');
+  const copies = flow.steps.filter(s => s.op === 'replicate');
+  if (!capture || flow.steps.length !== copies.length + 1 || capture.requires?.length || capture.sourceId
+    || !isTimed(capture.schedule.trigger) || capture.config?.consistency === 'maintenance'
+    || !nodes.some(n => n.id === capture.runnerId && n.isLocal && !n.revokedAt)) return '需有且仅有一个本机在线定时备份，其余步骤为直接复制。';
+  if (!flow.defaults?.timezone?.trim() || (flow.defaults.missed && flow.defaults.missed !== 'merge')) return '请填写时区，并将错过定时的处理方式设为「合为一次补备份」。';
+  if (!copies.length) return '';
+  const targets = new Set<string>();
+  for (const step of flow.steps) {
+    const repo = repos.find(r => r.id === step.targetId);
+    if (!repo?.canWrite || repo.locator?.startsWith('rclone:')) return '备份和复制都需选择可写的硬盘仓库。';
+    const key = repo.nativeId || repo.physicalKey || repo.id;
+    if (targets.has(key)) return '备份和各复制分支的目标仓库不能重复。';
+    targets.add(key);
+  }
+  for (const c of copies) {
+    if (c.runnerId !== capture.runnerId || c.sourceId !== capture.targetId || c.requires?.length !== 1 || c.requires[0] !== capture.id)
+      return `步骤 ${c.id} 需在同一本机上直接且仅依赖备份步骤，从其目标仓库读取。`;
+    const unsupported = Object.entries(c.config || {}).some(([k, value]) => value !== undefined && k !== 'mode' && k !== 'obligation');
+    if (unsupported || (c.config?.mode && c.config.mode !== 'online')) return `步骤 ${c.id} 仅支持在线复制模式和必达设置。`;
+    if (!copyPolicy(c.schedule, c.config?.obligation)) return `请为步骤 ${c.id} 选择支持的自动选版策略。`;
+  }
+  return '';
 }
 
 function missedLabel(missed: string) {
@@ -135,7 +199,7 @@ export default function FlowDualEditor(props: Props) {
       <div className="space-between section-head">
         <div>
           <h2>备份任务</h2>
-          <p className="page-subtitle">本机在线备份可开启定时，成功后可自动复制到其他硬盘仓库。「立即备份」仅采集，不触发复制。</p>
+          <p className="page-subtitle">本机定时备份成功后，可立即复制到其他硬盘仓库，也可由各分支定时选版。暂停会保留复制时点。「立即备份」产生的版本不参与自动复制。</p>
         </div>
         <button className="btn" disabled={!ready} onClick={onNew}>新建备份</button>
       </div>
@@ -147,14 +211,7 @@ export default function FlowDualEditor(props: Props) {
         const copies = f.steps.filter(s => s.op === 'replicate');
         const manual = step?.schedule.trigger === 'manual';
         const target = repos.find(r => r.id === step?.targetId);
-        const local = nodes.some(n => n.id === step?.runnerId && n.isLocal);
-        const schedulable = step && local && !manual && !!f.defaults?.timezone
-          && f.steps.length === copies.length + 1 && copies.every(c => c.runnerId === step.runnerId
-            && c.sourceId === step.targetId && c.requires?.length === 1 && c.requires[0] === step.id
-            && c.schedule.trigger === 'on_success' && (!c.schedule.select || c.schedule.select === 'all')
-            && (!c.config?.obligation || c.config.obligation === 'every'))
-          && step.schedule.trigger !== 'on_success' && step.config?.consistency !== 'maintenance'
-          && (!f.defaults?.missed || f.defaults.missed === 'merge');
+        const unavailable = automaticIssue(f, nodes, repos);
         return (
           <div key={f.id} className="list-entry space-between">
             <div>
@@ -169,20 +226,24 @@ export default function FlowDualEditor(props: Props) {
               {step?.config?.hooks && <div className="muted-line">已绑定 {Object.keys(step.config.hooks).length} 个自定义脚本</div>}
               {copies.map(c => <div className="muted-line" key={c.id}>
                 复制到 {repos.find(r => r.id === c.targetId)?.name || c.targetId} · {scheduleLabel(c)}
+                {' · '}{copyPolicy(c.schedule, c.config?.obligation)?.label || '原型策略'}
+                {f.enabled && !!c.nextAt && <span title="按当前浏览器时区显示"> · 下次选版：{fmtTime(c.nextAt)}</span>}
+                {(isTimed(c.schedule.trigger) || !!c.waitingCopies) && <span className="badge">候选 {c.waitingCopies ?? 0} 批</span>}
                 {!!c.pendingCopies && <span className="badge warn">待传 {c.pendingCopies} 批</span>}
                 {!!c.failedCopies && <span className="badge warn">失败 {c.failedCopies} 批，请查看运行记录</span>}
+                {c.dispatchError && <span className="badge warn">{c.dispatchError}</span>}
               </div>)}
               {f.enabled && !!step?.nextAt && (
                 <div className="muted-line" title="按当前浏览器时区显示">下次备份：{fmtTime(step.nextAt)}</div>
               )}
               {f.enabled && step?.dispatchError && <div className="badge warn mt-8">{step.dispatchError}</div>}
-              {!f.enabled && !manual && !schedulable && (
-                <div className="muted-line">当前配置不支持自动定时，请点「编辑」核对后重新发布。</div>
+              {!f.enabled && !manual && unavailable && (
+                <div className="muted-line">当前配置不支持自动定时。{unavailable}</div>
               )}
             </div>
             <div className="row">
               <button className="btn secondary" disabled={!!pending} onClick={() => onEdit(f)}>编辑</button>
-              {(f.enabled || schedulable) && (
+              {(f.enabled || !unavailable) && (
                 <button className="btn secondary" disabled={!!pending || (!f.enabled && blocked)} onClick={() => toggle(f)}>
                   {pending === f.id ? '更新中…' : f.enabled ? '暂停定时' : '开启定时'}
                 </button>
@@ -224,7 +285,7 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
       excludesText: (st.config?.excludes || []).join('\n'),
       sqliteText: (st.config?.sqlite || []).join('\n'),
       consistency: st.config?.consistency || 'online',
-      obligation: st.config?.obligation || 'every',
+      obligation: st.config?.obligation,
       originalConfig: st.config,
       trigger: st.schedule.trigger,
       seconds: st.schedule.seconds ?? (st.schedule.trigger === 'calendar' ? 86400 : 21600),
@@ -302,7 +363,7 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
           anchor: st.anchor,
           seconds: st.trigger === 'interval' || st.trigger === 'calendar' ? st.seconds : undefined,
           expr: st.trigger === 'cron' ? st.expr : undefined,
-          selectionWindow: st.trigger === 'on_success' ? undefined : st.selectionWindow || undefined,
+          selectionWindow: st.trigger === 'on_success' && st.op !== 'replicate' ? undefined : st.selectionWindow || undefined,
           select: st.select || undefined,
         },
       };
@@ -412,7 +473,8 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
         id: st.id,
         position: positions[st.id] || { x: 40 + idx * 240, y: 80 },
         data: {
-          label: `${stepOpLabel(st.op)}\n${scheduleLabelFromValues(st.trigger, st.seconds, st.expr)}`,
+          label: `${stepOpLabel(st.op)}${st.op === 'replicate' ? ` → ${repos.find(r => r.id === st.targetId)?.name || st.targetId || '未选仓库'}` : ''}\n${scheduleLabelFromValues(st.trigger, st.seconds, st.expr)}`
+            + (st.op === 'replicate' ? `\n${copyPolicy(st, st.obligation)?.label || '原型策略'}` : ''),
         },
         style: {
           background: selectedStepId === st.id ? '#1e3a8a' : '#19253f',
@@ -427,7 +489,7 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
           boxShadow: selectedStepId === st.id ? '0 0 0 3px rgba(59,130,246,0.22)' : '0 2px 8px rgba(0,0,0,0.28)',
         },
       })),
-    [steps, positions, selectedStepId]
+    [steps, positions, selectedStepId, repos]
   );
 
   const rfEdges: Edge[] = useMemo(() => {
@@ -551,16 +613,13 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
           </>
         )}
         <div className="grid-2">
-          <label>多久备份一次
-            <select value={st.trigger} onChange={e => {
-              const trigger = e.target.value as StepDraft['trigger'];
-              change({ trigger, seconds: trigger === 'calendar' ? Math.max(1, Math.floor(st.seconds / 86400)) * 86400 : st.seconds });
-            }}>
+          <label>{st.op === 'replicate' ? '何时复制' : '多久备份一次'}
+            <select value={st.trigger} onChange={e => change(triggerChange(st, e.target.value as StepDraft['trigger']))}>
               <option value="manual">仅手动</option>
               <option value="interval">固定间隔</option>
               <option value="calendar">每隔几天</option>
               <option value="cron">按时间表（Cron）</option>
-              {(steps.length > 1 || st.trigger === 'on_success') && <option value="on_success">上一步完成后</option>}
+              {(steps.length > 1 || st.trigger === 'on_success') && <option value="on_success">上一步完成后{st.op === 'replicate' && '（全部版本，每批必达）'}</option>}
             </select>
           </label>
           {st.trigger === 'cron' && (
@@ -576,26 +635,7 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
           )}
           {st.trigger === 'interval' && <IntervalField seconds={st.seconds} onChange={seconds => change({ seconds })} />}
         </div>
-        {st.op === 'replicate' && (
-          <div className="grid-2">
-            <div>
-              <label>复制哪些版本</label>
-              <select value={st.select} onChange={(e) => updateStep(st.id, { select: e.target.value })}>
-                <option value="all">全部未复制的版本</option>
-                <option value="last_per_day">每天最后一份</option>
-                <option value="latest_in_window">这个时段最新一份</option>
-              </select>
-            </div>
-            <div>
-              <label>是否必须成功</label>
-              <select value={st.obligation} onChange={(e) => updateStep(st.id, { obligation: e.target.value as any })}>
-                <option value="every">每批都必须成功</option>
-                <option value="selected">只要求选中的批次</option>
-                <option value="extra">额外备份（不拦后续清理）</option>
-              </select>
-            </div>
-          </div>
-        )}
+        {st.op === 'replicate' && <CopyPolicyField step={st} change={change} />}
         {steps.length > 1 && (
           <div className="row mt-8">
             <span className="muted">先等这些步骤完成：</span>
@@ -615,6 +655,8 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
     );
   };
 
+  const hasCopies = steps.some(st => st.op === 'replicate');
+  const unavailable = hasCopies && automaticIssue(toFlowSpec(), nodes, repos);
   const missingNode = steps.some(st => !nodes.some(n => n.id === st.runnerId && !n.revokedAt));
   const missingTarget = steps.some(st => ['capture', 'replicate'].includes(st.op) && !repos.some(r => r.id === st.targetId && r.canWrite));
   const needsSource = steps.some(st => st.op === 'capture' && !st.pathsText.trim());
@@ -674,7 +716,9 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
           <option value="skip">直接跳过</option>
         </select>
       </details>
-      <p className="hint">点「保存并发布」时会自动检查配置，发布后自动备份默认是暂停状态。本机在线备份请选择「合为一次补备份」。自动复制仅支持直接依赖采集的硬盘仓库，选「上一步完成后」、全部版本和每批必达。重新发布后旧版待传批次需手动补传。</p>
+      <p className="hint">发布后默认暂停，可在列表开启定时。本机在线备份请选择「合为一次补备份」。</p>
+      {(hasCopies || existing?.steps.some(st => st.op === 'replicate')) && <p className="hint">各复制分支共用任务时区，只复制定时备份。暂停保留复制时点，重新发布后旧版待传和未选版的批次只能手动补传。</p>}
+      {unavailable && !issue && <p className="hint">此计划暂不能开启定时：{unavailable} 可按原型预览和保存。</p>}
       <div className="row">
         <button className="btn" disabled={!!issue} onClick={handlePublish}>{working === 'publish' ? '发布中…' : '保存并发布'}</button>
         <button className="btn secondary" disabled={!!issue} onClick={handlePreview}>{working === 'preview' ? '计算中…' : '预览时间表'}</button>
@@ -688,23 +732,69 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
             <span className="muted">顺序：<code>{previewResult.order.join(' → ')}</code></span>
             <span className="muted">校验码：<code>{previewResult.digest.slice(0, 16)}</code></span>
           </div>
-          {previewResult.schedulePreviews && Object.entries(previewResult.schedulePreviews).map(([sid, list]) => (
-            <div key={sid} className="mt-8 small">
-              步骤 <code>{sid}</code> 接下来 5 次运行时间：
-              <ul className="preview-list">
+          {steps.map(st => {
+            const list = previewResult.schedulePreviews?.[st.id];
+            const copy = st.op === 'replicate';
+            const policy = copy && copyPolicy(st, st.obligation);
+            if (!list?.length && !(copy && st.trigger === 'on_success')) return null;
+            return <div key={st.id} className="mt-8 small">
+              步骤 <code>{st.id}</code> {copy && `复制到 ${repos.find(r => r.id === st.targetId)?.name || st.targetId} · ${policy ? policy.label : '原型策略'} · `}
+              {list?.length ? `接下来 ${list.length} 次${copy ? '选版' : '运行'}时间（浏览器时区）：` : '上一步完成后'}
+              {!!list?.length && <ul className="preview-list">
                 {list.map((t, i) => (
                   <li key={i}>
                     {formatPreviewTime(t.fireAt)}
-                    <span className="muted">（范围：{formatPreviewTime(t.windowStart)} ~ {formatPreviewTime(t.windowEnd)}）</span>
+                    <span className="muted">（范围：{i === 0 && policy && policy.selectionWindow === 'since_previous' ? '首次启用时' : formatPreviewTime(t.windowStart)} ~ {formatPreviewTime(t.windowEnd)}）</span>
                   </li>
                 ))}
-              </ul>
-            </div>
-          ))}
+              </ul>}
+            </div>;
+          })}
         </div>
       )}
     </fieldset>
   );
+}
+
+function CopyPolicyField({ step, change }: { step: StepDraft; change: (patch: Partial<StepDraft>) => void }) {
+  const policy = copyPolicy(step, step.obligation);
+  const choices = step.trigger === 'on_success' ? [immediateCopy] : timedCopies;
+  return <>
+    {step.trigger !== 'manual' && <label>复制哪些版本
+      <select value={policy?.select || ''} onChange={e => {
+        const next = choices.find(p => p.select === e.target.value);
+        if (next) change(policyFields(next));
+      }}>
+        {!policy && <option value="" disabled>保留原型策略（不自动执行）</option>}
+        {choices.map(p => <option key={p.select} value={p.select}>{p.label}</option>)}
+      </select>
+      <span className="field-hint">
+        {!policy ? `当前选版 / 窗口 / 必达：${step.select || '未设'} / ${step.selectionWindow || '未设'} / ${step.obligation || '未设'}。重新选择才会替换。`
+          : policy === immediateCopy ? '定时备份成功后立即复制，每批必达。'
+          : policy.selectionWindow === 'closed_days' ? '按任务时区划分自然日，当天结束后才选取最后一份。仅选中批次必达。'
+          : `从上次选版时点到本次，首个时段从启用时开始。${policy.obligation === 'every' ? '每批必达。' : '仅选中批次必达。'}`}
+      </span>
+    </label>}
+    {step.trigger !== 'on_success' && <details>
+      <summary>原型计划设置（自定义组合可能无法开启定时）</summary>
+      <label>原型选版
+        <select value={step.select} onChange={e => change({ select: e.target.value })}>
+          <option value="">未设置</option>
+          {step.select && !timedCopies.some(p => p.select === step.select) && <option value={step.select}>{step.select}</option>}
+          {timedCopies.map(p => <option key={p.select} value={p.select}>{p.label}</option>)}
+        </select>
+      </label>
+      <label>选版窗口<input value={step.selectionWindow} onChange={e => change({ selectionWindow: e.target.value })} /></label>
+      <label>是否必须成功
+        <select value={step.obligation || ''} onChange={e => change({ obligation: e.target.value as StepDraft['obligation'] || undefined })}>
+          <option value="">未设置</option>
+          <option value="every">每批都必须成功</option>
+          <option value="selected">只要求选中的批次</option>
+          <option value="extra">额外备份（不拦后续清理）</option>
+        </select>
+      </label>
+    </details>}
+  </>;
 }
 
 function IntervalField({ seconds, onChange }: { seconds: number; onChange: (value: number) => void }) {

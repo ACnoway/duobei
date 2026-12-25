@@ -790,7 +790,10 @@ func testRepositoryRoundTrip(t *testing.T, cloud bool) {
 		b["targetId"] = second.ID
 		b["config"] = map[string]string{"mode": "archive"}
 		publish(422)
-		delete(b, "config")
+		delete(b, "config") // legacy immediate defaults
+		a["schedule"] = map[string]any{"trigger": "interval", "seconds": 600, "select": "all", "selectionWindow": "previous_day"}
+		publish(422) // never reinterpret a rolling prototype window
+		a["schedule"].(map[string]any)["selectionWindow"] = "since_previous"
 		id := publish(200)
 		count := func(query string, want int) {
 			t.Helper()
@@ -799,7 +802,7 @@ func testRepositoryRoundTrip(t *testing.T, cloud bool) {
 				t.Fatalf("%s: got %d want %d: %v", query, n, want, err)
 			}
 		}
-		count(`SELECT count(*) FROM step_schedules WHERE flow_id=? AND next_at IS NOT NULL AND step_id<>'take'`, 0)
+		count(`SELECT count(*) FROM step_schedules WHERE flow_id=? AND next_at IS NOT NULL AND step_id<>'take'`, 1)
 		// Only this schedule is due. Do not allow a caller to forge the clock prefix.
 		if r := doReq("POST", "/api/v1/flows/"+id+"/runs", map[string]string{"triggerKey": "schedule:1:10"}, nil); r.Code == 202 {
 			t.Fatal("accepted forged schedule")
@@ -815,7 +818,8 @@ func testRepositoryRoundTrip(t *testing.T, cloud bool) {
 		if j := waitJob(job); j.State != "succeeded" {
 			t.Fatalf("capture: %s", j.ErrorJSON)
 		}
-		count(`SELECT count(*) FROM deliveries WHERE flow_id=? AND required=1 AND state='pending' AND source_replica_id IS NOT NULL`, 2)
+		count(`SELECT count(*) FROM deliveries WHERE flow_id=? AND required=1 AND state='pending' AND step_id='b'`, 1)
+		count(`SELECT count(*) FROM deliveries WHERE flow_id=? AND required=1 AND state='waiting_window' AND step_id='a'`, 1)
 		var batch, input string
 		if err := db.SQL.QueryRow(`SELECT batch_id,source_replica_id FROM deliveries WHERE flow_id=? LIMIT 1`, id).Scan(&batch, &input); err != nil {
 			t.Fatal(err)
@@ -865,6 +869,22 @@ func testRepositoryRoundTrip(t *testing.T, cloud bool) {
 			t.Fatal("resume")
 		}
 		execSQL(t, `INSERT INTO maintenance_holds VALUES(?,'busy',1)`, second.ID)
+		var clocks struct{ Steps []store.FlowStep }
+		status := doReq("GET", "/api/v1/flows/"+id, nil, nil)
+		if status.Code != 200 || json.Unmarshal(status.Body.Bytes(), &clocks) != nil || len(clocks.Steps) != 3 || clocks.Steps[0].WaitingCopies != 1 || clocks.Steps[0].NextAt == nil {
+			t.Fatalf("timed copy status: %s", status.Body)
+		}
+		at := time.UnixMilli(*clocks.Steps[0].NextAt)
+		if err := restarted.DispatchDueCaptures(ctx, at); err != nil {
+			t.Fatal(err)
+		}
+		count(`SELECT count(*) FROM step_schedules WHERE flow_id=? AND dispatch_error IS NOT NULL`, 0)
+		scan()
+		wait("a", "waiting_window")
+		if err := restarted.EvaluateDueCopyWindows(ctx, at); err != nil {
+			t.Fatal(err)
+		}
+		wait("a", "pending")
 		execSQL(t, `UPDATE repositories SET can_write=0 WHERE id=?`, first.ID)
 		scan()
 		count(`SELECT count(*) FROM flow_runs WHERE flow_id=?`, 1)

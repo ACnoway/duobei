@@ -32,6 +32,9 @@ func (s *Server) registerP2Routes() {
 	s.mux.Handle("DELETE /api/v1/nodes/enrollments/{id}", s.requireAuth(true, http.HandlerFunc(s.handleCancelEnrollment)))
 	s.mux.Handle("POST /api/v1/nodes/{id}/revoke", s.requireAuth(true, http.HandlerFunc(s.handleRevokeNode)))
 
+	s.mux.Handle("GET /api/v1/agents/{id}/captures", s.requireAuth(false, http.HandlerFunc(s.handleRemoteCaptures)))
+	s.mux.Handle("POST /api/v1/agents/{id}/captures", s.requireAuth(true, http.HandlerFunc(s.handleRemoteCaptures)))
+
 	// Endpoint live probe (S3/R2, rest-server, Rclone/OneDrive, WebDAV/OpenList, local)
 	s.mux.Handle("POST /api/v1/endpoints/{id}/probes", s.requireAuth(true, http.HandlerFunc(s.handleProbeEndpoint)))
 

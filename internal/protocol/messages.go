@@ -9,6 +9,16 @@ import (
 
 const ProtocolVersion = 1
 
+// CaptureOp selects the single device-local profile. Offer and start carry only
+// the pinned repository ID, never paths, command arguments or credentials.
+const CaptureOp = "profile.capture"
+
+type CaptureProfile struct {
+	Source   string `json:"source"`
+	Repo     string `json:"repo"`
+	NativeID string `json:"nativeId"`
+}
+
 const (
 	TypeHello            = "hello"
 	TypeChallenge        = "challenge"

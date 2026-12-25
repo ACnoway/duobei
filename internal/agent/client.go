@@ -36,11 +36,13 @@ type TLSOptions struct {
 type TaskExecutor func(ctx context.Context, attemptID string, start protocol.TaskStartPayload, emit func(seq int, msg string)) protocol.TaskResultPayload
 
 type journalEntry struct {
-	AttemptID string                      `json:"attemptId"`
-	Epoch     int                         `json:"epoch"`
-	LastSeq   int                         `json:"lastSeq"`
-	State     string                      `json:"state"` // accepted, running, finished
-	Result    *protocol.TaskResultPayload `json:"result,omitempty"`
+	AttemptID  string                      `json:"attemptId"`
+	Epoch      int                         `json:"epoch"`
+	LastSeq    int                         `json:"lastSeq"`
+	NodeID     string                      `json:"nodeId,omitempty"`
+	Generation int                         `json:"generation,omitempty"`
+	State      string                      `json:"state"` // running, finished, acked
+	Result     *protocol.TaskResultPayload `json:"result,omitempty"`
 }
 
 func BuildTLSConfig(opts TLSOptions) (*tls.Config, error) {
@@ -142,15 +144,12 @@ func saveIdentity(stateDir string, id *Identity) error {
 	return os.WriteFile(filepath.Join(stateDir, "identity.json"), raw, 0o600)
 }
 
-// Client manages the outbound WSS control connection, local attempt journal, lease renewal, and reconciliation.
+// Client manages the outbound WSS control connection, local capture journal and reconciliation.
 type Client struct {
 	ServerURL string
 	Cfg       Config
 	TLSOpts   TLSOptions
 	Executor  TaskExecutor
-
-	mu      sync.Mutex
-	cancels map[string]context.CancelFunc
 }
 
 func NewClient(serverURL string, cfg Config, tlsOpts TLSOptions, executor TaskExecutor) *Client {
@@ -159,7 +158,6 @@ func NewClient(serverURL string, cfg Config, tlsOpts TLSOptions, executor TaskEx
 		Cfg:       cfg,
 		TLSOpts:   tlsOpts,
 		Executor:  executor,
-		cancels:   make(map[string]context.CancelFunc),
 	}
 }
 
@@ -178,12 +176,13 @@ func (b *reconnectBackoff) next() time.Duration {
 func (c *Client) Run(ctx context.Context) error {
 	var backoff reconnectBackoff
 	for {
-		err := c.connectOnce(ctx, backoff.ready)
+		_ = c.connectOnce(ctx, backoff.ready)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		delay := backoff.next()
-		log.Printf("[duobei-agent] disconnected (%v); reconnecting in %s", err, delay)
+		// Remote close reasons, payloads and local filesystem errors may contain private data.
+		log.Printf("[duobei-agent] disconnected; reconnecting in %s", delay)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -250,11 +249,8 @@ func (c *Client) connectOnce(ctx context.Context, onReady func()) error {
 	if err := ws.ReadJSON(&chEnv); err != nil {
 		return err
 	}
-	if chEnv.Type == protocol.TypeError {
-		return fmt.Errorf("server rejected hello: %s", string(chEnv.Payload))
-	}
 	if chEnv.Type != protocol.TypeChallenge {
-		return fmt.Errorf("expected challenge, got %s", chEnv.Type)
+		return errors.New("server did not issue a challenge")
 	}
 	var ch protocol.ChallengePayload
 	if err := json.Unmarshal(chEnv.Payload, &ch); err != nil {
@@ -282,181 +278,271 @@ func (c *Client) connectOnce(ctx context.Context, onReady func()) error {
 		return err
 	}
 	if readyEnv.Type != protocol.TypeReady {
-		return fmt.Errorf("auth failed (%s): %s", readyEnv.Type, string(readyEnv.Payload))
+		return errors.New("agent authentication failed")
 	}
 	var ready protocol.ReadyPayload
-	if err := json.Unmarshal(readyEnv.Payload, &ready); err != nil || ready.NodeID != id.DeviceID || ready.ConnectionID != ch.ConnectionID || ready.Generation <= 0 {
+	if err := json.Unmarshal(readyEnv.Payload, &ready); err != nil || ready.NodeID != id.DeviceID || ready.ConnectionID != ch.ConnectionID || ready.Generation <= 0 ||
+		(readyEnv.NodeID != "" && readyEnv.NodeID != ready.NodeID) || (readyEnv.Generation != 0 && readyEnv.Generation != ready.Generation) {
 		return errors.New("invalid ready message")
 	}
 	ws.SetReadLimit(4 << 20)
 	onReady()
 
-	// 5. Reconcile any unacknowledged local journal entries right after connecting
-	if items := c.loadJournalItems(); len(items) > 0 {
-		repBytes, _ := json.Marshal(protocol.ReconcileReportPayload{Items: items})
-		_ = send(protocol.Envelope{
-			V: 1, Type: protocol.TypeReconcileReport, MessageID: "rec",
-			NodeID: id.DeviceID, Generation: ready.Generation, Payload: repBytes,
-		})
-	}
-
-	// 6. Start 15s heartbeat loop
-	hbInterval := time.Duration(ready.HeartbeatSec) * time.Second
-	if hbInterval <= 0 {
-		hbInterval = 15 * time.Second
-	}
-	connCtx, cancelConn := context.WithCancel(ctx)
-	defer cancelConn()
-	// Close WebSocket immediately on context cancellation so ReadJSON unblocks without waiting for read deadline.
-	go func() {
-		<-connCtx.Done()
-		_ = ws.Close()
-	}()
-	go func() {
-		t := time.NewTicker(hbInterval)
-		defer t.Stop()
+	s := newTaskSession(ctx, c, ready, send)
+	defer s.close()
+	context.AfterFunc(s.ctx, func() { _ = ws.Close() })
+	incoming := make(chan protocol.Envelope)
+	s.workers.Go(func() {
+		defer s.cancel()
 		for {
-			select {
-			case <-connCtx.Done():
+			_ = ws.SetReadDeadline(time.Now().Add(90 * time.Second))
+			var env protocol.Envelope
+			if ws.ReadJSON(&env) != nil {
 				return
-			case <-t.C:
-				if err := send(protocol.Envelope{V: 1, Type: protocol.TypeHeartbeat, NodeID: id.DeviceID, Generation: ready.Generation}); err != nil {
-					cancelConn()
-					return
-				}
+			}
+			select {
+			case incoming <- env:
+			case <-s.ctx.Done():
+				return
 			}
 		}
-	}()
+	})
+	return s.serve(incoming)
+}
 
-	// 7. Read control messages
+// Only serve mutates session state. Accepted offers are short-lived capabilities,
+// never durable authorizations. A worker owns its running file until it publishes
+// a durable result; shutdown joins every worker before the next journal scan.
+type taskSession struct {
+	ctx       context.Context
+	cancel    context.CancelFunc
+	workers   sync.WaitGroup
+	client    *Client
+	ready     protocol.ReadyPayload
+	write     func(protocol.Envelope) error
+	accepted  map[string]acceptedOffer
+	running   map[string]context.CancelFunc
+	finished  map[string]journalEntry
+	reported  map[string]int
+	completed chan journalEntry
+}
+
+type acceptedOffer struct {
+	target  string
+	expires time.Time
+}
+
+func newTaskSession(ctx context.Context, c *Client, ready protocol.ReadyPayload, write func(protocol.Envelope) error) *taskSession {
+	ctx, cancel := context.WithCancel(ctx)
+	return &taskSession{ctx: ctx, cancel: cancel, client: c, ready: ready, write: write,
+		accepted: make(map[string]acceptedOffer), running: make(map[string]context.CancelFunc),
+		finished: make(map[string]journalEntry), reported: make(map[string]int), completed: make(chan journalEntry)}
+}
+
+func (s *taskSession) close() {
+	s.cancel()
+	s.workers.Wait()
+}
+
+func (s *taskSession) send(env protocol.Envelope) {
+	if s.ctx.Err() != nil {
+		return
+	}
+	env.V, env.NodeID, env.Generation = protocol.ProtocolVersion, s.ready.NodeID, s.ready.Generation
+	if env.AttemptID != "" {
+		env.Epoch = 1
+	}
+	if s.write(env) != nil {
+		s.cancel()
+	}
+}
+
+func captureAttempt(id string) bool {
+	return strings.HasPrefix(id, "rc_") && len(id) > len("rc_") && validAttemptID(id)
+}
+
+func (s *taskSession) serve(incoming <-chan protocol.Envelope) error {
+	var held []protocol.ReconcileItem
+	for _, e := range s.client.loadJournalItems() {
+		if !captureAttempt(e.AttemptID) || e.NodeID != s.ready.NodeID || e.Generation != s.ready.Generation || e.Epoch != 1 {
+			continue
+		}
+		if e.State == "finished" && e.Result != nil && e.LastSeq > 0 {
+			s.finished[e.AttemptID] = e
+		} else {
+			// No executor survived restart. Never claim a lease for a stale running file.
+			held = append(held, protocol.ReconcileItem{AttemptID: e.AttemptID, Epoch: e.Epoch, State: "unknown_hold"})
+		}
+	}
+	s.report(held)
+	interval := time.Duration(s.ready.HeartbeatSec) * time.Second
+	if interval <= 0 || interval > 30*time.Second {
+		interval = 15 * time.Second
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
 	for {
-		_ = ws.SetReadDeadline(time.Now().Add(90 * time.Second))
-		var env protocol.Envelope
-		if err := ws.ReadJSON(&env); err != nil {
-			return err
-		}
-		if (env.Type == protocol.TypeTaskOffer || env.Type == protocol.TypeTaskStart) && !validAttemptID(env.AttemptID) {
-			return errors.New("invalid task attempt ID")
-		}
-		switch env.Type {
-		case protocol.TypeTaskOffer:
-			// Check local journal first: if attempt already accepted/finished, do not re-run!
-			if existing, err := c.readJournal(env.AttemptID); err == nil && existing != nil {
-				if existing.State == "finished" && existing.Result != nil {
-					resBytes, _ := json.Marshal(existing.Result)
-					_ = send(protocol.Envelope{
-						V: 1, Type: protocol.TypeTaskResult, MessageID: "res-" + env.AttemptID,
-						NodeID: id.DeviceID, Generation: ready.Generation, AttemptID: env.AttemptID,
-						Epoch: existing.Epoch, Seq: existing.LastSeq, Payload: resBytes,
-					})
-					continue
+		select {
+		case <-s.ctx.Done():
+			return s.ctx.Err()
+		case env, ok := <-incoming:
+			if !ok {
+				return io.EOF
+			}
+			s.handle(env)
+		case e := <-s.completed:
+			delete(s.running, e.AttemptID)
+			s.finished[e.AttemptID] = e
+			raw, _ := json.Marshal(e.Result)
+			s.send(protocol.Envelope{Type: protocol.TypeTaskResult, AttemptID: e.AttemptID, Seq: e.LastSeq,
+				MessageID: fmt.Sprintf("res-%s-%d", e.AttemptID, e.LastSeq), Payload: raw})
+		case now := <-t.C:
+			s.send(protocol.Envelope{Type: protocol.TypeHeartbeat})
+			for id, a := range s.accepted {
+				if !now.Before(a.expires) {
+					delete(s.accepted, id)
 				}
 			}
-			if err := c.writeJournal(journalEntry{AttemptID: env.AttemptID, Epoch: env.Epoch, State: "accepted"}); err != nil {
-				return err
-			}
-			_ = send(protocol.Envelope{
-				V: 1, Type: protocol.TypeTaskAccept, MessageID: "acc-" + env.AttemptID,
-				NodeID: id.DeviceID, Generation: ready.Generation, AttemptID: env.AttemptID, Epoch: env.Epoch,
-			})
-
-		case protocol.TypeTaskStart:
-			var start protocol.TaskStartPayload
-			if err := json.Unmarshal(env.Payload, &start); err != nil {
-				continue
-			}
-			go c.runTask(connCtx, id.DeviceID, ready.Generation, env.AttemptID, env.Epoch, start, send)
-
-		case protocol.TypeTaskCancel:
-			c.mu.Lock()
-			if cancel, ok := c.cancels[env.AttemptID]; ok {
-				cancel()
-			}
-			c.mu.Unlock()
-
-		case protocol.TypeAck:
-			var ack protocol.AckPayload
-			if json.Unmarshal(env.Payload, &ack) == nil {
-				if j, err := c.readJournal(env.AttemptID); err == nil && j != nil && j.State == "finished" && ack.AckSeq >= j.LastSeq {
-					c.deleteJournal(env.AttemptID)
-				}
-			}
-
-		case protocol.TypeReconcileResolve:
-			var rr protocol.ReconcileResolvePayload
-			if json.Unmarshal(env.Payload, &rr) == nil {
-				for _, r := range rr.Resolutions {
-					if r.Action == "acked" {
-						c.deleteJournal(r.AttemptID)
-					}
-				}
-			}
+			s.report(nil) // A lost result or ACK need not wait for a disconnect.
 		}
 	}
 }
 
-func (c *Client) runTask(connCtx context.Context, nodeID string, gen int, attemptID string, epoch int, start protocol.TaskStartPayload, send func(protocol.Envelope) error) {
-	taskCtx, cancel := context.WithCancel(context.Background())
-	c.mu.Lock()
-	c.cancels[attemptID] = cancel
-	c.mu.Unlock()
-	defer func() {
-		cancel()
-		c.mu.Lock()
-		delete(c.cancels, attemptID)
-		c.mu.Unlock()
-	}()
+func (s *taskSession) report(items []protocol.ReconcileItem) {
+	for id, e := range s.finished {
+		s.reported[id] = e.LastSeq
+		items = append(items, protocol.ReconcileItem{AttemptID: id, Epoch: e.Epoch, LastSeq: e.LastSeq, State: e.State, Result: e.Result})
+	}
+	for len(items) > 0 {
+		n := min(128, len(items))
+		raw, _ := json.Marshal(protocol.ReconcileReportPayload{Items: items[:n]})
+		s.send(protocol.Envelope{Type: protocol.TypeReconcileReport, MessageID: "rec", Payload: raw})
+		items = items[n:]
+	}
+}
 
-	if err := c.writeJournal(journalEntry{AttemptID: attemptID, Epoch: epoch, LastSeq: 0, State: "running"}); err != nil {
+func (s *taskSession) ack(id string, seq int) {
+	e, ok := s.finished[id]
+	if !ok || seq <= 0 || seq != e.LastSeq {
 		return
 	}
+	j, err := s.client.readJournal(id)
+	if err != nil || j.State != "finished" || j.Result == nil || j.LastSeq != seq || j.Epoch != 1 || j.NodeID != s.ready.NodeID || j.Generation != s.ready.Generation {
+		return
+	}
+	// Replace the result atomically with a permanent, payload-free replay guard.
+	if s.client.writeJournal(journalEntry{AttemptID: id, State: "acked"}) == nil {
+		delete(s.finished, id)
+		delete(s.reported, id)
+	}
+}
 
-	// Lease renewal every 30s while task executes
-	leaseDone := make(chan struct{})
-	go func() {
-		t := time.NewTicker(30 * time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-leaseDone:
-				return
-			case <-connCtx.Done():
-				return
-			case <-t.C:
-				_ = send(protocol.Envelope{
-					V: 1, Type: protocol.TypeLeaseRenew, MessageID: "lease-" + attemptID,
-					NodeID: nodeID, Generation: gen, AttemptID: attemptID, Epoch: epoch,
-				})
+func strictPayload(raw json.RawMessage, dst any) bool {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	return json.Valid(raw) && d.Decode(dst) == nil
+}
+
+func (s *taskSession) authorized(target string) bool {
+	p := s.client.Cfg.Capture
+	return s.client.Executor != nil && p != nil && p.Source != "" && p.Repo != "" && p.NativeID != "" && target == p.NativeID
+}
+
+func (s *taskSession) handle(env protocol.Envelope) {
+	if s.ctx.Err() != nil || env.V != protocol.ProtocolVersion || env.NodeID != s.ready.NodeID || env.Generation != s.ready.Generation {
+		return
+	}
+	if env.Type == protocol.TypeReconcileResolve {
+		var rr protocol.ReconcileResolvePayload
+		if (env.Epoch == 0 || env.Epoch == 1) && json.Unmarshal(env.Payload, &rr) == nil {
+			for _, r := range rr.Resolutions {
+				if r.Action == "acked" && r.AckSeq == s.reported[r.AttemptID] {
+					s.ack(r.AttemptID, r.AckSeq)
+				}
 			}
 		}
-	}()
-
-	lastSeq := 0
-	var res protocol.TaskResultPayload
-	if c.Executor != nil {
-		res = c.Executor(taskCtx, attemptID, start, func(seq int, msg string) {
-			lastSeq = seq
-			pb, _ := json.Marshal(map[string]any{"message": msg})
-			_ = send(protocol.Envelope{
-				V: 1, Type: protocol.TypeTaskProgress, MessageID: fmt.Sprintf("prog-%s-%d", attemptID, seq),
-				NodeID: nodeID, Generation: gen, AttemptID: attemptID, Epoch: epoch, Seq: seq, Payload: pb,
-			})
-		})
-	} else {
-		res = protocol.TaskResultPayload{Outcome: "failed", ExitCode: -1, SafeMessage: "no task executor configured"}
+		return
 	}
-	close(leaseDone)
+	id := env.AttemptID
+	if env.Epoch != 1 || !validAttemptID(id) {
+		return
+	}
+	switch env.Type {
+	case protocol.TypeTaskOffer:
+		var offer protocol.TaskOfferPayload
+		_, pending := s.accepted[id]
+		_, finished := s.finished[id]
+		if captureAttempt(id) && !pending && !finished && len(s.accepted) == 0 && len(s.running) == 0 &&
+			strictPayload(env.Payload, &offer) && offer.Op == protocol.CaptureOp && s.authorized(offer.TargetID) {
+			if _, err := s.client.readJournal(id); os.IsNotExist(err) {
+				s.send(protocol.Envelope{Type: protocol.TypeTaskAccept, MessageID: "acc-" + id, AttemptID: id})
+				s.accepted[id] = acceptedOffer{target: offer.TargetID, expires: time.Now().Add(time.Minute)}
+				return
+			}
+		}
+		s.send(protocol.Envelope{Type: protocol.TypeTaskReject, MessageID: "reject-" + id, AttemptID: id})
+	case protocol.TypeTaskStart:
+		a, ok := s.accepted[id]
+		delete(s.accepted, id)
+		// This wire shape admits only a string spec; even an empty secrets field is invalid.
+		var start struct {
+			Op   string `json:"op"`
+			Spec string `json:"spec"`
+		}
+		if !ok || !time.Now().Before(a.expires) || !strictPayload(env.Payload, &start) || start.Op != protocol.CaptureOp || start.Spec != a.target || !s.authorized(a.target) {
+			return
+		}
+		e := journalEntry{AttemptID: id, Epoch: 1, NodeID: s.ready.NodeID, Generation: s.ready.Generation, State: "running"}
+		if err := s.client.claimRunning(e); err != nil {
+			s.cancel()
+			return
+		}
+		ctx, cancel := context.WithCancel(s.ctx)
+		s.running[id] = cancel
+		spec, _ := json.Marshal(a.target)
+		s.workers.Go(func() {
+			defer cancel()
+			s.execute(ctx, e, protocol.TaskStartPayload{Op: protocol.CaptureOp, Spec: spec})
+		})
+	case protocol.TypeTaskCancel:
+		delete(s.accepted, id)
+		if cancel := s.running[id]; cancel != nil {
+			cancel()
+		}
+	case protocol.TypeAck:
+		var ack protocol.AckPayload
+		if json.Unmarshal(env.Payload, &ack) == nil && (env.Seq == 0 || env.Seq == ack.AckSeq) {
+			s.ack(id, ack.AckSeq)
+		}
+	}
+}
 
-	lastSeq++
-	// Persist result BEFORE sending so if ACK is lost, reconnect reconciles without re-running!
-	_ = c.writeJournal(journalEntry{
-		AttemptID: attemptID, Epoch: epoch, LastSeq: lastSeq, State: "finished", Result: &res,
+func (s *taskSession) execute(ctx context.Context, e journalEntry, start protocol.TaskStartPayload) {
+	var mu sync.Mutex
+	res := s.client.Executor(ctx, e.AttemptID, start, func(seq int, _ string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if seq != 1 || e.LastSeq != 0 || e.State != "running" || ctx.Err() != nil {
+			return
+		}
+		e.LastSeq = seq
+		// Do not forward raw tool output (local paths, command lines, credentials).
+		s.send(protocol.Envelope{Type: protocol.TypeTaskProgress, AttemptID: e.AttemptID, Seq: seq,
+			MessageID: fmt.Sprintf("prog-%s-%d", e.AttemptID, seq), Payload: json.RawMessage(`{"message":"capture running"}`)})
 	})
-	rb, _ := json.Marshal(res)
-	_ = send(protocol.Envelope{
-		V: 1, Type: protocol.TypeTaskResult, MessageID: fmt.Sprintf("res-%s-%d", attemptID, lastSeq),
-		NodeID: nodeID, Generation: gen, AttemptID: attemptID, Epoch: epoch, Seq: lastSeq, Payload: rb,
-	})
+	mu.Lock()
+	e.LastSeq++
+	res.Data, res.SafeMessage, res.RetryClass = nil, "", "" // capture has no free-form data channel
+	e.State, e.Result = "finished", &res
+	mu.Unlock()
+	if err := s.client.writeJournal(e); err != nil {
+		s.cancel() // leave the running guard in place; no unpersisted result
+		return
+	}
+	select {
+	case s.completed <- e:
+	case <-s.ctx.Done():
+	}
 }
 
 func (c *Client) journalDir() string {
@@ -493,6 +579,27 @@ func (c *Client) journalPath(id string) (string, error) {
 	return p, nil
 }
 
+// Exclusively create the guard before launching an executor. Never replace an
+// earlier attempt (including corrupt or partially written guards) on start.
+func (c *Client) claimRunning(e journalEntry) error {
+	p, err := c.journalPath(e.AttemptID)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	return syncJournal(f, e)
+}
+
+func syncJournal(f *os.File, e journalEntry) error {
+	return errors.Join(json.NewEncoder(f).Encode(e), f.Sync(), f.Close())
+}
+
 func (c *Client) writeJournal(e journalEntry) error {
 	p, err := c.journalPath(e.AttemptID)
 	if err != nil {
@@ -507,7 +614,7 @@ func (c *Client) writeJournal(e journalEntry) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	if err := errors.Join(json.NewEncoder(f).Encode(e), f.Close()); err != nil {
+	if err := syncJournal(f, e); err != nil {
 		return err
 	}
 	return os.Rename(f.Name(), p)
@@ -538,22 +645,30 @@ func (c *Client) deleteJournal(attemptID string) {
 	}
 }
 
-func (c *Client) loadJournalItems() []protocol.ReconcileItem {
+func (c *Client) loadJournalItems() []journalEntry {
 	matches, err := os.ReadDir(c.journalDir())
 	if err != nil {
 		return nil
 	}
-	items := make([]protocol.ReconcileItem, 0, len(matches))
+	var items []journalEntry
 	for _, m := range matches {
 		id, ok := strings.CutSuffix(m.Name(), ".json")
 		if !ok {
 			continue
 		}
-		if e, err := c.readJournal(id); err == nil {
-			items = append(items, protocol.ReconcileItem{
-				AttemptID: e.AttemptID, Epoch: e.Epoch, LastSeq: e.LastSeq, State: e.State, Result: e.Result,
-			})
+		e, err := c.readJournal(id)
+		if err != nil || e.State == "acked" {
+			continue
 		}
+		if e.State == "accepted" {
+			// Legacy offers never authorized a start on this connection.
+			c.deleteJournal(id)
+			continue
+		}
+		if e.State != "finished" {
+			e.State, e.Result = "unknown_hold", nil
+		}
+		items = append(items, *e)
 	}
 	return items
 }

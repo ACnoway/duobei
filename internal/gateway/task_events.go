@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"strings"
 
 	"github.com/ACnoway/duobei/internal/protocol"
 	"github.com/ACnoway/duobei/internal/store"
@@ -14,6 +15,9 @@ import (
 func (g *Gateway) commitTaskEvent(ctx context.Context, lc *liveConn, env protocol.Envelope) (bool, error) {
 	if env.AttemptID == "" || env.Epoch <= 0 || env.Seq <= 0 {
 		return false, store.ErrConflict
+	}
+	if strings.HasPrefix(env.AttemptID, "rc_") {
+		return g.captureResult(ctx, lc, env)
 	}
 	var result protocol.TaskResultPayload
 	var cb ResultCallback

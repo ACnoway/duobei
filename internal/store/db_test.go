@@ -17,8 +17,8 @@ func TestMigrationsAndConstraints(t *testing.T) {
 	defer db.Close()
 
 	ver, err := db.SchemaVersion(ctx)
-	if err != nil || ver != 11 {
-		t.Fatalf("expected schema version 11, got %d (err=%v)", ver, err)
+	if err != nil || ver != 12 {
+		t.Fatalf("expected schema version 12, got %d (err=%v)", ver, err)
 	}
 
 	// Verify FK enforcement and negative constraints

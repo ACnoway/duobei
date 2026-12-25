@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/ACnoway/duobei/internal/protocol"
 )
 
 type Config struct {
@@ -25,7 +27,8 @@ type Config struct {
 	EnableDocker    bool
 	EnableScripts   bool
 	BinaryPath      string
-	ProtectedPaths  []string `json:"-"`
+	ProtectedPaths  []string                 `json:"-"`
+	Capture         *protocol.CaptureProfile `json:"capture,omitempty"`
 }
 
 func (cfg Config) LocalExclusions() []string {
@@ -48,19 +51,20 @@ type ToolInfo struct {
 }
 
 type Capabilities struct {
-	Roles           []string            `json:"roles"`
-	OS              string              `json:"os"`
-	Arch            string              `json:"arch"`
-	Tools           map[string]ToolInfo `json:"tools"`
-	AllowedSources  []string            `json:"allowedSources"`
-	AllowedRepos    []string            `json:"allowedRepos"`
-	AllowedRestores []string            `json:"allowedRestores"`
-	WorkDir         string              `json:"workDir"`
-	DockerEnabled   bool                `json:"dockerEnabled"`
-	DockerAvailable bool                `json:"dockerAvailable"`
-	ScriptsEnabled  bool                `json:"scriptsEnabled"`
-	WatchdogReady   bool                `json:"watchdogReady"`
-	ProbedAt        string              `json:"probedAt"`
+	Roles           []string                 `json:"roles"`
+	OS              string                   `json:"os"`
+	Arch            string                   `json:"arch"`
+	Tools           map[string]ToolInfo      `json:"tools"`
+	AllowedSources  []string                 `json:"allowedSources"`
+	AllowedRepos    []string                 `json:"allowedRepos"`
+	AllowedRestores []string                 `json:"allowedRestores"`
+	WorkDir         string                   `json:"workDir"`
+	DockerEnabled   bool                     `json:"dockerEnabled"`
+	DockerAvailable bool                     `json:"dockerAvailable"`
+	ScriptsEnabled  bool                     `json:"scriptsEnabled"`
+	WatchdogReady   bool                     `json:"watchdogReady"`
+	ProbedAt        string                   `json:"probedAt"`
+	Capture         *protocol.CaptureProfile `json:"capture,omitempty"`
 }
 
 // LoadOrCreateIdentity loads a persistent Ed25519 device identity or creates one on first run.
@@ -146,6 +150,7 @@ func ProbeCapabilities(ctx context.Context, cfg Config) Capabilities {
 		DockerAvailable: dockerAvail,
 		ScriptsEnabled:  cfg.EnableScripts,
 		WatchdogReady:   watchdogReady,
+		Capture:         cfg.Capture,
 		ProbedAt:        time.Now().UTC().Format(time.RFC3339),
 	}
 }

@@ -2,6 +2,12 @@
 
 [设计目录](README.md) · [可执行核心 DDL](reference/core.sql) · [调度规则](03-scheduler.md)
 
+## v12 升级：独立的远端手动备份记录
+
+`0012_remote_captures.sql` 新增 `remote_captures`，不迁移本机仓库、不启用旧任务、不保存密码或工具输出。记录所有者、节点、代次、发起连接、目录、原生 ID、请求键、状态、创建与结束时间、结果序号及成功快照 ID。请求键按所有者和节点唯一。`finished_at IS NULL` 的两条部分唯一索引分别独占节点与原生仓库 ID；`unknown` 也占用。已在 `repositories` 登记的同 ID 不予派发，远端占用中也禁止本机登记同 ID。设备上其他程序及外部挂载仍需管理员隔离。
+
+预留与审计同事务，确认接受后先提交 `running` 再传 start；网络与 Restic 不在数据库事务内。写入可确认的成功或失败结果与释放占用原子完成。记录不产生 `flows`、`jobs`、`batches` 或 `replicas`，不得当作面板可恢复证据。见[对账约定](04-agent.md#profile-capture)。升级前备份数据库和密钥；回退须恢复升级前的配套备份，不能用旧版打开 v12，且须单独核对远端未决任务。
+
 ## v11 升级：失败复制的重试时点
 
 `0011_copy_retries.sql` 为 `deliveries` 增加 `retry_count`（已启动的自动重试次数，不含首次和手动补传）与 `retry_at`（可再次派发的 UTC 毫秒时点）。升级后均为 0 和 NULL，不激活历史失败项，不改已有时钟。回退须恢复升级前的数据库和配套密钥，旧程序不能直接打开 v11。

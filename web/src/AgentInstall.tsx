@@ -230,7 +230,7 @@ function InstallDialog({ version, onClose }: { version?: string; onClose: () => 
       </label>
       {address && !panel ? <p className="banner warn" role="alert">请输入 HTTPS 域名或 IPv4 地址，可带端口。不能使用本机回环地址、路径、账号或参数。</p>
         : <p className="hint">请确认目标设备能访问此 HTTPS 地址，并且代理支持 WebSocket。本机备份不需要安装 Agent。</p>}
-      <p className="hint">远程设备目前支持注册、心跳和对账，暂不执行远程备份。</p>
+      <p className="hint">接入只建立连接。要从设备页手动备份，还需在远端 Agent 上单独指定源目录、已有仓库及原生 ID，密码留在设备上。</p>
       <div className="space-between agent-footer">
         <a href="https://github.com/ACnoway/duobei/blob/master/docs/AGENT_INSTALL.md" target="_blank" rel="noreferrer">安装与升级说明</a>
         <button type="submit" className="btn" disabled={!panel}>下一步：{windows ? '下载安装包' : compose ? '获取 compose.yml' : '获取部署命令'}</button>

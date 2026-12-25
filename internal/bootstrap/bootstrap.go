@@ -114,6 +114,9 @@ func RunServer(ctx context.Context, cfg ServerConfig) error {
 	}
 
 	apiSrv := api.NewServer(db, authSvc, v, resticEng, runner, agentCfg, webFS)
+	if err := apiSrv.Gateway().RecoverSessions(ctx); err != nil {
+		return fmt.Errorf("recover agent sessions: %w", err)
+	}
 	runner.SetCaptureNotifier(func() { apiSrv.Broker().Publish("capture.changed", nil) })
 	if cfg.Paused {
 		if err := apiSrv.SetPaused(ctx, true, "disaster_recovery_rebuild_mode"); err != nil {

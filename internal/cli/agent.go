@@ -19,7 +19,9 @@ import (
 	"syscall"
 
 	"github.com/ACnoway/duobei/internal/agent"
+	"github.com/ACnoway/duobei/internal/engine"
 	"github.com/ACnoway/duobei/internal/hooks"
+	"github.com/ACnoway/duobei/internal/protocol"
 	"github.com/ACnoway/duobei/internal/version"
 )
 
@@ -38,6 +40,10 @@ func RunAgent(ctx context.Context, args []string) error {
 	sources := fs.String("allowed-sources", EnvOr("DUOBEI_ALLOWED_SOURCES", "/srv,/var/www,/data"), "Comma-separated allowed source roots")
 	repos := fs.String("allowed-repos", EnvOr("DUOBEI_ALLOWED_REPOS", "/var/lib/duobei/repos,/srv/backups"), "Comma-separated allowed repository roots")
 	restores := fs.String("allowed-restores", EnvOr("DUOBEI_ALLOWED_RESTORES", "/var/lib/duobei/restores"), "Comma-separated allowed restore roots")
+	var profile protocol.CaptureProfile
+	fs.StringVar(&profile.Source, "capture-source", "", "Opt in to backup of this absolute local directory (requires --capture-repo and --capture-native-id)")
+	fs.StringVar(&profile.Repo, "capture-repo", "", "Absolute existing local Restic repository; put its password in a private <state-dir>/capture.password file")
+	fs.StringVar(&profile.NativeID, "capture-native-id", "", "Pinned Restic repository ID (64 lowercase hexadecimal characters)")
 	enableDocker := fs.Bool("enable-docker", EnvBool("DUOBEI_ENABLE_DOCKER"), "Enable Docker maintenance capability")
 	enableScripts := fs.Bool("enable-scripts", EnvBool("DUOBEI_ENABLE_SCRIPTS"), "Enable custom scripts capability")
 	serverURL := fs.String("server", EnvOr("DUOBEI_SERVER_URL", ""), "Control plane URL for outbound WSS connection (e.g. https://panel.example.com)")
@@ -55,6 +61,15 @@ func RunAgent(ctx context.Context, args []string) error {
 	}
 	if fs.NArg() != 0 {
 		return errors.New("unexpected agent arguments")
+	}
+	var capture *protocol.CaptureProfile
+	fs.Visit(func(f *flag.Flag) {
+		if strings.HasPrefix(f.Name, "capture-") {
+			capture = &profile
+		}
+	})
+	if capture != nil && (profile.Source == "" || profile.Repo == "" || profile.NativeID == "") {
+		return errors.New("--capture-source, --capture-repo and --capture-native-id must be set together")
 	}
 	if *enrollToken == "" {
 		*enrollToken = os.Getenv("DUOBEI_ENROLL_TOKEN")
@@ -86,6 +101,7 @@ func RunAgent(ctx context.Context, args []string) error {
 		EnableDocker:    *enableDocker,
 		EnableScripts:   *enableScripts,
 		BinaryPath:      binPath,
+		Capture:         capture,
 	}
 	return runAgentService(ctx, func(ctx context.Context) error {
 		return run(ctx, cfg, *serverURL, *enrollToken, agent.TLSOptions{CAFile: *tlsCA, CertFile: *tlsCert, KeyFile: *tlsKey}, *probe)
@@ -98,6 +114,13 @@ func run(ctx context.Context, cfg agent.Config, serverURL, enrollToken string, t
 	}
 	if cfg.WorkDir == "" {
 		cfg.WorkDir = filepath.Join(cfg.StateDir, "work")
+	}
+	if tlsOpts.KeyFile != "" {
+		cfg.ProtectedPaths = append(cfg.ProtectedPaths, tlsOpts.KeyFile)
+	}
+	executor, err := engine.NewAgentCapture(cfg)
+	if err != nil {
+		return err
 	}
 	if err := os.MkdirAll(cfg.WorkDir, 0o750); err != nil {
 		return err
@@ -140,7 +163,7 @@ func run(ctx context.Context, cfg agent.Config, serverURL, enrollToken string, t
 	defer stop()
 
 	log.Printf("[duobei-agent] connecting outbound WSS to %s (deviceId=%s)", serverURL, id.DeviceID)
-	return agent.NewClient(serverURL, cfg, tlsOpts, nil).Run(runCtx)
+	return agent.NewClient(serverURL, cfg, tlsOpts, executor).Run(runCtx)
 }
 
 func SplitCSV(raw string) []string {

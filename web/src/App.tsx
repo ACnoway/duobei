@@ -13,6 +13,7 @@ import {
   SystemInfo,
 } from './api';
 import AgentInstall from './AgentInstall';
+import RemoteCapture from './RemoteCapture';
 import RecoveryOverview, { Destination } from './RecoveryOverview';
 import RunHistory, { RunSelection } from './RunHistory';
 import RepositoryDialog from './RepositoryDialog';
@@ -326,7 +327,7 @@ export default function App() {
   };
 
   const handleRevokeNode = async (node: NodeItem) => {
-    if (!window.confirm(`确定要停用「${node.name}」吗？停用后会立刻断开连接，以后也不能再连上来。`)) return;
+    if (!window.confirm(`确定要停用「${node.name}」吗？停用后会立刻断开连接，以后也不能再连上来。未确认的远端备份将继续占用仓库，无法通过该设备补交结果。`)) return;
     try {
       await apiFetch(`/nodes/${node.id}/revoke`, { method: 'POST' });
       refresh();
@@ -821,6 +822,7 @@ export default function App() {
                   </span>
                 </div>
                 <div className="mono-id mt-8">设备编号：{n.id}</div>
+                {!n.isLocal && <RemoteCapture node={n} onRefresh={refresh} />}
               </div>
             ))}
           </div>

@@ -729,6 +729,24 @@ code {
   color: #cfe0ff;
 }
 
+.remote-capture { border-top: 1px solid var(--border-strong); margin-top: 12px; padding-top: 12px; }
+.capture-config {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 8px 0 0;
+  font-size: 13px;
+}
+.capture-config dt { color: var(--muted); }
+.capture-config dd {
+  margin: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.remote-capture dialog .capture-config { margin-bottom: 14px; }
+
 .node-card {
   padding: 16px 18px;
   margin-top: 12px;

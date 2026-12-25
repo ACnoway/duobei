@@ -2,6 +2,8 @@
 
 [设计目录](README.md) · [样例流程](reference/flow.json) · [数据约束](02-data.md)
 
+「设备」中的[远端手动备份](04-agent.md#profile-capture)独立于下列本机流程，不消费或产生定时窗口、复制候选或自动重试。远端未知结果持续占用对应设备与仓库。
+
 <a id="local-clock"></a>
 
 ## 当前可运行：本机定时采集

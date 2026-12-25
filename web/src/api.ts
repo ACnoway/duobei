@@ -17,6 +17,20 @@ export interface SystemInfo {
   features: Record<string, boolean>;
 }
 
+export interface CaptureConfig {
+  source: string;
+  repo: string;
+  nativeId: string;
+}
+
+export interface RemoteCaptureItem extends CaptureConfig {
+  id: string;
+  state: 'offered' | 'running' | 'unknown' | 'succeeded' | 'failed';
+  createdAt: number;
+  finishedAt?: number;
+  snapshotId?: string;
+}
+
 export interface NodeItem {
   id: string;
   name: string;
@@ -31,6 +45,7 @@ export interface NodeItem {
     os: string;
     arch: string;
     tools: Record<string, { available: boolean; version?: string; path?: string }>;
+    capture?: CaptureConfig;
     allowedSources: string[];
     allowedRepos: string[];
     allowedRestores: string[];

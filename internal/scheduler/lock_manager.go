@@ -71,9 +71,10 @@ func (lm *LockManager) AcquireOrderedTx(ctx context.Context, tx *sql.Tx, attempt
 		maxConc = 2
 	}
 	if err := tx.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM attempts
-		WHERE node_id=? AND id<>? AND state IN ('offered','running','cancel_pending','unknown')
-	`, nodeID, attemptID).Scan(&activeCount); err != nil {
+		SELECT CASE WHEN EXISTS(SELECT 1 FROM remote_captures WHERE node_id=?1 AND finished_at IS NULL)
+ THEN ?3 ELSE count(*) END FROM attempts
+ WHERE node_id=?1 AND id<>?2 AND state IN ('offered','running','cancel_pending','unknown')
+	`, nodeID, attemptID, maxConc).Scan(&activeCount); err != nil {
 		return err
 	}
 	if activeCount >= maxConc {

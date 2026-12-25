@@ -9,9 +9,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -49,6 +49,7 @@ type EnrollmentResult struct {
 }
 
 type liveConn struct {
+	capture    *protocol.CaptureProfile
 	nodeID     string
 	generation int
 	connID     string
@@ -65,12 +66,14 @@ func (lc *liveConn) send(env protocol.Envelope) error {
 }
 
 type pendingOffer struct {
+	conn   *liveConn
 	nodeID string
 	epoch  int
 	ch     chan protocol.Envelope
 }
 
 type Gateway struct {
+	sessions sync.Map // authenticated node ID -> *sync.Mutex
 	db       *store.DB
 	serverID string
 	upgrader websocket.Upgrader
@@ -364,47 +367,9 @@ func (g *Gateway) HandleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	ws.SetReadLimit(maxControlBytes)
 
-	// 4. Register active session
-	now := store.NowMillis()
-	if len(hello.Capabilities) > 0 {
-		_, _ = g.db.SQL.ExecContext(r.Context(), `UPDATE nodes SET capabilities_json=?, seen_at=?, address=? WHERE id=?`,
-			string(hello.Capabilities), now, r.RemoteAddr, hello.NodeID)
-	} else {
-		_, _ = g.db.SQL.ExecContext(r.Context(), `UPDATE nodes SET seen_at=?, address=? WHERE id=?`, now, r.RemoteAddr, hello.NodeID)
-	}
-	_, _ = g.db.SQL.ExecContext(r.Context(), `
-		INSERT INTO device_sessions(connection_id, node_id, generation, remote_addr, connected_at, last_heartbeat_at)
-		VALUES(?,?,?,?,?,?)
-	`, connID, hello.NodeID, generation, r.RemoteAddr, now, now)
-
-	lc := &liveConn{
-		nodeID:     hello.NodeID,
-		generation: generation,
-		connID:     connID,
-		ws:         ws,
-		closed:     make(chan struct{}),
-	}
-
-	g.mu.Lock()
-	if old, ok := g.conns[hello.NodeID]; ok {
-		_ = old.ws.Close()
-	}
-	g.conns[hello.NodeID] = lc
-	g.mu.Unlock()
-
-	defer func() {
-		close(lc.closed)
-		g.mu.Lock()
-		if cur, ok := g.conns[hello.NodeID]; ok && cur == lc {
-			delete(g.conns, hello.NodeID)
-		}
-		g.mu.Unlock()
-		_, _ = g.db.SQL.ExecContext(context.Background(), `UPDATE device_sessions SET disconnected_at=? WHERE connection_id=?`, store.NowMillis(), connID)
-		// Mark any running attempts on this disconnected node as unknown so conflict locks stay held until reconciliation!
-		_, _ = g.db.SQL.ExecContext(context.Background(), `UPDATE attempts SET state='unknown' WHERE node_id=? AND state IN ('offered','running')`, hello.NodeID)
-		g.broadcast("node.offline", map[string]any{"nodeId": hello.NodeID, "connectionId": connID})
-	}()
-
+	// Ready must precede any offer on the wire. Session activation rechecks
+	// revocation before publishing this socket or processing buffered frames.
+	lc := &liveConn{nodeID: hello.NodeID, generation: generation, connID: connID, ws: ws, closed: make(chan struct{})}
 	ready := protocol.ReadyPayload{
 		NodeID:       hello.NodeID,
 		Generation:   generation,
@@ -418,6 +383,10 @@ func (g *Gateway) HandleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := g.activate(r.Context(), lc, r.RemoteAddr, hello.Capabilities); err != nil {
+		return
+	}
+	defer g.disconnect(lc)
 	g.broadcast("node.online", map[string]any{"nodeId": hello.NodeID, "connectionId": connID})
 
 	// 5. Message loop (60s read deadline)
@@ -427,6 +396,12 @@ func (g *Gateway) HandleConnect(w http.ResponseWriter, r *http.Request) {
 		if err := ws.ReadJSON(&env); err != nil {
 			return
 		}
+		g.mu.RLock()
+		current := g.conns[lc.nodeID] == lc
+		g.mu.RUnlock()
+		if !current {
+			return
+		}
 		g.handleMessage(r.Context(), lc, env)
 	}
 }
@@ -434,6 +409,9 @@ func (g *Gateway) HandleConnect(w http.ResponseWriter, r *http.Request) {
 func (g *Gateway) handleMessage(ctx context.Context, lc *liveConn, env protocol.Envelope) {
 	// v1 allows these envelope fields to be omitted. They never establish identity.
 	if (env.NodeID != "" && env.NodeID != lc.nodeID) || (env.Generation != 0 && env.Generation != lc.generation) {
+		return
+	}
+	if (strings.HasPrefix(env.AttemptID, "rc_") || env.Type == protocol.TypeReconcileReport) && (env.V != protocol.ProtocolVersion || env.NodeID != lc.nodeID || env.Generation != lc.generation) {
 		return
 	}
 	now := store.NowMillis()
@@ -453,7 +431,7 @@ func (g *Gateway) handleMessage(ctx context.Context, lc *liveConn, env protocol.
 		po, ok := g.pendingOffers[env.AttemptID]
 		current := g.conns[lc.nodeID] == lc
 		g.mu.RUnlock()
-		if ok && current && po.nodeID == lc.nodeID && po.epoch == env.Epoch {
+		if ok && current && (po.conn == nil || po.conn == lc) && po.nodeID == lc.nodeID && po.epoch == env.Epoch {
 			select {
 			case po.ch <- env:
 			default:
@@ -461,6 +439,9 @@ func (g *Gateway) handleMessage(ctx context.Context, lc *liveConn, env protocol.
 		}
 
 	case protocol.TypeLeaseRenew:
+		if strings.HasPrefix(env.AttemptID, "rc_") {
+			return
+		} // profile reservations never expire
 		// Reject stale generation or revoked device
 		var gen int
 		var revoked sql.NullInt64
@@ -490,7 +471,7 @@ func (g *Gateway) handleMessage(ctx context.Context, lc *liveConn, env protocol.
 		}
 		_ = lc.send(protocol.Envelope{
 			V: 1, Type: protocol.TypeAck, MessageID: store.NewID("msg"),
-			AttemptID: env.AttemptID, Payload: mustRaw(protocol.AckPayload{AckSeq: env.Seq, Duplicate: dup, MessageID: env.MessageID}),
+			NodeID: lc.nodeID, Generation: lc.generation, Epoch: env.Epoch, AttemptID: env.AttemptID, Payload: mustRaw(protocol.AckPayload{AckSeq: env.Seq, Duplicate: dup, MessageID: env.MessageID}),
 		})
 
 	case protocol.TypeReconcileReport:
@@ -504,21 +485,15 @@ func (g *Gateway) handleMessage(ctx context.Context, lc *liveConn, env protocol.
 		}
 		_ = lc.send(protocol.Envelope{
 			V: 1, Type: protocol.TypeReconcileResolve, MessageID: store.NewID("msg"),
-			NodeID: lc.nodeID, Payload: mustRaw(protocol.ReconcileResolvePayload{Resolutions: resolutions}),
+			NodeID: lc.nodeID, Generation: lc.generation, Payload: mustRaw(protocol.ReconcileResolvePayload{Resolutions: resolutions}),
 		})
 	}
 }
 
-// DispatchOfferAndStart sends task.offer, waits for task.accept, then delivers task.start with ephemeral secrets.
-func (g *Gateway) DispatchOfferAndStart(ctx context.Context, nodeID, attemptID string, epoch int, offer protocol.TaskOfferPayload, start protocol.TaskStartPayload) error {
-	g.mu.RLock()
-	lc, ok := g.conns[nodeID]
-	g.mu.RUnlock()
-	if !ok {
-		return ErrNodeOffline
-	}
-
-	po := &pendingOffer{nodeID: nodeID, epoch: epoch, ch: make(chan protocol.Envelope, 1)}
+// offer waits for acceptance from this exact connection. It never sends start.
+func (g *Gateway) offer(ctx context.Context, lc *liveConn, attemptID string, epoch int, offer protocol.TaskOfferPayload) error {
+	nodeID := lc.nodeID
+	po := &pendingOffer{conn: lc, nodeID: nodeID, epoch: epoch, ch: make(chan protocol.Envelope, 1)}
 	g.mu.Lock()
 	if _, exists := g.pendingOffers[attemptID]; exists {
 		g.mu.Unlock()
@@ -543,20 +518,17 @@ func (g *Gateway) DispatchOfferAndStart(ctx context.Context, nodeID, attemptID s
 	select {
 	case resp := <-po.ch:
 		if resp.Type == protocol.TypeTaskReject {
-			return fmt.Errorf("agent rejected task: %s", string(resp.Payload))
+			return store.ErrConflict
 		}
+	case <-lc.closed:
+		return ErrNodeOffline
 	case <-time.After(15 * time.Second):
 		return errors.New("timed out waiting for agent task.accept")
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 
-	// Send task.start with ephemeral secrets (never persisted in events table).
-	return lc.send(protocol.Envelope{
-		V: protocol.ProtocolVersion, Type: protocol.TypeTaskStart, MessageID: store.NewID("msg"),
-		NodeID: nodeID, Generation: lc.generation, AttemptID: attemptID, Epoch: epoch,
-		Payload: mustRaw(start),
-	})
+	return nil
 }
 
 // CancelRemote sends task.cancel to a connected agent.
@@ -569,28 +541,36 @@ func (g *Gateway) CancelRemote(nodeID, attemptID string) error {
 	}
 	return lc.send(protocol.Envelope{
 		V: 1, Type: protocol.TypeTaskCancel, MessageID: store.NewID("msg"),
-		NodeID: nodeID, Generation: lc.generation, AttemptID: attemptID,
+		NodeID: nodeID, Generation: lc.generation, AttemptID: attemptID, Epoch: 1,
 	})
 }
 
 // RevokeNode increments node generation, marks revoked_at, and disconnects any active WebSocket session.
 func (g *Gateway) RevokeNode(ctx context.Context, actorID, nodeID, reqID string) error {
-	now := store.NowMillis()
-	res, err := g.db.SQL.ExecContext(ctx, `
-		UPDATE nodes SET generation = generation + 1, revoked_at = ? WHERE id = ?
-	`, now, nodeID)
+	lock := g.sessionLock(nodeID)
+	lock.Lock()
+	err := g.db.WithTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE nodes SET generation=generation+1,revoked_at=? WHERE id=? AND owner_id=? AND is_local=0 AND revoked_at IS NULL`, store.NowMillis(), nodeID, actorID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return store.ErrNotFound
+		}
+		return endSessions(ctx, tx, nodeID)
+	})
 	if err != nil {
+		lock.Unlock()
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return store.ErrNotFound
-	}
 	g.mu.Lock()
-	if lc, ok := g.conns[nodeID]; ok {
-		_ = lc.ws.Close()
-		delete(g.conns, nodeID)
-	}
+	lc := g.conns[nodeID]
+	delete(g.conns, nodeID)
 	g.mu.Unlock()
+	lock.Unlock()
+	if lc != nil {
+		_ = lc.ws.Close()
+	}
 	_ = g.db.RecordAudit(ctx, actorID, "node.revoke", nodeID, "allow", reqID)
 	g.broadcast("node.revoked", map[string]any{"nodeId": nodeID})
 	return nil

@@ -11,7 +11,6 @@ try {
   const page = await browser.newPage();
   page.setDefaultTimeout(5000);
   const button = name => page.getByRole('button', { name, exact: true });
-  const submissions = [];
   const previews = [];
   const publications = [];
   const prototypes = [];
@@ -27,6 +26,8 @@ try {
     { id: 'last', phase: 'finally', nodeId: 'local', name: '结束', activeRev: 3 },
     { id: 'remote-script', phase: 'pre', nodeId: 'other', name: '其他设备', activeRev: 1 },
   ];
+  const cloud = { id: 'cloud', name: '异地库', locator: 'rclone:test:backups/site', canWrite: true, nativeId: 'native-cloud' };
+  const timedCloud = { id: 'cloud-timed', name: '归档库', locator: 'rclone:test:backups/archive', canWrite: true, rcloneRootAllowed: true };
   const task = { id: 'flow', name: '站点', activeRev: 1, steps: [{
     id: 'capture', op: 'capture', runnerId: 'local', targetId: 'repo', schedule: { trigger: 'manual' },
     config: { paths: ['/demo'], hooks: { pre: { id: 'first', rev: 1 } } },
@@ -42,7 +43,10 @@ try {
     if (path === '/nodes') return reply({ items: [{ id: 'local', isLocal: true, name: '本机', capabilities: { scriptsEnabled: true } }] });
     if (path === '/repositories') return reply({ items: [
       { id: 'repo', name: '测试仓库', canWrite: true }, { id: 'target', name: '第二硬盘', canWrite: true },
-      { id: 'cloud', name: '网盘', locator: 'rclone:test:backup', canWrite: true },
+      cloud, timedCloud,
+      { id: 'cloud-denied', name: '旧网盘', locator: 'rclone:test:backups/old', canWrite: true, rcloneRootAllowed: false },
+      { id: 'cloud-ro', name: '只读库', locator: 'rclone:test:backups/readonly', canWrite: false, rcloneRootAllowed: true },
+      { id: 'cloud-alias', name: '异地库别名', locator: 'rclone:other:backups/site', canWrite: true, nativeId: 'native-cloud' },
       { id: 'interval', name: '增量盘', canWrite: true }, { id: 'calendar', name: '轮换盘', canWrite: true },
       { id: 'cron', name: '每日盘', canWrite: true },
     ] });
@@ -77,7 +81,8 @@ try {
       task.enabled = !task.enabled;
       return reply({}); // Pausing intentionally retains branch nextAt.
     }
-    if (path === '/flows/flow' && request.postDataJSON().steps.length >= 2) {
+    if (path === '/flows/flow') {
+      assert.equal(request.method(), 'PUT');
       assert.equal(request.headers()['if-match'], `"v${task.activeRev}"`);
       publications.push(request.postDataJSON());
       Object.assign(task, request.postDataJSON(), { activeRev: task.activeRev + 1, enabled: false });
@@ -95,12 +100,8 @@ try {
     }
     if (path === '/flows') return reply({ items: [task, ...prototypes] });
     if (path === '/flows/flow/layout') return reply({ layoutRev: 0, layout: {} });
-    if (path === '/flows/preview' || path === '/flows/flow') {
+    if (path === '/flows/preview') {
       const spec = request.postDataJSON();
-      if (spec.steps.length === 1) {
-        submissions.push(spec.steps[0].config.hooks);
-        return reply({ flow: task, rev: 2 });
-      }
       previews.push(spec);
       const schedulePreviews = {};
       for (const step of spec.steps) {
@@ -125,11 +126,17 @@ try {
   await button('流程图视图').click();
   if (!await hooks.evaluate(el => el.open)) await hooks.locator('summary').click();
   assert.equal(await selects.last().inputValue(), 'last');
+  await page.getByLabel('保存到哪个仓库').selectOption('cloud');
+  await page.getByLabel('多久备份一次').selectOption('interval');
   await button('保存并发布').click();
-  await button('编辑').waitFor();
+  await button('开启定时').click();
+  await button('暂停定时').waitFor();
   const expected = { pre: { id: 'first', rev: 1 }, finally: { id: 'last', rev: 3 } };
-  assert.deepEqual(submissions, [expected, expected]);
-  console.log('Task scripts: device filtering, pinned version, library round-trip, canvas and publication passed');
+  assert.deepEqual(previews.at(-1).steps[0].config.hooks, expected);
+  assert.deepEqual(publications.at(-1), previews.at(-1));
+  assert.equal(task.steps[0].targetId, 'cloud');
+  assert.equal(task.defaults.copyRetries, undefined);
+  console.log('Task scripts: device filtering, pinned version, library round-trip, canvas and direct cloud backup passed');
 
   delete task.steps[0].config.hooks;
   task.steps[0].schedule = { trigger: 'interval', seconds: 3600 };
@@ -139,7 +146,25 @@ try {
   await button('编辑').click();
   const copyRetries = page.getByLabel('复制失败自动重试次数');
   assert.equal(await copyRetries.count(), 0);
+  const fields = page.locator('section.step-fields').last();
+  const source = fields.getByLabel('从哪个仓库读取');
+  const target = fields.getByLabel('保存到哪个仓库');
+  const sourceWarning = page.getByText(/网盘不能作为复制源.*本机硬盘/);
   await button('加一步').click();
+  assert.equal(await source.inputValue(), ''); // Never inherit a cloud capture as the source.
+  await sourceWarning.waitFor();
+  assert.equal(await button('预览时间表').isDisabled(), true);
+  await button('流程图视图').click();
+  await sourceWarning.waitFor();
+  assert.equal(await button('保存并发布').isDisabled(), true);
+  assert.equal(await source.locator('option[value=cloud]').isDisabled(), true);
+  assert.equal(await target.locator('option[value=cloud-ro]').isDisabled(), true);
+  await button('移除').click();
+  await target.selectOption('repo');
+  await button('表单视图').click();
+  await button('加一步').click();
+  assert.equal(await source.inputValue(), 'repo');
+  assert.equal(await target.inputValue(), 'target');
   assert.equal(await copyRetries.inputValue(), '0');
   assert.deepEqual(await copyRetries.locator('option').evaluateAll(opts => opts.map(o => o.value)), ['0', '1', '2', '3']);
   await page.getByText(/Restic 临时锁冲突.*30 秒.*翻倍.*手动补传失败不自动重试/).waitFor();
@@ -161,7 +186,7 @@ try {
   await button('编辑').click();
   await page.getByLabel('时区', { exact: true }).fill('Asia/Tokyo');
   await button('加一步').click();
-  const fields = page.locator('section.step-fields').last();
+  assert.equal(await target.inputValue(), 'interval'); // Skip writable clouds listed ahead of the next disk.
   const trigger = fields.getByLabel('何时复制');
   const selection = fields.getByLabel('复制哪些版本');
   await trigger.selectOption('interval');
@@ -179,12 +204,38 @@ try {
   await fields.getByLabel('Cron 时间表').fill('15 2 * * *');
   await selection.selectOption('last_per_day');
   await page.locator('.react-flow__node').filter({ hasText: '每日盘' }).filter({ hasText: '每天最后一份' }).waitFor();
+  await button('加一步').click();
+  assert.equal(await target.inputValue(), ''); // No disks left; uploading requires an explicit choice.
+  assert.equal(await button('保存并发布').isDisabled(), true);
+  assert.equal(await source.inputValue(), 'repo');
+  await target.selectOption('cloud');
+  const uploadWarning = page.getByText(/目标网盘：异地库.*会上传.*可写的独立仓库.*目标不可用时不会自动初始化/);
+  await uploadWarning.waitFor();
+  await page.locator('.react-flow__node').filter({ hasText: /异地库（网盘 · 会上传）.*上一步完成后/s }).waitFor();
+  await button('表单视图').click();
+  await uploadWarning.waitFor();
+  assert.equal(await target.inputValue(), 'cloud');
+  assert.equal(await source.locator('option[value=cloud]').isDisabled(), true);
+  assert.equal(await target.locator('option[value=cloud-ro]').isDisabled(), true);
+  await button('加一步').click();
+  assert.equal(await target.inputValue(), '');
+  await target.selectOption('cloud');
+  await page.getByText(/此计划暂不能开启定时.*目标仓库不能重复/).waitFor();
+  await target.selectOption('cloud-timed');
+  await trigger.selectOption('interval');
+  await selection.selectOption('latest_in_window');
+  await button('流程图视图').click();
+  assert.equal(await target.inputValue(), 'cloud-timed');
   await button('预览时间表').click();
   await page.getByText('执行预览', { exact: true }).waitFor();
-  assert.equal(await page.getByText(/接下来 1 次选版时间/).count(), 3);
+  await page.getByText(/复制到 归档库（网盘 · 会上传）.*每个时段最后一份/).waitFor();
+  await page.getByText(/复制到 异地库（网盘 · 会上传）.*上一步完成后/).waitFor();
+  assert.equal(await page.getByText(/接下来 1 次选版时间/).count(), 4);
   const previewSpec = previews.at(-1);
   assert.deepEqual(previewSpec.defaults, { timezone: 'Asia/Tokyo', missed: 'merge', retries: 5, copyRetries: 3 });
   const expectedCopies = [
+    ['cloud', 'every', { trigger: 'on_success', select: 'all' }],
+    ['cloud-timed', 'selected', { trigger: 'interval', seconds: 21600, select: 'latest_in_window', selectionWindow: 'since_previous' }],
     ['interval', 'every', { trigger: 'interval', seconds: 7200, select: 'all', selectionWindow: 'since_previous' }],
     ['calendar', 'selected', { trigger: 'calendar', seconds: 259200, select: 'latest_in_window', selectionWindow: 'since_previous' }],
     ['cron', 'selected', { trigger: 'cron', expr: '15 2 * * *', select: 'last_per_day', selectionWindow: 'closed_days' }],
@@ -202,13 +253,46 @@ try {
   assert.equal(await page.getByText(/下次选版/).count(), 0);
   await button('开启定时').click();
   await button('暂停定时').waitFor();
-  assert.equal(await page.getByText(/下次选版：.*2030/).count(), 3);
-  assert.equal(await page.getByText('候选 4 批').count(), 3);
+  assert.equal(await page.getByText(/下次选版：.*2030/).count(), 4);
+  assert.equal(await page.getByText('候选 4 批').count(), 4);
+  await page.getByText(/复制到 归档库（网盘 · 会上传）.*下次选版/).waitFor();
+  await page.getByText(/复制到 异地库（网盘 · 会上传）.*上一步完成后/).waitFor();
   await page.getByText('选版延迟：cron').waitFor();
+
+  // Directory access and write grants can be withdrawn independently while a task remains enabled.
+  cloud.rcloneRootAllowed = false;
+  timedCloud.canWrite = false;
+  await page.reload();
+  await button('备份任务').click();
+  const branchLine = name => page.locator('.muted-line').filter({ hasText: `复制到 ${name}` });
+  await branchLine('异地库').getByText(/网盘目录授权已移除.*恢复授权后仍启用的任务会上传积压批次/).waitFor();
+  await branchLine('归档库').getByText(/网盘仓库写入授权已移除.*上传积压批次/).waitFor();
+  assert.equal(await page.getByText(/上传积压批次/).count(), 2);
   await button('暂停定时').click();
+  await page.getByText(/当前配置不支持自动定时.*授权已移除/).waitFor();
+  assert.equal(await button('开启定时').count(), 0);
+  assert.equal(await page.getByText(/上传积压批次/).count(), 0);
+  timedCloud.canWrite = true;
+  await page.reload();
+  await button('备份任务').click();
+  await page.getByText(/当前配置不支持自动定时.*异地库.*网盘目录授权已移除/).waitFor();
+  assert.equal(await button('开启定时').count(), 0);
+  await button('编辑').click();
+  for (const select of await page.getByLabel('保存到哪个仓库').all()) {
+    assert.equal(await select.locator('option[value=cloud]').isDisabled(), true);
+    assert.equal(await select.locator('option[value=cloud-timed]').isEnabled(), true);
+  }
+  assert.equal(await button('保存并发布').isDisabled(), true);
+  await button('流程图视图').click();
+  await page.getByText(/异地库.*网盘目录授权已移除/).waitFor();
+  assert.equal(await button('预览时间表').isDisabled(), true);
+  cloud.rcloneRootAllowed = true;
+  await page.reload();
+  await button('备份任务').click();
   await button('开启定时').waitFor();
+  console.log('Cloud grants: narrowing warns on each active branch, permits pause and blocks reactivation until restored');
   assert.equal(await page.getByText(/下次选版/).count(), 0);
-  assert.equal(await page.getByText('候选 4 批').count(), 3);
+  assert.equal(await page.getByText('候选 4 批').count(), 4);
   await button('编辑').click();
   assert.equal(await copyRetries.inputValue(), '3');
   await copyRetries.selectOption('0');
@@ -246,12 +330,20 @@ try {
   assert.deepEqual(converted.config, { mode: 'online', obligation: 'every' });
   console.log('Prototype copy: incompatible settings preserved until explicit conversion passed');
 
-  const immediateBranch = task.steps.find(s => s.schedule.trigger === 'on_success');
+  const immediateBranch = task.steps.find(s => s.targetId === 'cloud');
   delete immediateBranch.schedule.select;
   delete immediateBranch.config.obligation; // Old on_success defaults remain eligible.
   for (const [id, mutate] of Object.entries({
     duplicate: copy => { copy.targetId = 'target'; },
-    cloud: copy => { copy.targetId = 'cloud'; },
+    duplicateCloud: copy => { copy.targetId = 'cloud-alias'; },
+    readonly: copy => { copy.targetId = 'cloud-ro'; },
+    deniedDirect: (_, flow) => {
+      const capture = flow.steps.find(s => s.op === 'capture');
+      flow.steps = [{ ...capture, targetId: 'cloud-denied' }];
+    },
+    missing: copy => { copy.targetId = 'detached'; },
+    cloudSource: copy => { copy.sourceId = 'cloud'; },
+    cloudCapture: (_, flow) => { flow.steps.find(s => s.op === 'capture').targetId = 'cloud-alias'; },
     indirect: copy => { copy.requires = [immediateBranch.id]; },
     remote: copy => { copy.runnerId = 'other'; },
     mismatch: copy => { copy.config.obligation = 'selected'; },
@@ -265,10 +357,16 @@ try {
   await button('备份任务').click();
   await button('开启定时').waitFor();
   assert.equal(await page.getByText(/当前配置不支持自动定时/).count(), prototypes.length);
-  console.log('Activation guards: old on-success defaults accepted; incompatible branches gated');
+  assert.equal(await sourceWarning.count(), 2);
+  assert.equal(await page.getByText(/当前配置不支持自动定时.*目标仓库不能重复/).count(), 2);
+  await page.locator('.list-entry').filter({ hasText: 'cloudSource' }).getByRole('button', { name: '编辑' }).click();
+  await sourceWarning.waitFor();
+  assert.equal(await button('保存并发布').isDisabled(), true);
+  assert.equal(await button('预览时间表').isDisabled(), true);
+  console.log('Activation guards: old on-success defaults accepted; cloud sources, inaccessible and duplicate targets gated');
 
   const current = {
-    flowRev: task.activeRev, stepId: immediateBranch.id, batchId: 'current-batch', sourceRepoId: 'repo', targetRepoId: 'target',
+    flowRev: task.activeRev, stepId: immediateBranch.id, batchId: 'current-batch', sourceRepoId: 'repo', targetRepoId: 'cloud',
     capturedAt: Date.UTC(2026, 4, 1), retryCount: 1, retryAt: Date.UTC(2031, 4, 1),
   };
   const old = { flowRev: 1, stepId: 'removed-step', batchId: 'old-batch', sourceRepoId: 'old-source', targetRepoId: 'cron',
@@ -329,8 +427,9 @@ try {
     prompts.push(prompt.message());
     if (confirm) await prompt.accept(); else await prompt.dismiss();
   });
+  await dialog.locator('.list-entry').filter({ hasText: 'current-batch' }).getByText(/异地库.*rclone:test:backups\/site.*会上传备份数据/).waitFor();
   await retry.click();
-  assert.match(prompts.at(-1), /站点.*current-batch.*\n测试仓库.*第二硬盘.*\n不会重新采集.*手动接管后.*不再自动重试/);
+  assert.match(prompts.at(-1), /站点.*current-batch.*\n测试仓库.*异地库.*rclone:test:backups\/site.*会上传备份数据.*\n不会重新采集.*手动接管后.*不再自动重试/);
   assert.equal(replications.length, 0);
   confirm = true;
   replicationStatus = 409;
@@ -338,7 +437,7 @@ try {
   await dialog.getByText(/忙碌或批次状态已变化/).waitFor();
   await dialog.getByText(/下次自动重试：.*2031/).waitFor();
   assert.deepEqual(replications, [{ flowId: 'flow', flowRev: task.activeRev, stepId: current.stepId, batchId: 'current-batch',
-    sourceRepoId: 'repo', targetRepoId: 'target', mode: 'online', retryFailedOnly: true }]);
+    sourceRepoId: 'repo', targetRepoId: 'cloud', mode: 'online', retryFailedOnly: true }]);
   replicationStatus = 422;
   delete current.retryAt; // A manual attempt took over, even though the copy failed.
   await retry.click();
@@ -394,6 +493,24 @@ try {
     sourceRepoId: 'old-source', targetRepoId: 'cron', mode: 'online', retryFailedOnly: true });
   assert.equal(await button('手动补传').count(), 0);
   await close();
+
+  // Resolve old targets from the failure itself, not from the current plan (which has no copies).
+  failures.set('archive', [
+    { ...old, batchId: 'removed-root', targetRepoId: 'cloud-denied' },
+    { ...old, batchId: 'removed-write', targetRepoId: 'cloud-ro' },
+    old,
+  ]);
+  await open('历史任务').click();
+  const failedRow = id => dialog.locator('.list-entry').filter({ hasText: id });
+  await failedRow('removed-root').getByText(/rclone:test:backups\/old.*会上传备份数据/).waitFor();
+  await failedRow('removed-root').getByText(/网盘目录授权已移除.*不能手动补传/).waitFor();
+  await failedRow('removed-write').getByText(/网盘仓库写入授权已移除.*不能手动补传/).waitFor();
+  for (const id of ['removed-root', 'removed-write']) {
+    assert.equal(await failedRow(id).getByRole('button', { name: '手动补传' }).isDisabled(), true);
+  }
+  assert.equal(await failedRow('old-batch').getByRole('button', { name: '手动补传' }).isEnabled(), true);
+  await close();
+  console.log('Cloud retries: address and upload confirmation, per-target grants and historical failures passed');
 
   // Completing a closed request refreshes only a reopened dialog for that same task and page.
   await open('站点').click();

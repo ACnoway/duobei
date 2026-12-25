@@ -76,6 +76,8 @@ export interface RepoItem {
   endpointId: string;
   name: string;
   locator: string;
+  /** Server root allowlist only; not a check of Rclone credentials or availability. */
+  rcloneRootAllowed?: boolean;
   physicalKey: string;
   nativeId?: string;
   origin: 'managed' | 'imported';

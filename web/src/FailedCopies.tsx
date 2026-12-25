@@ -9,6 +9,25 @@ export function copyKey(flowId: string, item: FailedCopy) {
   return JSON.stringify([flowId, item.flowRev, item.stepId, item.batchId, item.sourceRepoId, item.targetRepoId]);
 }
 
+export function isCloud(repo?: RepoItem) {
+  return repo?.locator?.startsWith('rclone:');
+}
+
+export function cloudRootDenied(repo?: RepoItem) {
+  return isCloud(repo) && repo?.rcloneRootAllowed === false;
+}
+
+export function cloudWriteIssue(repo?: RepoItem) {
+  if (cloudRootDenied(repo)) return '网盘目录授权已移除';
+  if (isCloud(repo) && repo?.canWrite === false) return '网盘仓库写入授权已移除';
+  return '';
+}
+
+function targetIssue(repo?: RepoItem) {
+  if (!repo) return '未找到目标仓库，请刷新后核对';
+  return cloudWriteIssue(repo) || (!repo.canWrite ? '目标仓库不可写' : '');
+}
+
 function retryLabel(item: FailedCopy, flow: FlowItem) {
   if (item.flowRev !== flow.activeRev) return '旧版，仅可手动补传';
   if (!item.retryAt) return '无待执行的自动重试';
@@ -45,9 +64,11 @@ export default function FailedCopies({ flow, repos, blocked, sending, refreshKey
     return () => controller.abort();
   }, [flow.id, flow.activeRev, cursors, refreshKey]);
 
-  const repoLabel = (id: string) => {
+  const repoLabel = (id: string, target = false) => {
     const repo = repos.find(r => r.id === id);
-    return repo ? `${repo.name}（${id}）` : id;
+    if (!repo) return id;
+    const label = `${repo.name}（${id}）`;
+    return isCloud(repo) ? `${label} · 网盘 ${repo.locator}${target ? '（补传会上传备份数据）' : ''}` : label;
   };
 
   const changePage = (stack: string[]) => {
@@ -57,9 +78,9 @@ export default function FailedCopies({ flow, repos, blocked, sending, refreshKey
   };
 
   const retry = async (item: FailedCopy) => {
-    if (blocked || sending.has(copyKey(flow.id, item))) return;
     const { flowRev, stepId, batchId, sourceRepoId, targetRepoId } = item;
-    if (!window.confirm(`确认补传「${flow.name}」第 ${flowRev} 版 · 步骤 ${stepId} 的原批次 ${batchId}？\n${repoLabel(sourceRepoId)} → ${repoLabel(targetRepoId)}\n不会重新采集。手动接管后，即使补传失败也不再自动重试。`)) return;
+    if (blocked || sending.has(copyKey(flow.id, item)) || targetIssue(repos.find(r => r.id === targetRepoId))) return;
+    if (!window.confirm(`确认补传「${flow.name}」第 ${flowRev} 版 · 步骤 ${stepId} 的原批次 ${batchId}？\n${repoLabel(sourceRepoId)} → ${repoLabel(targetRepoId, true)}\n不会重新采集。手动接管后，即使补传失败也不再自动重试。`)) return;
     setNotice(undefined);
     const result = await onRetry(flow, item);
     if (!result) return;
@@ -97,14 +118,16 @@ export default function FailedCopies({ flow, repos, blocked, sending, refreshKey
     {page?.items.map(item => {
       const key = copyKey(flow.id, item);
       const pending = sending.has(key);
+      const issue = targetIssue(repos.find(r => r.id === item.targetRepoId));
       return <div key={key} className="list-entry space-between">
         <div>
           <strong>第 {item.flowRev} 版 · 步骤 {item.stepId}</strong>
           <div className="muted-line">批次 {item.batchId} · 采集于 {fmtTime(item.capturedAt)}</div>
-          <div className="muted-line">源仓库：{repoLabel(item.sourceRepoId)} → 目标仓库：{repoLabel(item.targetRepoId)}</div>
+          <div className="muted-line">源仓库：{repoLabel(item.sourceRepoId)} → 目标仓库：{repoLabel(item.targetRepoId, true)}</div>
           <div className="muted-line">已重试 {item.retryCount} 次 · {pending ? '正在手动补传' : retryLabel(item, flow)}</div>
+          {issue && <div className="badge warn">{issue}，暂不能手动补传。</div>}
         </div>
-        <button className="btn sm" disabled={blocked || pending} onClick={() => retry(item)}>{pending ? '补传中…' : '手动补传'}</button>
+        <button className="btn sm" disabled={blocked || pending || !!issue} onClick={() => retry(item)}>{pending ? '补传中…' : '手动补传'}</button>
       </div>;
     })}
   </dialog>;

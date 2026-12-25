@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"time"
 
 	"github.com/ACnoway/duobei/internal/agent"
@@ -21,6 +22,8 @@ type CopySpec struct {
 	SourceSnapshotID  string
 	InitTargetIfEmpty bool
 	Timeout           time.Duration
+	// Recheck mutable permissions after a potentially slow target lookup, before writing.
+	BeforeCopy func(context.Context) error `json:"-"`
 }
 
 type CopyResult struct {
@@ -74,6 +77,17 @@ func (r *ResticEngine) CopySnapshot(ctx context.Context, spec CopySpec) (*CopyRe
 	if err := ValidateSnapshotID(sid); err != nil {
 		return nil, err
 	}
+	if IsRclone(spec.SrcRepoPath) {
+		return nil, errors.New("网盘不能作为跨仓复制源")
+	}
+	if IsRclone(spec.DstRepoPath) {
+		if err := r.CheckRemote(spec.DstRepoPath); err != nil {
+			return nil, err
+		}
+		if spec.InitTargetIfEmpty || !filepath.IsAbs(spec.SrcRepoPath) || len(sid) != 64 {
+			return nil, errors.New("网盘复制要求本机硬盘源、完整快照 ID 和已初始化的目标仓库")
+		}
+	}
 	if err := os.MkdirAll(spec.CacheDir, 0o700); err != nil {
 		return nil, err
 	}
@@ -113,6 +127,11 @@ func (r *ResticEngine) CopySnapshot(ctx context.Context, spec CopySpec) (*CopyRe
 		}, nil
 	}
 
+	if spec.BeforeCopy != nil {
+		if err := spec.BeforeCopy(ctx); err != nil {
+			return nil, err
+		}
+	}
 	timeout := spec.Timeout
 	if timeout <= 0 {
 		timeout = 30 * time.Minute
@@ -123,6 +142,10 @@ func (r *ResticEngine) CopySnapshot(ctx context.Context, spec CopySpec) (*CopyRe
 		class, msg := classifyResticError(code, stderr, stdout, spec.DstPassword)
 		if errors.Is(runErr, context.DeadlineExceeded) && ctx.Err() == nil && class == "tool_error" {
 			class, msg = "timeout", "restic copy timed out"
+		}
+		// Arbitrary provider output can include account identifiers and signed URLs.
+		if IsRclone(spec.DstRepoPath) && class == "tool_error" {
+			msg = "网盘复制失败，请检查 Rclone 授权和仓库状态"
 		}
 		msg = Redact(msg, []string{spec.SrcPassword, spec.DstPassword})
 		return &CopyResult{Outcome: "failed", SourceSnapshotID: sid, RetryClass: class, SafeMessage: msg}, fmt.Errorf("[%s] %s", class, msg)
@@ -221,8 +244,11 @@ func (r *ResticEngine) runDualCaptured(ctx context.Context, dstRepo, dstPass, sr
 
 	cmd := exec.CommandContext(runCtx, r.bin(), args...)
 	setupProcessGroup(cmd)
-	if IsRclone(srcRepo) || IsRclone(dstRepo) {
-		return nil, nil, -1, errors.New("暂不支持网盘跨仓复制")
+	if IsRclone(srcRepo) {
+		return nil, nil, -1, agent.ErrPathNotAllowed
+	}
+	if err := r.CheckRemote(dstRepo); err != nil {
+		return nil, nil, -1, err
 	}
 	env := resticEnv(dstRepo, dstPass, "")
 	env = append(env, "RESTIC_FROM_REPOSITORY="+srcRepo, "RESTIC_FROM_PASSWORD="+srcPass)

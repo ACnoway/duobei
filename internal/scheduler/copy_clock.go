@@ -12,7 +12,7 @@ import (
 	"github.com/ACnoway/duobei/internal/store"
 )
 
-var errCopyPlan = errors.New("自动复制仅支持同一本机的不同可写硬盘仓库；每个复制步骤须直接依赖采集、从采集目标读取，并选择支持的复制频率与选版策略")
+var errCopyPlan = errors.New("自动复制须从本机定时采集的硬盘仓库读取，直接复制到其他可写硬盘或已授权网盘仓库；请检查依赖、仓库身份与选版策略")
 
 // Check the entire immutable revision before arming its one capture clock.
 // A missing schedule, runner or repository must not silently drop a branch.
@@ -166,7 +166,7 @@ func (r *Runner) DispatchDueCopies(ctx context.Context) error {
 		if !r.vault.IsUnlocked() {
 			break
 		}
-		err := r.db.WithTx(ctx, func(tx *sql.Tx) error { return p.claim(ctx, tx, r.locks) })
+		err := r.db.WithTx(ctx, func(tx *sql.Tx) error { return p.claim(ctx, tx, r) })
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()

@@ -11,7 +11,7 @@ import {
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import TaskHooks from './TaskHooks';
-import FailedCopies, { copyKey, CopyNotice } from './FailedCopies';
+import FailedCopies, { cloudRootDenied, cloudWriteIssue, copyKey, CopyNotice, isCloud } from './FailedCopies';
 import { apiFetch, FailedCopy, FlowItem, HookBindings, HookItem, NodeItem, RepoItem } from './api';
 import { fmtTime, stepOpLabel, storageLabel } from './ui';
 
@@ -61,14 +61,19 @@ interface Props {
   onFlash: (type: 'ok' | 'danger' | 'warn', text: string) => void;
 }
 
+function copyTargetLabel(repos: RepoItem[], id?: string) {
+  const repo = repos.find(r => r.id === id);
+  return `${repo?.name || id || '未选仓库'}${isCloud(repo) ? '（网盘 · 会上传）' : ''}`;
+}
+
 function defaultStep(idx: number, nodes: NodeItem[], repos: RepoItem[]): StepDraft {
   const runnerId = nodes.find(n => n.isLocal && !n.revokedAt)?.id || '';
-  const writable = repos.find(r => r.canWrite)?.id || '';
+  const writable = repos.find(r => r.canWrite && !isCloud(r))?.id || '';
   return {
     id: idx === 0 ? 'capture' : `step_${idx + 1}`,
     op: idx === 0 ? 'capture' : 'replicate',
     runnerId,
-    sourceId: idx === 0 ? '' : writable,
+    sourceId: '',
     targetId: idx === 0 ? writable : '',
     requires: [],
     bindings: {},
@@ -140,21 +145,42 @@ function triggerChange(step: StepDraft, trigger: StepDraft['trigger']): Partial<
   return patch;
 }
 
+function repositoryIssue(steps: Pick<FlowStep, 'op' | 'sourceId' | 'targetId'>[], repos: RepoItem[]) {
+  const copies = steps.filter(s => s.op === 'replicate');
+  const repo = (id?: string) => repos.find(r => r.id === id);
+  if (copies.length && (steps.some(s => s.op === 'capture' && isCloud(repo(s.targetId)))
+    || copies.some(s => isCloud(repo(s.sourceId))))) {
+    return '网盘不能作为复制源。请先备份到本机硬盘仓库，再复制到网盘；如需直接备份到网盘，请移除复制步骤。';
+  }
+  if (copies.some(s => !repo(s.sourceId))) return '请选择本机硬盘仓库作为复制源。';
+  for (const step of steps) {
+    if (step.op !== 'capture' && step.op !== 'replicate') continue;
+    const target = repo(step.targetId);
+    const issue = cloudWriteIssue(target);
+    if (target && issue) return `「${target.name}」${issue}，请恢复授权或更换目标。`;
+    if (!target?.canWrite) return '请选择已登记的可写仓库（没有的话先去「存储仓库」添加）。';
+  }
+  return '';
+}
+
 function automaticIssue(flow: Pick<FlowItem, 'steps' | 'defaults'>, nodes: NodeItem[], repos: RepoItem[]) {
+  const issue = repositoryIssue(flow.steps, repos);
+  if (issue) return issue;
   const capture = flow.steps.find(s => s.op === 'capture');
   const copies = flow.steps.filter(s => s.op === 'replicate');
   if (!capture || flow.steps.length !== copies.length + 1 || capture.requires?.length || capture.sourceId
     || !isTimed(capture.schedule.trigger) || capture.config?.consistency === 'maintenance'
     || !nodes.some(n => n.id === capture.runnerId && n.isLocal && !n.revokedAt)) return '需有且仅有一个本机在线定时备份，其余步骤为直接复制。';
   if (!flow.defaults?.timezone?.trim() || (flow.defaults.missed && flow.defaults.missed !== 'merge')) return '请填写时区，并将错过定时的处理方式设为「合为一次补备份」。';
-  if (!copies.length) return '';
   const targets = new Set<string>();
   for (const step of flow.steps) {
-    const repo = repos.find(r => r.id === step.targetId);
-    if (!repo?.canWrite || repo.locator?.startsWith('rclone:')) return '备份和复制都需选择可写的硬盘仓库。';
-    const key = repo.nativeId || repo.physicalKey || repo.id;
-    if (targets.has(key)) return '备份和各复制分支的目标仓库不能重复。';
-    targets.add(key);
+    const repo = repos.find(r => r.id === step.targetId)!;
+    const keys = [`id:${repo.id}`, repo.nativeId && `native:${repo.nativeId}`, repo.physicalKey && `physical:${repo.physicalKey}`];
+    for (const key of keys) {
+      if (!key) continue;
+      if (targets.has(key)) return '备份和各复制分支的目标仓库不能重复。';
+      targets.add(key);
+    }
   }
   for (const c of copies) {
     if (c.runnerId !== capture.runnerId || c.sourceId !== capture.targetId || c.requires?.length !== 1 || c.requires[0] !== capture.id)
@@ -240,7 +266,7 @@ export default function FlowDualEditor(props: Props) {
       <div className="space-between section-head">
         <div>
           <h2>备份任务</h2>
-          <p className="page-subtitle">本机定时备份成功后，可立即复制到其他硬盘仓库，也可由各分支定时选版。暂停会保留复制时点。「立即备份」产生的版本不参与自动复制。</p>
+          <p className="page-subtitle">定时备份到本机硬盘成功后，可立即复制到其他硬盘或 Rclone 网盘，也可由各分支定时选版。暂停会保留复制时点。「立即备份」产生的版本不参与自动复制。</p>
         </div>
         <button className="btn" disabled={!ready} onClick={onNew}>新建备份</button>
       </div>
@@ -265,20 +291,24 @@ export default function FlowDualEditor(props: Props) {
                 {step && !manual && ` · ${scheduleLabel(step)} · ${f.defaults?.timezone || '未设置时区'}`}
               </div>
               {step?.config?.hooks && <div className="muted-line">已绑定 {Object.keys(step.config.hooks).length} 个自定义脚本</div>}
-              {copies.map(c => <div className="muted-line" key={c.id}>
-                复制到 {repos.find(r => r.id === c.targetId)?.name || c.targetId} · {scheduleLabel(c)}
-                {' · '}{copyPolicy(c.schedule, c.config?.obligation)?.label || '原型策略'}
-                {f.enabled && !!c.nextAt && <span title="按当前浏览器时区显示"> · 下次选版：{fmtTime(c.nextAt)}</span>}
-                {(isTimed(c.schedule.trigger) || !!c.waitingCopies) && <span className="badge">候选 {c.waitingCopies ?? 0} 批</span>}
-                {!!c.pendingCopies && <span className="badge warn">待传 {c.pendingCopies} 批</span>}
-                {!!c.failedCopies && <span className="badge warn">失败 {c.failedCopies} 批</span>}
-                {c.dispatchError && <span className="badge warn">{c.dispatchError}</span>}
-              </div>)}
+              {copies.map(c => {
+                const issue = f.enabled && cloudWriteIssue(repos.find(r => r.id === c.targetId));
+                return <div className="muted-line" key={c.id}>
+                  复制到 {copyTargetLabel(repos, c.targetId)} · {scheduleLabel(c)}
+                  {' · '}{copyPolicy(c.schedule, c.config?.obligation)?.label || '原型策略'}
+                  {f.enabled && !!c.nextAt && <span title="按当前浏览器时区显示"> · 下次选版：{fmtTime(c.nextAt)}</span>}
+                  {(isTimed(c.schedule.trigger) || !!c.waitingCopies) && <span className="badge">候选 {c.waitingCopies ?? 0} 批</span>}
+                  {!!c.pendingCopies && <span className="badge warn">待传 {c.pendingCopies} 批</span>}
+                  {!!c.failedCopies && <span className="badge warn">失败 {c.failedCopies} 批</span>}
+                  {c.dispatchError && <span className="badge warn">{c.dispatchError}</span>}
+                  {issue && <div className="banner warn">{issue}，恢复授权后仍启用的任务会上传积压批次。如不希望上传，请暂停定时。</div>}
+                </div>;
+              })}
               {f.enabled && !!step?.nextAt && (
                 <div className="muted-line" title="按当前浏览器时区显示">下次备份：{fmtTime(step.nextAt)}</div>
               )}
               {f.enabled && step?.dispatchError && <div className="badge warn mt-8">{step.dispatchError}</div>}
-              {!f.enabled && !manual && unavailable && (
+              {!f.enabled && (!manual || copies.length > 0) && unavailable && (
                 <div className="muted-line">当前配置不支持自动定时。{unavailable}</div>
               )}
             </div>
@@ -423,8 +453,9 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
     while (steps.some(s => s.id === ns.id)) ns.id = `step_${++index}`;
     const parent = steps.find(s => s.op === 'capture') || selectedStep;
     ns.runnerId = parent?.runnerId || ns.runnerId;
-    ns.sourceId = parent?.targetId || ns.sourceId;
-    ns.targetId = repos.find(r => r.canWrite && !r.locator?.startsWith('rclone:') && !steps.some(s => s.targetId === r.id))?.id || '';
+    const source = repos.find(r => r.id === parent?.targetId);
+    if (source && !isCloud(source)) ns.sourceId = source.id;
+    ns.targetId = repos.find(r => r.canWrite && !isCloud(r) && !steps.some(s => s.targetId === r.id))?.id || '';
     ns.requires = parent ? [parent.id] : [];
     markChanged();
     setLayoutDirty(true);
@@ -518,7 +549,7 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
         id: st.id,
         position: positions[st.id] || { x: 40 + idx * 240, y: 80 },
         data: {
-          label: `${stepOpLabel(st.op)}${st.op === 'replicate' ? ` → ${repos.find(r => r.id === st.targetId)?.name || st.targetId || '未选仓库'}` : ''}\n${scheduleLabelFromValues(st.trigger, st.seconds, st.expr)}`
+          label: `${stepOpLabel(st.op)}${st.op === 'replicate' ? ` → ${copyTargetLabel(repos, st.targetId)}` : ''}\n${scheduleLabelFromValues(st.trigger, st.seconds, st.expr)}`
             + (st.op === 'replicate' ? `\n${copyPolicy(st, st.obligation)?.label || '原型策略'}` : ''),
         },
         style: {
@@ -623,7 +654,9 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
             <label>从哪个仓库读取
               <select value={st.sourceId} onChange={e => change({ sourceId: e.target.value })}>
                 <option value="">请选择仓库</option>
-                {repos.map(r => <option key={r.id} value={r.id} disabled={st.op === 'replicate' && r.locator?.startsWith('rclone:')}>{r.name} · {storageLabel(r.locator)}</option>)}
+                {repos.map(r => <option key={r.id} value={r.id} disabled={cloudRootDenied(r) || (st.op === 'replicate' && isCloud(r))}>
+                  {r.name} · {storageLabel(r.locator)}{cloudRootDenied(r) && '（目录授权已移除）'}
+                </option>)}
               </select>
             </label>
           )}
@@ -631,7 +664,9 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
             <label>保存到哪个仓库
               <select value={st.targetId} onChange={e => change({ targetId: e.target.value })}>
                 <option value="">请选择可写仓库</option>
-                {repos.map(r => <option key={r.id} value={r.id} disabled={!r.canWrite || (st.op === 'replicate' && r.locator?.startsWith('rclone:'))}>{r.name} · {storageLabel(r.locator)}{!r.canWrite && '（只读）'}</option>)}
+                {repos.map(r => <option key={r.id} value={r.id} disabled={!r.canWrite || cloudRootDenied(r)}>
+                  {r.name} · {storageLabel(r.locator)}{!r.canWrite && '（只读）'}{cloudRootDenied(r) && '（目录授权已移除）'}
+                </option>)}
               </select>
             </label>
           )}
@@ -703,15 +738,14 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
   const hasCopies = steps.some(st => st.op === 'replicate');
   const unavailable = hasCopies && automaticIssue(toFlowSpec(), nodes, repos);
   const missingNode = steps.some(st => !nodes.some(n => n.id === st.runnerId && !n.revokedAt));
-  const missingTarget = steps.some(st => ['capture', 'replicate'].includes(st.op) && !repos.some(r => r.id === st.targetId && r.canWrite));
+  const cloudTargets = repos.filter(r => isCloud(r) && steps.some(st => st.op === 'replicate' && st.targetId === r.id));
+  const repoIssue = repositoryIssue(steps, repos);
   const needsSource = steps.some(st => st.op === 'capture' && !st.pathsText.trim());
   const invalidInterval = steps.some(st => (st.trigger === 'interval' || st.trigger === 'calendar') &&
     (st.seconds <= 0 || !Number.isInteger(st.trigger === 'calendar' ? st.seconds / 86400 : st.seconds)));
   const issue = !flowName.trim() ? '请先填一个任务名称'
     : missingNode ? '请先在「设备」页启用本机，并选择执行设备'
-    : missingTarget ? '请选择一个可写仓库（没有的话先去「存储仓库」添加）'
-    : steps.some(st => st.op === 'replicate' && repos.some(r => (r.id === st.sourceId || r.id === st.targetId) && r.locator?.startsWith('rclone:')))
-      ? '网盘暂不支持跨仓复制，请在备份目录步骤中直接选择网盘作为目标'
+    : repoIssue ? repoIssue
     : steps.length > 1 && steps.some(st => Object.keys(st.bindings).length) ? '多步骤任务暂不支持脚本，请先移除脚本选择'
     : needsSource ? '请填写至少一个要备份的目录'
     : invalidInterval ? '间隔时间必须是正整数'
@@ -753,6 +787,9 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
           {selectedStep && stepFields(selectedStep)}
         </div>
       ) : steps.map(stepFields)}
+      {cloudTargets.length > 0 && <p className="hint">
+        目标网盘：{cloudTargets.map(r => `${r.name}（${r.locator}）`).join('、')}。复制时会上传备份数据。请先在网盘上准备并登记可写的独立仓库；目标不可用时不会自动初始化仓库。
+      </p>}
       {hasCopies && <label>复制失败自动重试次数
         <select className="w-280" value={copyRetries} onChange={e => setCopyRetries(Number(e.target.value))}>
           <option value={0}>0 次（默认关闭）</option>
@@ -790,7 +827,7 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
             const policy = copy && copyPolicy(st, st.obligation);
             if (!list?.length && !(copy && st.trigger === 'on_success')) return null;
             return <div key={st.id} className="mt-8 small">
-              步骤 <code>{st.id}</code> {copy && `复制到 ${repos.find(r => r.id === st.targetId)?.name || st.targetId} · ${policy ? policy.label : '原型策略'} · `}
+              步骤 <code>{st.id}</code> {copy && `复制到 ${copyTargetLabel(repos, st.targetId)} · ${policy ? policy.label : '原型策略'} · `}
               {list?.length ? `接下来 ${list.length} 次${copy ? '选版' : '运行'}时间（浏览器时区）：` : '上一步完成后'}
               {!!list?.length && <ul className="preview-list">
                 {list.map((t, i) => (

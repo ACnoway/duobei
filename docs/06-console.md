@@ -23,6 +23,7 @@
 
 ## 本机定时采集与复制接口
 
+- `GET /api/v1/repositories` 的网盘项额外返回 `rcloneRootAllowed`，只表示位置符合本进程的根目录白名单；与 `canWrite` 独立，不能证明远端在线或凭据可用。复制步骤不自动预选网盘；手选目标后显示上传提示。已启用分支失去授权时显示积压提醒，恢复前可先暂停。网盘补传确认框显示实际位置。参见[硬盘到网盘复制](03-scheduler.md#cloud-copy)。
 - `GET /api/v1/flows` 的每项及详情中的 `flow` 包含 `defaults`。列表与详情的 `steps[]` 返回 `schedule`、可选 `nextAt`（UTC 毫秒）和 `dispatchError`。编辑器回填时区、补跑策略、锚点、表达式、周期及选版字段。复制步骤的 `nextAt` 表示下次选版时间，`waitingCopies`、`pendingCopies` 和 `failedCopies` 分别为本版已固定输入的候选、待传和失败数量（零时省略，不含运行中）。点「加一步」默认添加采集成功后复制的分支。「立即备份」仅采集；「运行记录」单列自动复制与手动补传，结果包含批次及两端仓库编号。
 - `defaults.copyRetries` 为 0–3 的整数，默认关闭；超出范围预览或发布返回 `422 INVALID_COPY_RETRIES`。适用范围见[失败处理](03-scheduler.md#copy-retry)。等待退避的批次仍计入 `failedCopies`。自动重试触发键为 `on_success:<步骤>:<批次>:retry:<次数>`，每次独立保留运行结果。
 - `GET /api/v1/flows/{id}/failed-copies` 仅列当前用户该流程所有版本的固定失败交付，每页最多 20 条，按采集时间、批次、步骤、目标倒序。返回 `items`，每项包含 `flowRev`、`stepId`、`batchId`、`sourceRepoId`、`targetRepoId`、`capturedAt`、`retryCount` 和可选 `retryAt`（仅本版，暂停时仍保留；时间均为 UTC 毫秒）。有下一页则将 `nextCursor` 原样作为下次的 `cursor` 参数。无权或不存在返回 404，无效游标返回 400。

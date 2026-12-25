@@ -746,11 +746,31 @@ func testRepositoryRoundTrip(t *testing.T, cloud bool) {
 		state(false, 3, 200)
 	})
 
-	t.Run("AutomaticCopyBranches", func(t *testing.T) {
+	copyBranches := func(t *testing.T, useCloud bool) {
+		const remoteRoot = "duobeicopy:repos"
+		if useCloud {
+			if _, err := exec.LookPath("rclone"); err != nil {
+				t.Skip("rclone not installed")
+			}
+			config := filepath.Join(root, "copy-rclone.conf")
+			if err := os.WriteFile(config, []byte("[duobeicopy]\ntype = alias\nremote = "+root+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("RCLONE_CONFIG", config)
+			resticEng.RcloneRoots = []string{remoteRoot}
+			defer func() { resticEng.RcloneRoots = nil }()
+		}
 		newRepo := func(name string) store.Repository {
 			t.Helper()
+			locator := filepath.Join(repoRoot, name)
+			if useCloud {
+				locator = filepath.Join(repoRoot, "mixed-"+name)
+			}
+			if useCloud && name == "first" {
+				locator = "rclone:" + remoteRoot + "/copy-target"
+			}
 			resp := doReq("POST", "/api/v1/repositories", map[string]string{
-				"name": name, "locator": filepath.Join(repoRoot, name), "password": "fixture-" + name,
+				"name": name, "locator": locator, "password": "fixture-" + name,
 			}, nil)
 			var repo store.Repository
 			if resp.Code != 201 || json.Unmarshal(resp.Body.Bytes(), &repo) != nil || repo.ID == "" {
@@ -801,6 +821,32 @@ func testRepositoryRoundTrip(t *testing.T, cloud bool) {
 			}
 		}
 		spec["defaults"] = map[string]int{"copyRetries": 3}
+		if useCloud {
+			checkRoot := func(want bool) {
+				t.Helper()
+				var list struct {
+					Items []struct {
+						ID                string
+						RcloneRootAllowed *bool
+					}
+				}
+				resp := doReq("GET", "/api/v1/repositories", nil, nil)
+				if resp.Code != 200 || json.Unmarshal(resp.Body.Bytes(), &list) != nil {
+					t.Fatal("repository list unavailable")
+				}
+				for _, repo := range list.Items {
+					if repo.ID == first.ID && repo.RcloneRootAllowed != nil && *repo.RcloneRootAllowed == want {
+						return
+					}
+				}
+				t.Fatalf("missing rcloneRootAllowed=%v", want)
+			}
+			resticEng.RcloneRoots = nil
+			checkRoot(false)
+			publish(422)
+			resticEng.RcloneRoots = []string{remoteRoot}
+			checkRoot(true)
+		}
 		id := publish(200)
 		count := func(query string, want int) {
 			t.Helper()
@@ -896,8 +942,51 @@ func testRepositoryRoundTrip(t *testing.T, cloud bool) {
 		scan()
 		count(`SELECT count(*) FROM flow_runs WHERE flow_id=?`, 1)
 		execSQL(t, `UPDATE repositories SET can_write=1 WHERE id=?`, first.ID)
+		if useCloud {
+			// Restart without the remote allowlist. The claim must roll back, not consume an attempt.
+			denied := scheduler.NewRunner(db, v, engine.NewResticEngine(), agentCfg)
+			if err := denied.DispatchDueCopies(ctx); err != nil {
+				t.Fatal(err)
+			}
+			wait("a", "pending")
+			count(`SELECT count(*) FROM flow_runs WHERE flow_id=?`, 1)
+			if r := doReq("POST", "/api/v1/replications", map[string]string{"batchId": batch, "sourceRepoId": managedRepo.ID, "targetRepoId": first.ID}, nil); r.Code != 422 {
+				t.Fatalf("ad hoc upload: %d %s", r.Code, r.Body)
+			}
+		}
 		scan()
 		wait("a", "verified")
+		if useCloud {
+			// Restore the copied snapshot via the normal API, not from the local source.
+			var snapshot string
+			if err := db.SQL.QueryRow(`SELECT p.locator FROM replicas p JOIN deliveries d ON d.output_id=p.id
+                WHERE d.flow_id=? AND d.batch_id=? AND p.repo_id=? AND p.state='verified'`, id, batch, first.ID).Scan(&snapshot); err != nil {
+				t.Fatal(err)
+			}
+			dest := filepath.Join(restoreRoot, "from-rclone-copy")
+			resp := doReq("POST", "/api/v1/restores", map[string]string{"repoId": first.ID, "snapshotId": snapshot, "targetDir": dest}, nil)
+			var started struct{ JobID string }
+			if resp.Code != 202 || json.Unmarshal(resp.Body.Bytes(), &started) != nil {
+				t.Fatalf("cloud restore: %d %s", resp.Code, resp.Body)
+			}
+			if j := waitJob(started.JobID); j.State != "succeeded" {
+				t.Fatalf("cloud restore: %s", j.ErrorJSON)
+			}
+			var found bool
+			if err := filepath.Walk(dest, func(path string, info os.FileInfo, err error) error {
+				if err != nil {
+					return err
+				}
+				if info.Name() == "说明.txt" {
+					data, err := os.ReadFile(path)
+					found = string(data) == "中文备份测试\n"
+					return err
+				}
+				return nil
+			}); err != nil || !found {
+				t.Fatalf("restored cloud file: found=%v err=%v", found, err)
+			}
+		}
 		wait("b", "pending")
 		execSQL(t, `DELETE FROM maintenance_holds WHERE holder_id='busy'`)
 		request := map[string]any{"flowId": id, "flowRev": 1, "stepId": "b", "batchId": batch, "sourceRepoId": managedRepo.ID, "targetRepoId": second.ID, "mode": "online", "retryFailedOnly": true}
@@ -964,5 +1053,7 @@ func testRepositoryRoundTrip(t *testing.T, cloud bool) {
 		if err := db.SQL.QueryRow(`SELECT count(*) FROM step_inputs WHERE batch_id=? AND replica_id=?`, batch, input).Scan(&n); err != nil || n != 3 {
 			t.Fatalf("pinned inputs: %d %v", n, err)
 		}
-	})
+	}
+	t.Run("AutomaticCopyBranches", func(t *testing.T) { copyBranches(t, false) })
+	t.Run("AutomaticRcloneCopy", func(t *testing.T) { copyBranches(t, true) })
 }

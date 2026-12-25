@@ -38,19 +38,20 @@ type ReplicationSpec struct {
 
 type replication struct {
 	ReplicationSpec
-	owner, holder, run, stepRun string
-	source, target, snapshot    string
-	srcSecret, dstSecret        string
-	capturedAt                  int64
-	automatic, pinned           bool
-	retryCount, retryLimit      int
-	transient                   bool
-	sourceNative, targetNative  string
+	owner, holder, run, stepRun                string
+	source, target, snapshot                   string
+	srcSecret, dstSecret                       string
+	capturedAt                                 int64
+	automatic, pinned                          bool
+	retryCount, retryLimit                     int
+	transient                                  bool
+	sourceNative, targetNative                 string
+	srcGrant, dstGrant, srcVersion, dstVersion int
 }
 
 // Resolve and lock exactly the input we will give Restic. No credentials are
 // decrypted and no external tools are run inside the transaction.
-func (p *replication) claim(ctx context.Context, tx *sql.Tx, locks *LockManager) error {
+func (p *replication) claim(ctx context.Context, tx *sql.Tx, r *Runner) error {
 	var input, node, fixed string
 	if p.FlowID != "" {
 		var err error
@@ -62,7 +63,8 @@ func (p *replication) claim(ctx context.Context, tx *sql.Tx, locks *LockManager)
 	}
 
 	err := tx.QueryRowContext(ctx, `
-		SELECT p.id,p.locator,b.captured_at,src.locator,src.secret_ref,dst.locator,coalesce(dst.secret_ref,''),n.id,coalesce(src.native_id,''),coalesce(dst.native_id,'')
+		SELECT p.id,p.locator,b.captured_at,src.locator,src.secret_ref,dst.locator,coalesce(dst.secret_ref,''),n.id,coalesce(src.native_id,''),coalesce(dst.native_id,''),
+			src.grant_rev,dst.grant_rev,c.version,coalesce(d.version,0)
 		FROM batches b JOIN replicas p ON p.batch_id=b.id
 		JOIN repositories src ON src.id=p.repo_id AND src.detached_at IS NULL
 		JOIN repositories dst ON dst.id=? AND dst.detached_at IS NULL AND dst.can_write=1
@@ -70,20 +72,34 @@ func (p *replication) claim(ctx context.Context, tx *sql.Tx, locks *LockManager)
 		JOIN endpoints z ON z.id=dst.endpoint_id AND z.kind='node_local' AND z.owner_id=a.owner_id AND z.node_id=a.node_id
 		JOIN nodes n ON n.id=a.node_id AND n.owner_id=a.owner_id AND n.is_local=1 AND n.revoked_at IS NULL
 		JOIN credentials c ON c.id=src.secret_ref AND c.owner_id=a.owner_id AND c.revoked_at IS NULL
+		LEFT JOIN credentials d ON d.id=dst.secret_ref AND d.owner_id=a.owner_id AND d.revoked_at IS NULL
 		WHERE a.owner_id=? AND b.id=? AND b.complete=1 AND src.id=? AND src.id<>dst.id
 		AND p.format='restic' AND p.state IN ('verified_upload','verified','imported_readonly')
 		AND (?='' OR n.id=?) AND (?='' OR p.id=?)
-		AND ((?='archive' AND dst.secret_ref IS NULL) OR EXISTS (
-			SELECT 1 FROM credentials d WHERE d.id=dst.secret_ref AND d.owner_id=a.owner_id AND d.revoked_at IS NULL))
+		AND ((?='archive' AND dst.secret_ref IS NULL) OR d.id IS NOT NULL)
 		AND (b.flow_id IS NULL OR EXISTS (SELECT 1 FROM flows f WHERE f.id=b.flow_id AND f.owner_id=a.owner_id))
 		ORDER BY p.id LIMIT 1`, p.TargetRepoID, p.owner, p.BatchID, p.SourceRepoID, p.RunnerNodeID, p.RunnerNodeID, fixed, fixed, p.Mode).
-		Scan(&input, &p.snapshot, &p.capturedAt, &p.source, &p.srcSecret, &p.target, &p.dstSecret, &node, &p.sourceNative, &p.targetNative)
+		Scan(&input, &p.snapshot, &p.capturedAt, &p.source, &p.srcSecret, &p.target, &p.dstSecret, &node, &p.sourceNative, &p.targetNative, &p.srcGrant, &p.dstGrant, &p.srcVersion, &p.dstVersion)
 	if errors.Is(err, sql.ErrNoRows) {
 		return store.ErrNotFound
 	}
 	if err != nil {
 		return err
 	}
+	if engine.IsRclone(p.source) {
+		return errors.New("网盘不能作为跨仓复制源")
+	}
+	if engine.IsRclone(p.target) {
+		// Never let an ad hoc upload, archive or unpinned flow fall through to local initialization.
+		if !p.pinned || p.Mode == "archive" || p.sourceNative == "" || p.targetNative == "" || p.targetNative == p.sourceNative || len(p.snapshot) != 64 {
+			return errors.New("仅支持从定时采集固定的硬盘副本在线复制到独立网盘仓库")
+		}
+		// Withdrawing a root must not consume a pending delivery or retry.
+		if r.restic.CheckRemote(p.target) != nil {
+			return store.ErrNotFound
+		}
+	}
+	p.RunnerNodeID = node
 	if err := engine.ValidateSnapshotID(p.snapshot); err != nil {
 		return err
 	}
@@ -128,7 +144,7 @@ func (p *replication) claim(ctx context.Context, tx *sql.Tx, locks *LockManager)
 		VALUES(?,?,1,?,1,?,0,'running')`, p.holder, p.stepRun, node, now+120_000)); err != nil {
 		return err
 	}
-	return locks.AcquireOrderedTx(ctx, tx, p.holder, node, map[string]string{p.SourceRepoID: "R", p.TargetRepoID: "W"})
+	return r.locks.AcquireOrderedTx(ctx, tx, p.holder, node, map[string]string{p.SourceRepoID: "R", p.TargetRepoID: "W"})
 }
 
 func replicationRow(res sql.Result, err error) error {
@@ -168,7 +184,12 @@ func (p *replication) finish(ctx context.Context, tx *sql.Tx, result *ReplicateR
 		if result == nil {
 			message = "复制失败，请检查两端仓库身份、授权及可用空间，修复后按原批次补传"
 			var retryAt *int64
-			if p.automatic && p.transient && p.retryCount < p.retryLimit {
+			canRetry := p.automatic && p.transient && p.retryCount < p.retryLimit
+			if canRetry && engine.IsRclone(p.target) && p.checkCloudGrants(ctx, tx) != nil {
+				// A transient tool failure must not silently re-arm a stale grant.
+				canRetry = false
+			}
+			if canRetry {
 				// Persist jitter once, in the same commit as failure and lock release.
 				delay := (30 * time.Second) << p.retryCount
 				at := time.Now().Add(delay + rand.N(delay/4)).UnixMilli()
@@ -220,7 +241,7 @@ func (r *Runner) ReplicateBatch(ctx context.Context, owner string, spec Replicat
 		return nil, vault.ErrVaultLocked
 	}
 	p := replication{ReplicationSpec: spec, owner: owner}
-	if err := r.db.WithTx(ctx, func(tx *sql.Tx) error { return p.claim(ctx, tx, r.locks) }); err != nil {
+	if err := r.db.WithTx(ctx, func(tx *sql.Tx) error { return p.claim(ctx, tx, r) }); err != nil {
 		return nil, err
 	}
 	return p.runClaimed(ctx, r)
@@ -230,6 +251,11 @@ func (p *replication) runClaimed(ctx context.Context, r *Runner) (*ReplicateResu
 	result, err := p.execute(ctx, r)
 	if err == nil {
 		return result, nil
+	}
+	// Never pass through provider diagnostics (including malformed JSON or
+	// optional readback errors) to callers of the legacy manual endpoint.
+	if engine.IsRclone(p.target) && !errors.Is(err, store.ErrConflict) && !errors.Is(err, vault.ErrVaultLocked) {
+		err = errors.New("网盘复制未确认成功，请核对授权及两端仓库状态")
 	}
 	// Restic has exited. An HTTP client going away must not leak a node slot.
 	cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -242,7 +268,17 @@ func (p *replication) runClaimed(ctx context.Context, r *Runner) (*ReplicateResu
 }
 
 func (r *Runner) validateCopyPaths(source, target string) error {
-	paths := []string{source, target}
+	if engine.IsRclone(source) {
+		return agent.ErrPathNotAllowed
+	}
+	paths := []string{source}
+	if engine.IsRclone(target) {
+		if err := r.restic.CheckRemote(target); err != nil {
+			return err
+		}
+	} else {
+		paths = append(paths, target)
+	}
 	for _, path := range paths {
 		if canon, err := agent.ValidateAllowedPath(path, r.agentCfg.AllowedRepos); err != nil || canon != path {
 			return agent.ErrPathNotAllowed

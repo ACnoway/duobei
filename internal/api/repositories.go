@@ -298,10 +298,20 @@ func (s *Server) handleListRepositories(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	defer rows.Close()
-	items := []store.Repository{}
+	// Report only the current process allowlist, not network or credential health.
+	type repoItem struct {
+		*store.Repository
+		RcloneRootAllowed *bool `json:"rcloneRootAllowed,omitempty"`
+	}
+	items := []repoItem{}
 	for rows.Next() {
 		if repo, err := scanRepo(rows); err == nil {
-			items = append(items, *repo)
+			item := repoItem{Repository: repo}
+			if engine.IsRclone(repo.Locator) {
+				allowed := s.restic.CheckRemote(repo.Locator) == nil
+				item.RcloneRootAllowed = &allowed
+			}
+			items = append(items, item)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})

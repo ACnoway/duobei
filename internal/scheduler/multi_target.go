@@ -115,19 +115,42 @@ type ReplicateResult struct {
 
 func (p *replication) copyOnline(ctx context.Context, r *Runner, srcPass, dstPass string) (*ReplicateResult, error) {
 	cacheDir := filepath.Join(r.agentCfg.WorkDir, "cache", "copy-"+p.TargetRepoID)
-	if p.pinned {
+	probeIdentity := func() error {
 		// A missing mount or replaced repository is not a request to initialize a new one.
 		for _, repo := range []struct{ path, password, native string }{{p.source, srcPass, p.sourceNative}, {p.target, dstPass, p.targetNative}} {
 			cfg, err := r.restic.ProbeReadOnly(ctx, repo.path, repo.password, cacheDir)
 			if err != nil || cfg.ID != repo.native {
-				return nil, errors.New("cannot confirm scheduled repository identity")
+				return errors.New("cannot confirm scheduled repository identity")
 			}
 		}
+		return nil
 	}
-	copyResult, err := r.restic.CopySnapshot(ctx, engine.CopySpec{
+	if p.pinned {
+		if err := probeIdentity(); err != nil {
+			return nil, err
+		}
+	}
+	spec := engine.CopySpec{
 		SrcRepoPath: p.source, SrcPassword: srcPass, DstRepoPath: p.target, DstPassword: dstPass,
 		CacheDir: cacheDir, SourceSnapshotID: p.snapshot, InitTargetIfEmpty: !p.pinned,
-	})
+	}
+	if engine.IsRclone(p.target) {
+		spec.BeforeCopy = func(ctx context.Context) error {
+			if err := r.validateCopyPaths(p.source, p.target); err != nil {
+				return err
+			}
+			// Listing snapshots may have taken a full network timeout. Check
+			// both physical identities again immediately before the upload.
+			if err := probeIdentity(); err != nil {
+				return err
+			}
+			if !r.vault.IsUnlocked() {
+				return vault.ErrVaultLocked
+			}
+			return p.checkCloudGrants(ctx, r.db.SQL)
+		}
+	}
+	copyResult, err := r.restic.CopySnapshot(ctx, spec)
 	if err != nil {
 		// Never infer a transient failure from raw tool output or retry a cancelled job.
 		p.transient = ctx.Err() == nil && copyResult != nil && (copyResult.RetryClass == "repo_locked" || copyResult.RetryClass == "timeout")
@@ -136,6 +159,9 @@ func (p *replication) copyOnline(ctx context.Context, r *Runner, srcPass, dstPas
 	if err := engine.ValidateSnapshotID(copyResult.TargetSnapshotID); err != nil {
 		return nil, err
 	}
+	if engine.IsRclone(p.target) && len(copyResult.TargetSnapshotID) != 64 {
+		return nil, engine.ErrInvalidSnapshotID
+	}
 	kind := "restic_copy_verify"
 	if p.VerifyRead {
 		if _, err := r.restic.CheckRepo(ctx, p.target, dstPass, cacheDir, true); err != nil {
@@ -143,7 +169,41 @@ func (p *replication) copyOnline(ctx context.Context, r *Runner, srcPass, dstPas
 		}
 		kind = "restic_check_read_data"
 	}
+	// Recheck even on an already-present result: a remote name can be
+	// remapped without changing its database locator or repository password.
+	if engine.IsRclone(p.target) {
+		if err := probeIdentity(); err != nil {
+			return nil, err
+		}
+	}
 	return p.recordOnline(ctx, r.db, copyResult.TargetSnapshotID, kind)
+}
+
+// Probe/list and upload can take minutes. A grant change in either interval
+// invalidates this claim. No database connection is held across external I/O.
+func (p *replication) checkCloudGrants(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) error {
+	var valid bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM nodes n
+		JOIN endpoints a ON a.node_id=n.id AND a.owner_id=n.owner_id AND a.kind='node_local'
+		JOIN endpoints z ON z.node_id=n.id AND z.owner_id=n.owner_id AND z.kind='node_local'
+		JOIN repositories src ON src.endpoint_id=a.id AND src.detached_at IS NULL
+		JOIN repositories dst ON dst.endpoint_id=z.id AND dst.detached_at IS NULL AND dst.can_write=1
+		JOIN credentials c ON c.id=src.secret_ref AND c.owner_id=n.owner_id AND c.revoked_at IS NULL
+		JOIN credentials d ON d.id=dst.secret_ref AND d.owner_id=n.owner_id AND d.revoked_at IS NULL
+		WHERE n.id=? AND n.owner_id=? AND n.is_local=1 AND n.revoked_at IS NULL
+		AND src.id=? AND src.locator=? AND src.native_id=? AND src.grant_rev=? AND c.id=? AND c.version=?
+		AND dst.id=? AND dst.locator=? AND dst.native_id=? AND dst.grant_rev=? AND d.id=? AND d.version=?)`, p.RunnerNodeID, p.owner,
+		p.SourceRepoID, p.source, p.sourceNative, p.srcGrant, p.srcSecret, p.srcVersion,
+		p.TargetRepoID, p.target, p.targetNative, p.dstGrant, p.dstSecret, p.dstVersion).Scan(&valid)
+	if err != nil {
+		return err
+	}
+	if !valid {
+		return store.ErrConflict
+	}
+	return nil
 }
 
 func (p *replication) recordOnline(ctx context.Context, db *store.DB, targetID, kind string) (*ReplicateResult, error) {
@@ -158,6 +218,11 @@ func (p *replication) recordOnline(ctx context.Context, db *store.DB, targetID, 
 		return nil, err
 	}
 	err = db.WithTx(ctx, func(tx *sql.Tx) error {
+		if engine.IsRclone(p.target) {
+			if err := p.checkCloudGrants(ctx, tx); err != nil {
+				return err
+			}
+		}
 		// A retry may reuse the same snapshot, never a different batch's record.
 		err := tx.QueryRowContext(ctx, `
 			INSERT INTO replicas(id,batch_id,repo_id,format,locator,state,meta_json)

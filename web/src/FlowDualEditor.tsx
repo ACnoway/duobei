@@ -4,8 +4,10 @@ import {
   Connection,
   Controls,
   Edge,
+  MarkerType,
   Node,
   NodeChange,
+  Position,
   ReactFlow,
   applyNodeChanges,
 } from '@xyflow/react';
@@ -66,6 +68,11 @@ interface Props {
 function copyTargetLabel(repos: RepoItem[], id?: string) {
   const repo = repos.find(r => r.id === id);
   return `${repo?.name || id || '未选仓库'}${isCloud(repo) ? '（网盘 · 会上传）' : ''}`;
+}
+
+function copyTargetBadge(repos: RepoItem[], id?: string) {
+  const repo = repos.find(r => r.id === id);
+  return repo ? `${repo.name}${isCloud(repo) ? '（网盘 · 会上传）' : ''}` : id || '未选仓库';
 }
 
 function defaultStep(idx: number, nodes: NodeItem[], repos: RepoItem[]): StepDraft {
@@ -320,14 +327,14 @@ export default function FlowDualEditor(props: Props) {
                 <div className="muted-line">当前配置不支持自动定时。{unavailable}</div>
               )}
             </div>
-            <div className="row">
-              <button className="btn secondary" aria-haspopup="dialog" onClick={() => setFailedFlowId(f.id)}>失败复制</button>
+            <div className="row flow-row-actions">
               <button className="btn secondary" disabled={!!pending} onClick={() => onEdit(f)}>编辑</button>
               {(f.enabled || !unavailable) && (
                 <button className="btn secondary" disabled={!!pending || (!f.enabled && blocked)} onClick={() => toggle(f)}>
                   {pending === f.id ? '更新中…' : f.enabled ? '暂停定时' : '开启定时'}
                 </button>
               )}
+              <button className="btn secondary" aria-haspopup="dialog" onClick={() => setFailedFlowId(f.id)}>失败复制</button>
               <button className="btn" disabled={blocked || !!running} onClick={() => onTriggerRun(f.id)}>
                 {running === f.id ? '启动中…' : '立即备份'}
               </button>
@@ -468,7 +475,7 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
     markChanged();
     setLayoutDirty(true);
     setSteps((prev) => [...prev, ns]);
-    setPositions((prev) => ({ ...prev, [ns.id]: { x: 60 + steps.length * 240, y: 120 } }));
+    setPositions((prev) => ({ ...prev, [ns.id]: { x: 40 + steps.length * 340, y: 100 } }));
     setSelectedStepId(ns.id);
   };
 
@@ -555,21 +562,33 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
     () =>
       steps.map((st, idx) => ({
         id: st.id,
-        position: positions[st.id] || { x: 40 + idx * 240, y: 80 },
+        sourcePosition: Position.Right,
+        targetPosition: Position.Left,
+        position: positions[st.id] || { x: 40 + idx * 340, y: 100 },
         data: {
-          label: `${stepOpLabel(st.op)}${st.op === 'replicate' ? ` → ${copyTargetLabel(repos, st.targetId)}` : ''}\n${scheduleLabelFromValues(st.trigger, st.seconds, st.expr)}`
-            + (st.op === 'replicate' ? `\n${copyPolicy(st, st.obligation)?.label || '原型策略'}` : ''),
+          label: (
+            <div className="flow-node-content">
+              <strong className="flow-node-title">{stepOpLabel(st.op)}</strong>
+              {st.op === 'replicate' && (
+                <div className="flow-node-target">→ {copyTargetBadge(repos, st.targetId)}</div>
+              )}
+              <div className="flow-node-meta">{scheduleLabelFromValues(st.trigger, st.seconds, st.expr)}</div>
+              {st.op === 'replicate' && (
+                <div className="flow-node-meta">{copyPolicy(st, st.obligation)?.label || '原型策略'}</div>
+              )}
+            </div>
+          ),
         },
         style: {
           background: selectedStepId === st.id ? '#1e3a8a' : '#19253f',
           color: '#eaf0fa',
           border: selectedStepId === st.id ? '2px solid #60a5fa' : '1px solid #394e7a',
           borderRadius: 10,
-          padding: '11px 12px',
+          padding: '10px 12px',
           fontSize: 13,
-          lineHeight: 1.5,
-          whiteSpace: 'pre-line',
-          width: 190,
+          lineHeight: 1.45,
+          width: 256,
+          textAlign: 'left',
           boxShadow: selectedStepId === st.id ? '0 0 0 3px rgba(59,130,246,0.22)' : '0 2px 8px rgba(0,0,0,0.28)',
         },
       })),
@@ -585,6 +604,7 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
           source: req,
           target: st.id,
           animated: true,
+          markerEnd: { type: MarkerType.ArrowClosed, color: '#60a5fa', width: 16, height: 16 },
           style: { stroke: '#60a5fa', strokeWidth: 2 },
         });
       }
@@ -751,105 +771,129 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
   const needsSource = steps.some(st => st.op === 'capture' && !st.pathsText.trim());
   const invalidInterval = steps.some(st => (st.trigger === 'interval' || st.trigger === 'calendar') &&
     (st.seconds <= 0 || !Number.isInteger(st.trigger === 'calendar' ? st.seconds / 86400 : st.seconds)));
+  const hookConflict = steps.length > 1 && steps.some(st => Object.keys(st.bindings).length);
+  const clearAllHooks = () => {
+    markChanged();
+    setSteps(prev => prev.map(s => Object.keys(s.bindings).length ? { ...s, bindings: {} } : s));
+  };
   const issue = !flowName.trim() ? '请先填一个任务名称'
     : missingNode ? '请先在「设备」页启用本机，并选择执行设备'
     : repoIssue ? repoIssue
-    : steps.length > 1 && steps.some(st => Object.keys(st.bindings).length) ? '多步骤任务暂不支持脚本，请先移除脚本选择'
+    : hookConflict ? '多步骤任务暂不支持脚本，请先移除脚本选择'
     : needsSource ? '请填写至少一个要备份的目录'
     : invalidInterval ? '间隔时间必须是正整数'
     : '';
 
   return (
-    <fieldset className="card editor" disabled={!!working} onChange={markChanged}>
-      <div className="space-between">
-        <h2>{existing ? `编辑备份 · 第 ${existing.activeRev} 版` : '新建备份'}</h2>
-        <div className="row">
-          <button className="btn secondary" onClick={() => {
+    <>
+      <div className="page-title">
+        <div>
+          <h2>{existing ? `编辑备份 · 第 ${existing.activeRev} 版` : '新建备份'}</h2>
+          <p className="page-subtitle">表单与流程图共用同一份草稿，切换视图不会丢失修改或触发发布。</p>
+        </div>
+        <div className="row editor-toolbar">
+          <div className="view-switch" role="group" aria-label="编辑视图">
+            <button type="button" aria-pressed={viewMode === 'form'} disabled={!layoutReady} onClick={() => setViewMode('form')}>表单视图</button>
+            <button type="button" aria-pressed={viewMode === 'canvas'} disabled={!layoutReady} onClick={() => setViewMode('canvas')}>流程图视图</button>
+          </div>
+          <button type="button" className="btn secondary" disabled={!!working} onClick={addStep}>加一步</button>
+          <button type="button" className="btn secondary" disabled={!!working} onClick={() => {
             if ((!dirty && !layoutDirty) || window.confirm('还有没保存的修改，确定返回列表吗？')) onEdit(null);
           }}>返回列表</button>
-          <button className="btn secondary" disabled={!layoutReady} onClick={() => setViewMode(viewMode === 'canvas' ? 'form' : 'canvas')}>
-            {viewMode === 'canvas' ? '表单视图' : '流程图视图'}
-          </button>
-          <button className="btn secondary" onClick={addStep}>加一步</button>
         </div>
       </div>
-      <div className="grid-2">
-        <label>任务名称<input value={flowName} onChange={e => setFlowName(e.target.value)} /></label>
-        <label>时区<input value={timezone} onChange={e => setTimezone(e.target.value)} placeholder="Asia/Shanghai" /></label>
-      </div>
-      {viewMode === 'canvas' ? (
-        <div className="canvas-grid">
-          <div className="canvas-wrap">
-            <ReactFlow
-              nodes={rfNodes}
-              edges={rfEdges}
-              onNodesChange={onNodesChange}
-              onConnect={onConnect}
-              onNodeClick={(_, n) => setSelectedStepId(n.id)}
-              fitView
-            >
-              <Background color="#243354" gap={20} />
-              <Controls />
-            </ReactFlow>
+      <fieldset className="card editor" disabled={!!working} onChange={markChanged}>
+        <div className="grid-2">
+          <label>任务名称<input value={flowName} onChange={e => setFlowName(e.target.value)} /></label>
+          <label>时区<input value={timezone} onChange={e => setTimezone(e.target.value)} placeholder="Asia/Shanghai" /></label>
+        </div>
+        {viewMode === 'canvas' ? (
+          <div className="canvas-grid">
+            <div className="canvas-wrap">
+              <ReactFlow
+                nodes={rfNodes}
+                edges={rfEdges}
+                onNodesChange={onNodesChange}
+                onConnect={onConnect}
+                onNodeClick={(_, n) => setSelectedStepId(n.id)}
+                fitView
+                fitViewOptions={{ padding: 0.25 }}
+              >
+                <Background color="#243354" gap={20} />
+                <Controls />
+              </ReactFlow>
+            </div>
+            {selectedStep && stepFields(selectedStep)}
           </div>
-          {selectedStep && stepFields(selectedStep)}
+        ) : (
+          <div className="editor-steps">{steps.map(stepFields)}</div>
+        )}
+        <div className="inset-card task-defaults-card">
+          <h3>任务级设置</h3>
+          {cloudTargets.length > 0 && <p className="hint">
+            目标网盘：{cloudTargets.map(r => `${r.name}（${r.locator}）`).join('、')}。复制时会上传备份数据。请先在网盘上准备并登记可写的独立仓库；目标不可用时不会自动初始化仓库。
+          </p>}
+          {hasCopies && <label>复制失败自动重试次数
+            <select className="w-280" value={copyRetries} onChange={e => setCopyRetries(Number(e.target.value))}>
+              <option value={0}>0 次（默认关闭）</option>
+              {[1, 2, 3].map(count => <option key={count} value={count}>最多 {count} 次</option>)}
+            </select>
+            <span className="field-hint">所有复制分支共用。仅定时备份的自动复制遇到 Restic 临时锁冲突、超时等可识别的临时错误时重试，首次等待约 30 秒，之后每次翻倍。手动补传失败不自动重试。</span>
+          </label>}
+          <details>
+            <summary>错过定时怎么办：{missedLabel(missed)}</summary>
+            <select aria-label="错过定时的处理方式" className="w-280" value={missed} onChange={e => setMissed(e.target.value as typeof missed)}>
+              <option value="merge">合为一次补备份（推荐）</option>
+              <option value="replay">逐次补跑</option>
+              <option value="skip">直接跳过</option>
+            </select>
+          </details>
+          <p className="hint mb-0">发布后默认暂停，可在列表开启定时。本机在线备份请选择「合为一次补备份」。{(hasCopies || existing?.steps.some(st => st.op === 'replicate')) && '各复制分支共用任务时区，只复制定时备份。暂停保留复制时点，重新发布后旧版待传和未选版的批次只能手动补传。'}</p>
         </div>
-      ) : steps.map(stepFields)}
-      {cloudTargets.length > 0 && <p className="hint">
-        目标网盘：{cloudTargets.map(r => `${r.name}（${r.locator}）`).join('、')}。复制时会上传备份数据。请先在网盘上准备并登记可写的独立仓库；目标不可用时不会自动初始化仓库。
-      </p>}
-      {hasCopies && <label>复制失败自动重试次数
-        <select className="w-280" value={copyRetries} onChange={e => setCopyRetries(Number(e.target.value))}>
-          <option value={0}>0 次（默认关闭）</option>
-          {[1, 2, 3].map(count => <option key={count} value={count}>最多 {count} 次</option>)}
-        </select>
-        <span className="field-hint">所有复制分支共用。仅定时备份的自动复制遇到 Restic 临时锁冲突、超时等可识别的临时错误时重试，首次等待约 30 秒，之后每次翻倍。手动补传失败不自动重试。</span>
-      </label>}
-      <details>
-        <summary>错过定时怎么办：{missedLabel(missed)}</summary>
-        <select aria-label="错过定时的处理方式" className="w-280" value={missed} onChange={e => setMissed(e.target.value as typeof missed)}>
-          <option value="merge">合为一次补备份（推荐）</option>
-          <option value="replay">逐次补跑</option>
-          <option value="skip">直接跳过</option>
-        </select>
-      </details>
-      <p className="hint">发布后默认暂停，可在列表开启定时。本机在线备份请选择「合为一次补备份」。</p>
-      {(hasCopies || existing?.steps.some(st => st.op === 'replicate')) && <p className="hint">各复制分支共用任务时区，只复制定时备份。暂停保留复制时点，重新发布后旧版待传和未选版的批次只能手动补传。</p>}
-      {unavailable && !issue && <p className="hint">此计划暂不能开启定时：{unavailable} 可按原型预览和保存。</p>}
-      <div className="row">
-        <button className="btn" disabled={!!issue} onClick={handlePublish}>{working === 'publish' ? '发布中…' : '保存并发布'}</button>
-        <button className="btn secondary" disabled={!!issue} onClick={handlePreview}>{working === 'preview' ? '计算中…' : '预览时间表'}</button>
-        {existing && layoutDirty && layoutReady && <button className="btn secondary" onClick={handleSaveLayoutOnly}>仅保存位置</button>}
-        {issue && <span className="muted">{issue}</span>}
-      </div>
-      {previewResult && (
-        <div className="inset-card">
+        {hookConflict && (
+          <div className="banner warn space-between mt-12 mb-0" role="alert">
+            <span>多步骤任务暂不支持自定义脚本（当前有 {steps.filter(s => Object.keys(s.bindings).length).map(s => s.id).join('、')} 绑定了脚本）。</span>
+            <button type="button" className="btn secondary sm" onClick={clearAllHooks}>移除脚本选择</button>
+          </div>
+        )}
+        {unavailable && !issue && <p className="hint mt-12 mb-0">此计划暂不能开启定时：{unavailable} 可按原型预览和保存。</p>}
+        <div className="editor-actions">
           <div className="row">
-            <strong>执行预览</strong>
-            <span className="muted">顺序：<code>{previewResult.order.join(' → ')}</code></span>
-            <span className="muted">校验码：<code>{previewResult.digest.slice(0, 16)}</code></span>
+            <button className="btn" disabled={!!issue} onClick={handlePublish}>{working === 'publish' ? '发布中…' : '保存并发布'}</button>
+            <button className="btn secondary" disabled={!!issue} onClick={handlePreview}>{working === 'preview' ? '计算中…' : '预览时间表'}</button>
+            {existing && layoutDirty && layoutReady && <button className="btn secondary" onClick={handleSaveLayoutOnly}>仅保存位置</button>}
           </div>
-          {steps.map(st => {
-            const list = previewResult.schedulePreviews?.[st.id];
-            const copy = st.op === 'replicate';
-            const policy = copy && copyPolicy(st, st.obligation);
-            if (!list?.length && !(copy && st.trigger === 'on_success')) return null;
-            return <div key={st.id} className="mt-8 small">
-              步骤 <code>{st.id}</code> {copy && `复制到 ${copyTargetLabel(repos, st.targetId)} · ${policy ? policy.label : '原型策略'} · `}
-              {list?.length ? `接下来 ${list.length} 次${copy ? '选版' : '运行'}时间（浏览器时区）：` : '上一步完成后'}
-              {!!list?.length && <ul className="preview-list">
-                {list.map((t, i) => (
-                  <li key={i}>
-                    {formatPreviewTime(t.fireAt)}
-                    <span className="muted">（范围：{i === 0 && policy && policy.selectionWindow === 'since_previous' ? '首次启用时' : formatPreviewTime(t.windowStart)} ~ {formatPreviewTime(t.windowEnd)}）</span>
-                  </li>
-                ))}
-              </ul>}
-            </div>;
-          })}
+          {issue && !hookConflict && <span className="editor-issue">{issue}</span>}
         </div>
-      )}
-    </fieldset>
+        {previewResult && (
+          <div className="inset-card">
+            <div className="row">
+              <strong>执行预览</strong>
+              <span className="muted">顺序：<code>{previewResult.order.join(' → ')}</code></span>
+              <span className="muted">校验码：<code>{previewResult.digest.slice(0, 16)}</code></span>
+            </div>
+            {steps.map(st => {
+              const list = previewResult.schedulePreviews?.[st.id];
+              const copy = st.op === 'replicate';
+              const policy = copy && copyPolicy(st, st.obligation);
+              if (!list?.length && !(copy && st.trigger === 'on_success')) return null;
+              return <div key={st.id} className="mt-8 small">
+                步骤 <code>{st.id}</code> {copy && `复制到 ${copyTargetLabel(repos, st.targetId)} · ${policy ? policy.label : '原型策略'} · `}
+                {list?.length ? `接下来 ${list.length} 次${copy ? '选版' : '运行'}时间（浏览器时区）：` : '上一步完成后'}
+                {!!list?.length && <ul className="preview-list">
+                  {list.map((t, i) => (
+                    <li key={i}>
+                      {formatPreviewTime(t.fireAt)}
+                      <span className="muted">（范围：{i === 0 && policy && policy.selectionWindow === 'since_previous' ? '首次启用时' : formatPreviewTime(t.windowStart)} ~ {formatPreviewTime(t.windowEnd)}）</span>
+                    </li>
+                  ))}
+                </ul>}
+              </div>;
+            })}
+          </div>
+        )}
+      </fieldset>
+    </>
   );
 }
 

@@ -461,18 +461,95 @@ details[open] > summary { margin-bottom: 12px; }
 :focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
 
 fieldset { min-width: 0; padding: 0; margin: 0; border: 0; }
-.editor > .space-between, .step-fields > .space-between { margin-bottom: 16px; }
-.step-fields { padding-top: 16px; border-top: 1px solid var(--border); margin-top: 12px; }
+.editor { padding-bottom: 16px; }
+.editor-toolbar { align-items: center; }
+.view-switch {
+  display: inline-grid;
+  grid-template-columns: repeat(2, auto);
+  gap: 3px;
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: #0b1222;
+}
+.view-switch button {
+  min-height: 30px;
+  padding: 4px 12px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.view-switch button:hover { color: var(--text); }
+.view-switch button[aria-pressed=true] {
+  background: var(--surface-hover);
+  color: #bfdbfe;
+  font-weight: 600;
+}
+.editor-steps > .step-fields {
+  margin-top: 14px;
+  padding: 16px 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+.step-fields > .space-between { margin-bottom: 14px; }
 .step-fields details { margin-bottom: 12px; }
-.canvas-grid { display: grid; gap: 16px; grid-template-columns: minmax(0, 1.35fr) minmax(290px, 1fr); }
+.task-defaults-card { margin-top: 14px; }
+.task-defaults-card h3 { margin: 0 0 10px; font-size: 14px; color: #bfdbfe; }
+.editor-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+.editor-issue { color: #fde68a; font-size: 13px; }
+.canvas-grid {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: minmax(0, 1.35fr) minmax(300px, 1fr);
+  align-items: start;
+  margin-top: 4px;
+}
+.canvas-grid > .step-fields {
+  margin-top: 0;
+  padding: 16px 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
 .canvas-wrap {
-  height: 430px;
+  position: sticky;
+  top: 16px;
+  height: 440px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: #080d19;
   overflow: hidden;
 }
-.interval { display: grid; gap: 8px; grid-template-columns: 1fr 104px; }
+.flow-node-content { display: grid; gap: 3px; }
+.flow-node-title { font-size: 13px; color: #fff; }
+.flow-node-target { font-size: 12px; color: #dbeafe; overflow-wrap: anywhere; }
+.flow-node-meta { font-size: 11.5px; color: #c5d1e6; opacity: 0.9; }
+.interval { display: grid; gap: 8px; grid-template-columns: 1fr 104px; margin-top: 5px; margin-bottom: 12px; }
+.interval input, .interval select { margin-top: 0; margin-bottom: 0; }
+.flow-row-actions { flex-wrap: wrap; justify-content: flex-end; }
+@media (max-width: 960px) {
+  .canvas-wrap { position: static; height: 340px; }
+}
+@media (max-width: 780px) {
+  .flow-row-actions { width: 100%; justify-content: flex-start; }
+  .flow-row-actions .btn:last-child { margin-left: auto; }
+}
 
 /* Match React Flow controls to dark theme */
 .react-flow__controls {
@@ -644,8 +721,10 @@ textarea {
   display: block;
   margin: -6px 0 12px;
   font-size: 12px;
+  line-height: 1.5;
   color: var(--muted);
 }
+label .field-hint { margin-top: -6px; }
 
 .table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }

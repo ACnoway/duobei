@@ -266,15 +266,15 @@ export default function FlowDualEditor(props: Props) {
     }
   };
 
-  return (
-    <section className="card">
-      <div className="space-between section-head">
-        <div>
-          <h2>备份任务</h2>
-          <p className="page-subtitle">定时备份到本机硬盘成功后，可立即复制到其他硬盘或 Rclone 网盘，也可由各分支定时选版。暂停会保留复制时点。「立即备份」产生的版本不参与自动复制。</p>
-        </div>
-        {!needsSetup && <button className="btn" disabled={!ready} onClick={onNew}>新建备份</button>}
+  return <>
+    <div className="page-title">
+      <div>
+        <h2>备份任务</h2>
+        <p className="page-subtitle">定时备份到本机硬盘成功后，可立即复制到其他硬盘或 Rclone 网盘，也可由各分支定时选版。暂停会保留复制时点。「立即备份」产生的版本不参与自动复制。</p>
       </div>
+      {!needsSetup && <button className="btn" disabled={!ready} onClick={onNew}>新建备份</button>}
+    </div>
+    <section className="card">
       {ready && !flows.length && (
         needsSetup ? <div className="empty-state">
           <p>{!hasLocal ? '先启用面板本机，才能选择要备份的目录。' : '还没有可写且已授权的仓库。先选择备份要存到哪里。'}</p>
@@ -338,7 +338,7 @@ export default function FlowDualEditor(props: Props) {
       {failedFlow && <FailedCopies key={failedFlow.id} flow={failedFlow} repos={repos} blocked={blocked}
         sending={sending} refreshKey={copyRefresh} onRetry={retryCopy} onFlash={onFlash} onClose={() => setFailedFlowId('')} />}
     </section>
-  );
+  </>;
 }
 
 function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, onSaved, onEdit, onFlash }: Props & { existing?: FlowItem }) {

@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useRef, useState } from 'react';
+import React, { FormEvent, useEffect, useRef, useState } from 'react';
 import { apiFetch, newIdempotencyKey, NodeItem, RepoItem } from './api';
 import LocalAccess, { localRoot } from './LocalAccess';
 import RepositoryFolders from './RepositoryFolders';
@@ -17,6 +17,7 @@ export default function RepositoryDialog({ local, repos, onClose, onSaved }: {
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [browsing, setBrowsing] = useState(false);
+  const [footer, setFooter] = useState<React.ReactNode>(null);
   useEffect(() => { dialog.current?.showModal(); }, []);
   useEffect(() => {
     const controller = new AbortController();
@@ -34,60 +35,68 @@ export default function RepositoryDialog({ local, repos, onClose, onSaved }: {
     if (next === cloud) return;
     setCloud(next); setRoot(''); setConnecting(undefined); setNotice('');
   }
+  const showForm = !!locations && (!cloud || (!!selected && locations.rcloneAvailable));
+  const showFooter = showForm && !editingCloud && !browsing;
   return <dialog ref={dialog} className="repo-dialog" aria-labelledby="repo-title" onClose={onClose}
     onCancel={e => { if (busy || browsing || connecting) e.preventDefault();
       if (!busy) { setBrowsing(false); setConnecting(undefined); } }}>
-    <div className="space-between section-head">
+    <div className="dialog-head">
       <h2 id="repo-title">添加仓库</h2>
-      <button className="btn secondary sm" disabled={busy} onClick={() => dialog.current?.close()}>关闭</button>
+      <button type="button" className="btn secondary sm" disabled={busy} onClick={() => dialog.current?.close()}>关闭</button>
     </div>
-    <fieldset disabled={busy}>
-      {!browsing && <>
-        <h3>1. 备份存到哪里？</h3>
-        <div className="agent-platforms">
-          <button type="button" aria-pressed={!cloud} onClick={() => switchStorage(false)}>
-            <strong>设备硬盘</strong><span>本机磁盘、外接硬盘、已挂载的 NAS</span>
-          </button>
-          <button type="button" aria-pressed={cloud} onClick={() => switchStorage(true)}>
-            <strong>远端网盘</strong><span>WebDAV、R2、S3 或已有 Rclone 连接</span>
-          </button>
-        </div>
-      </>}
-      {!locations && !loadError && <p role="status">读取存储位置…</p>}
-      {loadError && <div role="alert" className="banner warn space-between">{loadError}
-        <button type="button" className="btn secondary sm" onClick={() => { setLoadError(''); setRetry(n => n + 1); }}>重试</button>
-      </div>}
-      {locations && <>
-        {!browsing && !cloud && <p className="hint">存储设备：{local.name}。请使用面板本机可访问的路径，Docker 部署请填写容器内路径。</p>}
-        {cloud && !browsing && <>
-          {notice && <p role="status" className="banner ok">{notice}</p>}
-          {locations.rcloneAvailable && <div className="space-between cloud-tools">
-            <span>✓ Rclone 已就绪</span>
-            {!editingCloud && <div className="row">
-              {locations.managedRoots?.includes(selected) && <button type="button" className="text-btn" onClick={() => { setNotice(''); setConnecting('update'); }}>更新凭据</button>}
-              <button type="button" className="btn secondary sm" onClick={() => { setNotice(''); setConnecting('add'); }}>连接其他网盘</button>
-            </div>}
-          </div>}
-          {!roots.length && locations.rcloneAvailable && <p className="hint">还没有授权给面板的网盘。连接后就能选择备份位置。</p>}
-          {editingCloud && <CloudConnection key={String(locations.rcloneAvailable)} locations={locations} busy={busy} setBusy={setBusy}
-            updating={connecting === 'update' ? selected : undefined} onCancel={connecting ? () => setConnecting(undefined) : undefined}
-            onDone={(next, location) => {
-              setLocations(next); setConnecting(undefined);
-              if (location) setRoot(location);
-              setNotice(location ? '已验证目录并加密保存凭据。请继续选择新建或导入仓库。' : 'Rclone 安装完成。');
-            }} />}
+    <div className="dialog-form">
+      <div className="dialog-body">
+        <fieldset disabled={busy}>
+        {!browsing && <>
+          <h3>1. 备份存到哪里？</h3>
+          <div className="agent-platforms">
+            <button type="button" aria-pressed={!cloud} onClick={() => switchStorage(false)}>
+              <strong>设备硬盘</strong><span>本机磁盘、外接硬盘、已挂载的 NAS</span>
+            </button>
+            <button type="button" aria-pressed={cloud} onClick={() => switchStorage(true)}>
+              <strong>远端网盘</strong><span>WebDAV、R2、S3 或已有 Rclone 连接</span>
+            </button>
+          </div>
         </>}
-        {cloud && !editingCloud && <label>已授权网盘
-          <select value={selected} onChange={e => { setNotice(''); setBrowsing(false); setRoot(e.target.value); }}>
-            {roots.map(path => <option key={path} value={path}>{path}</option>)}
-          </select>
-        </label>}
-        {(!cloud || (selected && locations.rcloneAvailable)) && <div hidden={editingCloud}>
-          <LocationForm key={cloud ? `cloud:${selected}` : 'disk'} root={selected || ''} locations={locations} refresh={setLocations}
-            cloud={cloud} repos={repos} browsing={browsing} setBrowsing={setBrowsing} busy={busy} setBusy={setBusy} onSaved={onSaved} />
+        {!locations && !loadError && <p role="status">读取存储位置…</p>}
+        {loadError && <div role="alert" className="banner warn space-between">{loadError}
+          <button type="button" className="btn secondary sm" onClick={() => { setLoadError(''); setRetry(n => n + 1); }}>重试</button>
         </div>}
-      </>}
-    </fieldset>
+        {locations && <>
+          {!browsing && !cloud && <p className="hint">存储设备：{local.name}。请使用面板本机可访问的路径，Docker 部署请填写容器内路径。</p>}
+          {cloud && !browsing && <>
+            {notice && <p role="status" className="banner ok">{notice}</p>}
+            {locations.rcloneAvailable && <div className="space-between cloud-tools">
+              <span>✓ Rclone 已就绪</span>
+              {!editingCloud && <div className="row">
+                {locations.managedRoots?.includes(selected) && <button type="button" className="text-btn" onClick={() => { setNotice(''); setConnecting('update'); }}>更新凭据</button>}
+                <button type="button" className="btn secondary sm" onClick={() => { setNotice(''); setConnecting('add'); }}>连接其他网盘</button>
+              </div>}
+            </div>}
+            {!roots.length && locations.rcloneAvailable && <p className="hint">还没有授权给面板的网盘。连接后就能选择备份位置。</p>}
+            {editingCloud && <CloudConnection key={String(locations.rcloneAvailable)} locations={locations} busy={busy} setBusy={setBusy}
+              updating={connecting === 'update' ? selected : undefined} onCancel={connecting ? () => setConnecting(undefined) : undefined}
+              onDone={(next, location) => {
+                setLocations(next); setConnecting(undefined);
+                if (location) setRoot(location);
+                setNotice(location ? '已验证目录并加密保存凭据。请继续选择新建或导入仓库。' : 'Rclone 安装完成。');
+              }} />}
+          </>}
+          {cloud && !editingCloud && <label>已授权网盘
+            <select value={selected} onChange={e => { setNotice(''); setBrowsing(false); setRoot(e.target.value); }}>
+              {roots.map(path => <option key={path} value={path}>{path}</option>)}
+            </select>
+          </label>}
+          {showForm && <div hidden={editingCloud}>
+            <LocationForm key={cloud ? `cloud:${selected}` : 'disk'} root={selected || ''} locations={locations} refresh={setLocations}
+              cloud={cloud} repos={repos} browsing={browsing} setBrowsing={setBrowsing} busy={busy} setBusy={setBusy} onSaved={onSaved}
+              onFooter={setFooter} />
+          </div>}
+        </>}
+        </fieldset>
+      </div>
+      {showFooter && footer && <div className="dialog-foot">{footer}</div>}
+    </div>
   </dialog>;
 }
 
@@ -96,11 +105,14 @@ function joinFolder(root: string, folder: string) {
   return folder ? root.replace(/[/\\]$/, '') + sep + folder.split('/').join(sep) : root;
 }
 
-function LocationForm({ root, cloud, locations, refresh, repos, browsing, setBrowsing, busy, setBusy, onSaved }: {
+const formId = 'repo-location-form';
+
+function LocationForm({ root, cloud, locations, refresh, repos, browsing, setBrowsing, busy, setBusy, onSaved, onFooter }: {
   locations: Locations; refresh: (data: Locations) => void;
   browsing: boolean; setBrowsing: (open: boolean) => void;
   root: string; cloud: boolean; repos: RepoItem[]; busy: boolean;
   setBusy: (busy: boolean) => void; onSaved: (message: string) => void;
+  onFooter: (node: React.ReactNode) => void;
 }) {
   const browseButton = useRef<HTMLButtonElement>(null);
   const wasBrowsing = useRef(false);
@@ -132,6 +144,16 @@ function LocationForm({ root, cloud, locations, refresh, repos, browsing, setBro
   const locator = (cloud ? 'rclone:' : '') + destination;
   const duplicate = repos.find(r => r.locator === locator);
   const validFolder = cloud ? safeName(folder) : !!disk && !!folder && folder === folder.trim();
+  const submitDisabled = busy || !validFolder || !!duplicate || !name.trim();
+
+  useEffect(() => {
+    onFooter(
+      <button className="btn block" type="submit" form={formId} disabled={submitDisabled}>
+        {busy ? '正在检查存储位置…' : importing ? '只读导入' : '创建仓库'}
+      </button>
+    );
+  }, [onFooter, submitDisabled, busy, importing]);
+  useEffect(() => () => onFooter(null), [onFooter]);
 
   function changeMode(value: boolean) {
     if (value === importing) return;
@@ -164,7 +186,7 @@ function LocationForm({ root, cloud, locations, refresh, repos, browsing, setBro
       onPick={finishBrowsing} onCancel={() => finishBrowsing()} />
   </>;
 
-  return <form onSubmit={submit} onChange={() => setError('')}>
+  return <form id={formId} onSubmit={submit} onChange={() => setError('')}>
     <h3>2. 在这里添加仓库</h3>
     <div className="agent-method">
       <button type="button" aria-pressed={!importing} onClick={() => changeMode(false)}>新建仓库</button>
@@ -196,10 +218,7 @@ function LocationForm({ root, cloud, locations, refresh, repos, browsing, setBro
       <input type="password" autoComplete="new-password" required minLength={importing ? 1 : 8} value={password} onChange={e => setPassword(e.target.value)} />
     </label>
     {!importing && <label>确认仓库密码<input type="password" autoComplete="new-password" required value={confirm} onChange={e => setConfirm(e.target.value)} /></label>}
-    <p className="hint">这是加密备份数据的 Restic 密码，不是设备或网盘的登录密码。请单独妥善保存。</p>
-    {error && <div role="alert" className="banner warn">{error}</div>}
-    <button className="btn block" type="submit" disabled={busy || !validFolder || !!duplicate || !name.trim()}>
-      {busy ? '正在检查存储位置…' : importing ? '只读导入' : '创建仓库'}
-    </button>
+    <p className="hint mb-0">这是加密备份数据的 Restic 密码，不是设备或网盘的登录密码。请单独妥善保存。</p>
+    {error && <div role="alert" className="banner warn mt-12 mb-0">{error}</div>}
   </form>;
 }

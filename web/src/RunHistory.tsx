@@ -51,14 +51,15 @@ export default function RunHistory({ runs, ready, refresh, selection, onSelect }
     list.current?.scrollIntoView({ block: 'start' });
   }
 
-  return <section className="card run-history">
-    <div className="space-between section-head">
+  return <>
+    <div className="page-title">
       <div>
         <h2>运行记录</h2>
         <p className="page-subtitle">最近 100 次运行 · 查看备份结果、日志和当时的配置</p>
       </div>
       <button className="btn secondary" onClick={refresh}>刷新</button>
     </div>
+    <section className="card run-history">
     {ready && !runs.length && <div className="empty-state">还没有运行记录。发布任务后可以手动跑一次，或者开启自动定时。</div>}
     {runs.length > 0 && <>
       <div className="space-between run-tools">
@@ -101,7 +102,7 @@ export default function RunHistory({ runs, ready, refresh, selection, onSelect }
     </>}
     {selection && <RunDialog key={selection.id} selection={selection} onSelect={onSelect}
       onClose={() => { onSelect(); refresh(); }} />}
-  </section>;
+  </section></>;
 }
 
 function RunDialog({ selection, onSelect, onClose }: {
@@ -111,18 +112,20 @@ function RunDialog({ selection, onSelect, onClose }: {
   const { id, view } = selection;
   useEffect(() => { dialog.current?.showModal(); }, []);
   return <dialog className="run-dialog" ref={dialog} aria-labelledby="run-title" onClose={onClose}>
-    <div className="space-between section-head">
+    <div className="dialog-head">
       <h2 id="run-title">运行详情</h2>
-      <button className="btn secondary sm" onClick={() => dialog.current?.close()}>关闭</button>
+      <button type="button" className="btn secondary sm" onClick={() => dialog.current?.close()}>关闭</button>
     </div>
-    <div className="space-between run-tools">
-      <div className="row">
-        <button className="btn secondary sm" aria-pressed={view === 'logs'} onClick={() => onSelect({ id, view: 'logs' })}>运行日志</button>
-        <button className="btn secondary sm" aria-pressed={view === 'replay'} onClick={() => onSelect({ id, view: 'replay' })}>当时配置</button>
+    <div className="dialog-body">
+      <div className="space-between run-tools">
+        <div className="row">
+          <button className="btn secondary sm" aria-pressed={view === 'logs'} onClick={() => onSelect({ id, view: 'logs' })}>运行日志</button>
+          <button className="btn secondary sm" aria-pressed={view === 'replay'} onClick={() => onSelect({ id, view: 'replay' })}>当时配置</button>
+        </div>
+        <span className="mono-id">{id}</span>
       </div>
-      <span className="mono-id">{id}</span>
+      <RunContent key={view} id={id} view={view} />
     </div>
-    <RunContent key={view} id={id} view={view} />
   </dialog>;
 }
 

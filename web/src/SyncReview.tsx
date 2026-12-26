@@ -86,30 +86,36 @@ function ReviewDialog({ job, onClose, onDone }: { job: SyncJob; onClose: () => v
 
   const copy = preview?.toCopy?.length ?? 0, update = preview?.toUpdate?.length ?? 0, remove = preview?.toDelete?.length ?? 0;
   return <dialog ref={dialog} className="repo-dialog" aria-labelledby="sync-heading" onClose={onClose} onCancel={e => { if (executing) e.preventDefault(); }}>
-    <div className="space-between section-head">
+    <div className="dialog-head">
       <h2 id="sync-heading">核对同步内容</h2>
-      <button className="btn secondary sm" disabled={executing} onClick={onClose}>关闭</button>
+      <button type="button" className="btn secondary sm" disabled={executing} onClick={onClose}>关闭</button>
     </div>
-    <div className="sync-paths">
-      <strong>{job.name} · {syncModeLabel(job.mode)}</strong>
-      <div>来源：<code>{job.sourcePath}</code></div>
-      <div>目标：<code>{job.targetPath}</code></div>
+    <div className="dialog-body">
+      <div className="sync-paths">
+        <strong>{job.name} · {syncModeLabel(job.mode)}</strong>
+        <div>来源：<code>{job.sourcePath}</code></div>
+        <div>目标：<code>{job.targetPath}</code></div>
+      </div>
+      {error ? <p role="alert" className="banner warn mt-12 mb-0">{error}</p> : !preview ? <p role="status">正在核对源和目标文件…</p> : <>
+        <p role="status">新增 {copy} 项 · 覆盖 {update} 项 · 删除 {remove} 项</p>
+        {copy + update + remove === 0 ? <p className="hint mb-0">没有需要同步的文件。</p> : <>
+          <p className={`banner ${remove ? 'danger' : 'warn'}`}>{remove ? '这些文件将从目标目录删除。' : '目标中的同名文件可能被覆盖。'}同步不提供撤销，请先保留独立备份。</p>
+          <Files items={preview.toDelete} label="将删除的目标文件" expanded />
+          <Files items={preview.toUpdate} label="将覆盖的目标文件" />
+          <Files items={preview.toCopy} label="将新增的文件" />
+          <p className="hint">{job.mode === 'mirror' ? '镜像执行前会再次比对，差异变化须重新预览。' : '仅复制按执行时的文件状态同步，实际变化可能不同。'}校验码：<code>{preview.digest.slice(0, 14)}</code></p>
+          <label className="agent-verify"><input type="checkbox" checked={confirmed} disabled={executing} onChange={e => setConfirmed(e.target.checked)} />
+            我已核对目标和文件清单{remove > 0 && `，同意删除 ${remove} 项`}
+          </label>
+        </>}
+      </>}
     </div>
-    {error ? <p role="alert" className="banner warn mt-12">{error}</p> : !preview ? <p role="status">正在核对源和目标文件…</p> : <>
-      <p role="status">新增 {copy} 项 · 覆盖 {update} 项 · 删除 {remove} 项</p>
-      {copy + update + remove === 0 ? <p className="hint">没有需要同步的文件。</p> : <>
-        <p className={`banner ${remove ? 'danger' : 'warn'}`}>{remove ? '这些文件将从目标目录删除。' : '目标中的同名文件可能被覆盖。'}同步不提供撤销，请先保留独立备份。</p>
-        <Files items={preview.toDelete} label="将删除的目标文件" expanded />
-        <Files items={preview.toUpdate} label="将覆盖的目标文件" />
-        <Files items={preview.toCopy} label="将新增的文件" />
-        <p className="hint">{job.mode === 'mirror' ? '镜像执行前会再次比对，差异变化须重新预览。' : '仅复制按执行时的文件状态同步，实际变化可能不同。'}校验码：<code>{preview.digest.slice(0, 14)}</code></p>
-        <label className="agent-verify"><input type="checkbox" checked={confirmed} disabled={executing} onChange={e => setConfirmed(e.target.checked)} />
-          我已核对目标和文件清单{remove > 0 && `，同意删除 ${remove} 项`}
-        </label>
-        <button className={`btn block ${remove ? 'danger' : ''}`} disabled={!confirmed || executing} onClick={execute}>
+    {preview && copy + update + remove > 0 && !error && (
+      <div className="dialog-foot">
+        <button type="button" className={`btn block ${remove ? 'danger' : ''}`} disabled={!confirmed || executing} onClick={execute}>
           {executing ? '正在同步…' : remove ? `确认同步并删除 ${remove} 项` : '确认同步'}
         </button>
-      </>}
-    </>}
+      </div>
+    )}
   </dialog>;
 }

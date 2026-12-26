@@ -187,6 +187,7 @@ function ComposeInstall({ panel, tag }: { panel: string; tag: string }) {
 
 function InstallDialog({ version, onClose }: { version?: string; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const body = useRef<HTMLDivElement>(null);
   const [deploy, setDeploy] = useState(false);
   const [platform, setPlatform] = useState<Platform>('Docker');
   const [useCompose, setUseCompose] = useState(false);
@@ -203,72 +204,76 @@ function InstallDialog({ version, onClose }: { version?: string; onClose: () => 
   const terminal = platform === 'macOS' ? 'macOS 终端' : 'Bash 终端';
   useEffect(() => { dialog.current?.showModal(); }, []);
   useEffect(() => {
-    dialog.current?.scrollTo(0, 0);
+    body.current?.scrollTo(0, 0);
     dialog.current?.querySelector<HTMLElement>('h2')?.focus();
   }, [deploy]);
   return <dialog ref={dialog} className="agent-dialog" aria-labelledby="add-device-title" onClose={onClose}>
-    <div className="space-between section-head">
+    <div className="dialog-head">
       <h2 tabIndex={-1} id="add-device-title">添加设备</h2>
-      <button type="button" className="text-btn" onClick={() => dialog.current?.close()}>关闭</button>
+      <button type="button" className="btn secondary sm" onClick={() => dialog.current?.close()}>关闭</button>
     </div>
-    {!deploy ? <form onSubmit={e => { e.preventDefault(); if (panel) setDeploy(true); }}>
-      <h3>选择目标设备的安装方式</h3>
-      <div className="agent-platforms">
-        {(Object.keys(platforms) as Platform[]).map(p => <button type="button" key={p} aria-pressed={platform === p} onClick={() => setPlatform(p)}>
-          <strong>{p}</strong><span>{platforms[p]}</span>
-        </button>)}
+    {!deploy ? <form className="dialog-form" onSubmit={e => { e.preventDefault(); if (panel) setDeploy(true); }}>
+      <div className="dialog-body" ref={body}>
+        <h3>选择目标设备的安装方式</h3>
+        <div className="agent-platforms">
+          {(Object.keys(platforms) as Platform[]).map(p => <button type="button" key={p} aria-pressed={platform === p} onClick={() => setPlatform(p)}>
+            <strong>{p}</strong><span>{platforms[p]}</span>
+          </button>)}
+        </div>
+        {dockerChoice}
+        {windows && <label>目标设备架构
+          <select value={arch} onChange={e => setArch(e.target.value as Arch)}>
+            <option value="amd64">x86-64 / Intel / AMD</option>
+            <option value="arm64">ARM64</option>
+          </select>
+        </label>}
+        <label>面板地址
+          <input type="url" value={address} onChange={e => setAddress(e.target.value)} placeholder="https://panel.example.com" autoComplete="off" required />
+        </label>
+        {address && !panel ? <p className="banner warn" role="alert">请输入 HTTPS 域名或 IPv4 地址，可带端口。不能使用本机回环地址、路径、账号或参数。</p>
+          : <p className="hint">请确认目标设备能访问此 HTTPS 地址，并且代理支持 WebSocket。本机备份不需要安装 Agent。</p>}
+        <p className="hint mb-0">接入只建立连接。要从设备页手动备份，还需在远端 Agent 上单独指定源目录、已有仓库及原生 ID，密码留在设备上。</p>
       </div>
-      {dockerChoice}
-      {windows && <label>目标设备架构
-        <select value={arch} onChange={e => setArch(e.target.value as Arch)}>
-          <option value="amd64">x86-64 / Intel / AMD</option>
-          <option value="arm64">ARM64</option>
-        </select>
-      </label>}
-      <label>面板地址
-        <input type="url" value={address} onChange={e => setAddress(e.target.value)} placeholder="https://panel.example.com" autoComplete="off" required />
-      </label>
-      {address && !panel ? <p className="banner warn" role="alert">请输入 HTTPS 域名或 IPv4 地址，可带端口。不能使用本机回环地址、路径、账号或参数。</p>
-        : <p className="hint">请确认目标设备能访问此 HTTPS 地址，并且代理支持 WebSocket。本机备份不需要安装 Agent。</p>}
-      <p className="hint">接入只建立连接。要从设备页手动备份，还需在远端 Agent 上单独指定源目录、已有仓库及原生 ID，密码留在设备上。</p>
-      <div className="space-between agent-footer">
+      <div className="dialog-foot">
         <a href="https://github.com/ACnoway/duobei/blob/master/docs/AGENT_INSTALL.md" target="_blank" rel="noreferrer">安装与升级说明</a>
         <button type="submit" className="btn" disabled={!panel}>下一步：{windows ? '下载安装包' : compose ? '获取 compose.yml' : '获取部署命令'}</button>
       </div>
-    </form> : <>
-      <div className="row mb-12">
-        <span className="badge">{platform}{windows ? ` · ${arch}` : ''}</span>
-        <span className="muted">{panel}</span>
-        <button className="text-btn" onClick={() => setDeploy(false)}>修改安装选项</button>
-      </div>
-      {dockerChoice}
-      {!tag && <p className="banner warn">当前为预览版本，将使用<a href={releases} target="_blank" rel="noreferrer">最新稳定版</a>。首次发布前不可下载。</p>}
-      {windows ? <>
-        <h3>1. 下载并双击 Windows 安装包</h3>
+    </form> : <div className="dialog-form">
+      <div className="dialog-body" ref={body}>
         <div className="row mb-12">
-          <a className="btn" href={links.setup}>下载 EXE · {arch}</a>
-          <a href={links.sums} target="_blank" rel="noreferrer">SHA256 校验清单</a>
+          <span className="badge">{platform}{windows ? ` · ${arch}` : ''}</span>
+          <span className="muted">{panel}</span>
+          <button type="button" className="text-btn" onClick={() => setDeploy(false)}>修改安装选项</button>
         </div>
-        <p className="hint">核对安装包后，以管理员身份安装。无需 PowerShell。请将以下地址粘贴到安装窗口的「面板地址」。</p>
-        <div className="cmd-box mb-12">
-          <code>{panel}</code>
-          <CopyButton value={panel} label="复制面板地址" />
-        </div>
-      </> : compose ? <ComposeInstall panel={panel} tag={tag} /> : <>
-        <div className="space-between">
-          <h3>1. 在目标设备运行命令</h3>
-          <CopyButton key={command} value={command} label="复制部署命令" />
-        </div>
-        <p className="hint">粘贴到 {terminal} 运行。{verify ? '先校验再运行' : '直接运行'} GitHub 上的<a href={links.script} target="_blank" rel="noreferrer">安装脚本</a>，{platform === 'Docker' ? '从 GHCR 拉取镜像。' : '自动识别架构并核对安装包。'}</p>
-        <pre className="log-box" tabIndex={0}>{command}</pre>
-        <label className="agent-verify"><input type="checkbox" checked={verify} onChange={e => setVerify(e.target.checked)} />执行前校验脚本 SHA256（命令较长）</label>
-      </>}
-      <PairingCode windows={windows} />
-      <div className="space-between agent-footer">
-        <span className="muted">启动后，请在设备列表确认新设备显示「在线」。</span>
-        <button className="btn secondary" onClick={() => dialog.current?.close()}>返回设备列表</button>
+        {dockerChoice}
+        {!tag && <p className="banner warn">当前为预览版本，将使用<a href={releases} target="_blank" rel="noreferrer">最新稳定版</a>。首次发布前不可下载。</p>}
+        {windows ? <>
+          <h3>1. 下载并双击 Windows 安装包</h3>
+          <div className="row mb-12">
+            <a className="btn" href={links.setup}>下载 EXE · {arch}</a>
+            <a href={links.sums} target="_blank" rel="noreferrer">SHA256 校验清单</a>
+          </div>
+          <p className="hint">核对安装包后，以管理员身份安装。无需 PowerShell。请将以下地址粘贴到安装窗口的「面板地址」。</p>
+          <div className="cmd-box mb-12">
+            <code>{panel}</code>
+            <CopyButton value={panel} label="复制面板地址" />
+          </div>
+        </> : compose ? <ComposeInstall panel={panel} tag={tag} /> : <>
+          <div className="space-between">
+            <h3>1. 在目标设备运行命令</h3>
+            <CopyButton key={command} value={command} label="复制部署命令" />
+          </div>
+          <p className="hint">粘贴到 {terminal} 运行。{verify ? '先校验再运行' : '直接运行'} GitHub 上的<a href={links.script} target="_blank" rel="noreferrer">安装脚本</a>，{platform === 'Docker' ? '从 GHCR 拉取镜像。' : '自动识别架构并核对安装包。'}</p>
+          <pre className="log-box" tabIndex={0}>{command}</pre>
+          <label className="agent-verify"><input type="checkbox" checked={verify} onChange={e => setVerify(e.target.checked)} />执行前校验脚本 SHA256（命令较长）</label>
+        </>}
+        <PairingCode windows={windows} />
       </div>
-    </>}
+      <div className="dialog-foot">
+        <span className="muted small">启动后，请在设备列表确认新设备显示「在线」。</span>
+        <button type="button" className="btn secondary" onClick={() => dialog.current?.close()}>返回设备列表</button>
+      </div>
+    </div>}
   </dialog>;
 }
 

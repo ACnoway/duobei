@@ -45,21 +45,23 @@ function SourceDialog({ onPick, onClose, suggestion, onRoots }: {
     return () => controller.abort();
   }, []);
   return <dialog ref={dialog} className="repo-dialog" aria-labelledby="source-title" onClose={onClose} onChange={e => e.stopPropagation()}>
-    <div className="space-between section-head">
+    <div className="dialog-head">
       <h2 id="source-title">选择要备份的目录</h2>
       <button type="button" className="btn secondary sm" onClick={onClose}>取消</button>
     </div>
-    <p className="hint">这里是运行面板的设备，不是浏览器所在的电脑。Docker 部署只显示容器能访问的目录。</p>
-    {error ? <p role="alert">读取失败：{error}</p> : !locations ? <p role="status">正在读取备份源…</p> : <>
-      <LocalAccess kind="source" locations={locations} suggestion={suggestion} onRefresh={(next, granted) => {
-        setLocations(next); onRoots(next.sourceRoots); setSelection(granted);
-      }} />
-      {!root ? <p className="banner warn">还没有可选目录，请先添加备份源。</p> : <>
-        <label>从这里开始浏览<select value={root} onChange={e => setSelection(e.target.value)}>
-          {roots.map(path => <option key={path}>{path}</option>)}
-        </select></label>
-        <RepositoryFolders key={root} root={root} cloud={false} source repos={[]} onPick={onPick} onCancel={onClose} />
+    <div className="dialog-body">
+      <p className="hint">这里是运行面板的设备，不是浏览器所在的电脑。Docker 部署只显示容器能访问的目录。</p>
+      {error ? <p role="alert">读取失败：{error}</p> : !locations ? <p role="status">正在读取备份源…</p> : <>
+        <LocalAccess kind="source" locations={locations} suggestion={suggestion} onRefresh={(next, granted) => {
+          setLocations(next); onRoots(next.sourceRoots); setSelection(granted);
+        }} />
+        {!root ? <p className="banner warn">还没有可选目录，请先添加备份源。</p> : <>
+          <label>从这里开始浏览<select value={root} onChange={e => setSelection(e.target.value)}>
+            {roots.map(path => <option key={path}>{path}</option>)}
+          </select></label>
+          <RepositoryFolders key={root} root={root} cloud={false} source repos={[]} onPick={onPick} onCancel={onClose} />
+        </>}
       </>}
-    </>}
+    </div>
   </dialog>;
 }

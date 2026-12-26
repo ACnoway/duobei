@@ -49,6 +49,8 @@ const stateLabels: Record<string, string> = {
   healthy: '正常',
   active: '正常',
   ready: '就绪',
+  enabled: '已启用',
+  idle: '空闲',
   running: '运行中',
   queued: '排队中',
   offered: '等待开始',
@@ -57,20 +59,25 @@ const stateLabels: Record<string, string> = {
   incomplete: '不完整',
   forgotten: '已清理',
   paused: '已暂停',
+  disabled: '已禁用',
   reconciling: '核对中',
   failed: '失败',
   partial_failed: '部分失败',
   cancelled: '已取消',
+  revoked: '已停用',
+  expired: '已过期',
+  error: '出错',
   unknown: '状态待确认',
 };
 
-const okStates = new Set(['success', 'succeeded', 'verified', 'verified_upload', 'imported_readonly', 'healthy', 'active', 'ready']);
+const okStates = new Set(['success', 'succeeded', 'verified', 'verified_upload', 'imported_readonly', 'healthy', 'active', 'ready', 'enabled']);
 const warnStates = new Set(['running', 'queued', 'offered', 'pending', 'unverified', 'incomplete', 'paused', 'reconciling', 'unknown']);
+const neutralStates = new Set(['idle', 'disabled', 'forgotten', 'cancelled']);
 
 export function StateBadge({ state }: { state?: string }) {
   const key = state || '';
-  const cls = okStates.has(key) ? 'ok' : warnStates.has(key) ? 'warn' : 'danger';
-  return <span className={`badge ${cls}`}>{stateLabels[key] ?? (key || '未知')}</span>;
+  const cls = okStates.has(key) ? 'ok' : warnStates.has(key) ? 'warn' : neutralStates.has(key) ? '' : 'danger';
+  return <span className={`badge ${cls}`.trim()}>{stateLabels[key] ?? (key || '未知')}</span>;
 }
 
 export function stepOpLabel(op: string): string {

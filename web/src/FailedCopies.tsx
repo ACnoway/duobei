@@ -45,6 +45,7 @@ export default function FailedCopies({ flow, repos, blocked, sending, refreshKey
   onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const body = useRef<HTMLDivElement>(null);
   const [cursors, setCursors] = useState<string[]>([]);
   const [page, setPage] = useState<Page | null>(); // undefined: loading, null: failed
   const [notice, setNotice] = useState<CopyNotice>();
@@ -74,7 +75,7 @@ export default function FailedCopies({ flow, repos, blocked, sending, refreshKey
   const changePage = (stack: string[]) => {
     setNotice(undefined);
     setCursors(stack);
-    dialog.current?.scrollTo(0, 0);
+    body.current?.scrollTo(0, 0);
   };
 
   const retry = async (item: FailedCopy) => {
@@ -89,46 +90,48 @@ export default function FailedCopies({ flow, repos, blocked, sending, refreshKey
       return;
     }
     setNotice(result);
-    dialog.current.scrollTo(0, 0);
+    body.current?.scrollTo(0, 0);
   };
 
   const loading = page === undefined;
   const next = page?.nextCursor;
   return <dialog ref={dialog} className="run-dialog" aria-labelledby="failed-title" onClose={onClose}>
-    <div className="space-between section-head">
+    <div className="dialog-head">
       <h2 id="failed-title">失败复制 · {flow.name}</h2>
-      <button className="btn secondary sm" onClick={() => dialog.current?.close()}>关闭</button>
+      <button type="button" className="btn secondary sm" onClick={() => dialog.current?.close()}>关闭</button>
     </div>
-    <p className="hint">包括所有版本和已移除的复制分支。补传只复制原批次，不会重新采集。手动接管后失败不再自动重试。</p>
-    <p className="hint">补传可能需要 30 分钟。关闭弹窗不会取消补传，可继续查看其他任务。</p>
-    {!flow.enabled && <p className="hint">任务已暂停，恢复定时后才会继续等待中的自动重试。</p>}
-    {blocked && <p className="hint">系统暂停或保险库已锁定，暂不能手动补传。</p>}
-    <div className="space-between section-head">
-      <span className="muted">第 {cursors.length + 1} 页 · 每页 20 条 · 浏览器时区</span>
-      <div className="row">
-        <button className="btn secondary sm" disabled={loading} onClick={() => changePage([...cursors])}>刷新</button>
-        <button className="btn secondary sm" disabled={loading || !cursors.length} onClick={() => changePage(cursors.slice(0, -1))}>上一页</button>
-        <button className="btn secondary sm" disabled={!next} onClick={() => next && changePage([...cursors, next])}>下一页</button>
-      </div>
-    </div>
-    {notice && <div role="status" className={`banner ${notice.ok ? 'ok' : 'warn'}`}>{notice.text}</div>}
-    {loading && <p role="status">正在查询失败复制…</p>}
-    {page === null && <p role="alert">失败复制加载失败，请稍后刷新。</p>}
-    {page && !page.items.length && <p className="hint">{cursors.length ? '本页已无记录，请返回上一页。' : '暂无失败复制。'}</p>}
-    {page?.items.map(item => {
-      const key = copyKey(flow.id, item);
-      const pending = sending.has(key);
-      const issue = targetIssue(repos.find(r => r.id === item.targetRepoId));
-      return <div key={key} className="list-entry space-between">
-        <div>
-          <strong>第 {item.flowRev} 版 · 步骤 {item.stepId}</strong>
-          <div className="muted-line">批次 {item.batchId} · 采集于 {fmtTime(item.capturedAt)}</div>
-          <div className="muted-line">源仓库：{repoLabel(item.sourceRepoId)} → 目标仓库：{repoLabel(item.targetRepoId, true)}</div>
-          <div className="muted-line">已重试 {item.retryCount} 次 · {pending ? '正在手动补传' : retryLabel(item, flow)}</div>
-          {issue && <div className="badge warn">{issue}，暂不能手动补传。</div>}
+    <div className="dialog-body" ref={body}>
+      <p className="hint">包括所有版本和已移除的复制分支。补传只复制原批次，不会重新采集。手动接管后失败不再自动重试。</p>
+      <p className="hint">补传可能需要 30 分钟。关闭弹窗不会取消补传，可继续查看其他任务。</p>
+      {!flow.enabled && <p className="hint">任务已暂停，恢复定时后才会继续等待中的自动重试。</p>}
+      {blocked && <p className="hint">系统暂停或保险库已锁定，暂不能手动补传。</p>}
+      <div className="space-between section-head">
+        <span className="muted">第 {cursors.length + 1} 页 · 每页 20 条 · 浏览器时区</span>
+        <div className="row">
+          <button className="btn secondary sm" disabled={loading} onClick={() => changePage([...cursors])}>刷新</button>
+          <button className="btn secondary sm" disabled={loading || !cursors.length} onClick={() => changePage(cursors.slice(0, -1))}>上一页</button>
+          <button className="btn secondary sm" disabled={!next} onClick={() => next && changePage([...cursors, next])}>下一页</button>
         </div>
-        <button className="btn sm" disabled={blocked || pending || !!issue} onClick={() => retry(item)}>{pending ? '补传中…' : '手动补传'}</button>
-      </div>;
-    })}
+      </div>
+      {notice && <div role="status" className={`banner ${notice.ok ? 'ok' : 'warn'}`}>{notice.text}</div>}
+      {loading && <p role="status">正在查询失败复制…</p>}
+      {page === null && <p role="alert">失败复制加载失败，请稍后刷新。</p>}
+      {page && !page.items.length && <p className="hint">{cursors.length ? '本页已无记录，请返回上一页。' : '暂无失败复制。'}</p>}
+      {page?.items.map(item => {
+        const key = copyKey(flow.id, item);
+        const pending = sending.has(key);
+        const issue = targetIssue(repos.find(r => r.id === item.targetRepoId));
+        return <div key={key} className="list-entry space-between">
+          <div>
+            <strong>第 {item.flowRev} 版 · 步骤 {item.stepId}</strong>
+            <div className="muted-line">批次 {item.batchId} · 采集于 {fmtTime(item.capturedAt)}</div>
+            <div className="muted-line">源仓库：{repoLabel(item.sourceRepoId)} → 目标仓库：{repoLabel(item.targetRepoId, true)}</div>
+            <div className="muted-line">已重试 {item.retryCount} 次 · {pending ? '正在手动补传' : retryLabel(item, flow)}</div>
+            {issue && <div className="badge warn">{issue}，暂不能手动补传。</div>}
+          </div>
+          <button className="btn sm" disabled={blocked || pending || !!issue} onClick={() => retry(item)}>{pending ? '补传中…' : '手动补传'}</button>
+        </div>;
+      })}
+    </div>
   </dialog>;
 }

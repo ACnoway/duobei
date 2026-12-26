@@ -29,8 +29,8 @@ export default function RecoveryOverview({ destinations, onRestore, onRepositori
   const pending = destinations.reduce((n, d) => n + d.unverifiedReplicas, 0);
   return (
     <section className="card recovery-overview">
-      <div className="space-between section-head">
-        <div className="row">
+      <div className="recovery-head">
+        <div className="recovery-head-info">
           <h3><Icon name="restore" size={18} /> 可恢复数据</h3>
           <span className={`badge ${missing ? 'warn' : 'ok'}`}>{available} / {destinations.length} 个仓库有可用版本</span>
           {pending > 0 && <span className="badge warn">{pending} 份待校验</span>}
@@ -41,7 +41,7 @@ export default function RecoveryOverview({ destinations, onRestore, onRepositori
         <div className="recovery-destination" key={d.repoId}>
           <strong>{d.name}</strong>
           {d.latestRestorableCapturedAt > 0 ? (
-            <div className="row">
+            <div className="recovery-time">
               <span>{fmtAgo(d.rpoGapSeconds + elapsed)}</span>
               <span className="muted">{fmtTime(d.latestRestorableCapturedAt)}</span>
             </div>

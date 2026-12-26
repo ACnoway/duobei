@@ -43,7 +43,7 @@ export default function LocalAccess({ kind, locations, suggestion, onRefresh }: 
     } catch (err) { setMessage((err as Error).message); }
     finally { setBusy(false); }
   }
-  return <details className="local-access inset">
+  return <details className="local-access">
     <summary>{source ? '添加其他备份源' : '添加其他硬盘或目录'}</summary>
     <p className="hint">只需授权一次，之后可直接选择该目录和下级目录。{source ? '只允许读取备份源，不授予仓库写入权限。' : '请选择盘上专门存放仓库的文件夹，不要授权整台设备。'}</p>
     <label>要授权的已有目录<input value={input ?? suggestion} onKeyDown={e => { if (e.key === 'Enter') e.preventDefault(); }} placeholder={windows ? 'D:\\Backups' : source ? '/opt/compose' : '/mnt/usb/backups'} onChange={e => { setInput(e.target.value); setMessage(''); }} /></label>

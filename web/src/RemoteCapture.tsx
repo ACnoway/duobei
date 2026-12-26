@@ -102,33 +102,35 @@ export default function RemoteCapture({ node, onRefresh }: { node: NodeItem; onR
     </div>
     {config && <Config value={config} />}
     {open && <dialog ref={dialog} className="agent-dialog" aria-label={`远端备份 · ${node.name}`} onClose={() => setOpen(false)}>
-      <div className="space-between section-head">
+      <div className="dialog-head">
         <h2>远端备份 · {node.name}</h2>
-        <button className="btn secondary sm" onClick={() => dialog.current?.close()}>关闭</button>
+        <button type="button" className="btn secondary sm" onClick={() => dialog.current?.close()}>关闭</button>
       </div>
-      <p className="hint">单次手动备份，记录不加入本机流程。成功仅表示 Agent 报告已生成快照，不代表可在面板恢复。</p>
-      {config ? <Config value={config} /> : <p className="hint">
-        在远端启动 Agent 时同时指定 <code>--capture-source</code>、<code>--capture-repo</code>、<code>--capture-native-id</code>。
-        仓库密码仅保存在远端 <code>state-dir/capture.password</code>，不提交给面板。
-      </p>}
-      {blocked && <p className="hint">{blocked}</p>}
-      {error && <div role="alert" className="banner danger">{error}</div>}
-      {pending && <div role="status" className="banner warn">{pending}</div>}
-      <button className="btn" disabled={disabled} onClick={start}>{sending ? '提交中…' : '立即备份'}</button>
-      <div className="space-between mt-12">
-        <h3>最近 10 次备份</h3>
-        <button className="btn secondary sm" disabled={sending || loading} onClick={() => { setRevision(v => v + 1); onRefresh(); }}>刷新记录</button>
-      </div>
-      {loading && <p role="status">正在读取记录…</p>}
-      {items?.length === 0 && <p className="hint">暂无远端备份记录。</p>}
-      {items?.map(item => <div className="list-entry" key={item.id}>
-        <div className="row">
-          <StateBadge state={item.state} />
-          <span className="muted">提交于 {fmtTime(item.createdAt)}{item.finishedAt && ` · 结束于 ${fmtTime(item.finishedAt)}`}</span>
+      <div className="dialog-body">
+        <p className="hint">单次手动备份，记录不加入本机流程。成功仅表示 Agent 报告已生成快照，不代表可在面板恢复。</p>
+        {config ? <Config value={config} /> : <p className="hint">
+          在远端启动 Agent 时同时指定 <code>--capture-source</code>、<code>--capture-repo</code>、<code>--capture-native-id</code>。
+          仓库密码仅保存在远端 <code>state-dir/capture.password</code>，不提交给面板。
+        </p>}
+        {blocked && <p className="hint">{blocked}</p>}
+        {error && <div role="alert" className="banner danger">{error}</div>}
+        {pending && <div role="status" className="banner warn">{pending}</div>}
+        <button className="btn" disabled={disabled} onClick={start}>{sending ? '提交中…' : '立即备份'}</button>
+        <div className="space-between mt-12">
+          <h3>最近 10 次备份</h3>
+          <button className="btn secondary sm" disabled={sending || loading} onClick={() => { setRevision(v => v + 1); onRefresh(); }}>刷新记录</button>
         </div>
-        {item.snapshotId && <div className="mono-id mt-8">快照 ID：{item.snapshotId}</div>}
-        <details className="mt-8"><summary>备份编号：{item.id}</summary><Config value={item} /></details>
-      </div>)}
+        {loading && <p role="status">正在读取记录…</p>}
+        {items?.length === 0 && <p className="hint">暂无远端备份记录。</p>}
+        {items?.map(item => <div className="list-entry" key={item.id}>
+          <div className="row">
+            <StateBadge state={item.state} />
+            <span className="muted">提交于 {fmtTime(item.createdAt)}{item.finishedAt && ` · 结束于 ${fmtTime(item.finishedAt)}`}</span>
+          </div>
+          {item.snapshotId && <div className="mono-id mt-8">快照 ID：{item.snapshotId}</div>}
+          <details className="mt-8"><summary>备份编号：{item.id}</summary><Config value={item} /></details>
+        </div>)}
+      </div>
     </dialog>}
   </div>;
 }

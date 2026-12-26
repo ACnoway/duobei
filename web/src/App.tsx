@@ -638,11 +638,11 @@ export default function App() {
         {sys?.vault.locked && (
           <div className="banner warn">
             <strong>密钥库已锁定</strong>（{vaultModeLabel(sys.vault.mode)}，原因：{sys.vault.reason || '待解锁'}）。解锁前无法执行备份或恢复。
-            <form onSubmit={handleUnlockVault} className="row mt-12">
+            <form onSubmit={handleUnlockVault} className="unlock-row">
               <input
                 type="password"
-                className="compact w-320"
-                placeholder={sys.vault.mode === 'manual' ? '请输入解锁口令' : '留空则重读密钥文件，也可填入 64 位主密钥'}
+                className="compact"
+                placeholder={sys.vault.mode === 'manual' ? '请输入解锁口令' : '留空重读密钥文件，或输入 64 位主密钥'}
                 value={unlockPass}
                 onChange={(e) => setUnlockPass(e.target.value)}
               />
@@ -668,8 +668,11 @@ export default function App() {
 
         {tab === 'overview' && (
           <>
-            <div className="page-title space-between">
-              <h2>概览</h2>
+            <div className="page-title">
+              <div>
+                <h2>概览</h2>
+                <p className="page-subtitle">查看最近可恢复的数据、设备在线状态和备份任务。</p>
+              </div>
               <button className="btn secondary" onClick={() => { refresh(); loadSystem().catch(err => flash('danger', err.message)); }}>刷新</button>
             </div>
             {ready && !flows.length && (
@@ -742,7 +745,7 @@ export default function App() {
                         <strong>{f.name}</strong>
                         <div className="muted-line">{!f.enabled ? '未开启定时' : capture?.dispatchError || `下次备份：${fmtTime(capture?.nextAt)}`}</div>
                       </div>
-                      <div className="row">
+                      <div className="overview-flow-actions">
                         {last && (
                           <button className="text-btn" onClick={() => openRunDetail(last.id)}>
                             上次{last.triggerKey.startsWith('on_success:') || last.triggerKey.startsWith('repl:') ? '复制' : '备份'} {fmtTime(last.startedAt)} <StateBadge state={last.state} />
@@ -761,8 +764,8 @@ export default function App() {
         )}
 
         {tab === 'nodes' && (
-          <div className="card">
-            <div className="space-between section-head">
+          <>
+            <div className="page-title">
               <div>
                 <h2>设备</h2>
                 <p className="page-subtitle">管理本机和远程接入的设备，查看备份工具是否安装。</p>
@@ -774,11 +777,13 @@ export default function App() {
             </div>
 
             {ready && !nodes.length && (
-              <div className="empty-state">还没有设备。备份这台机器请点「启用本机」，接入其他机器请点「添加设备」。</div>
+              <div className="card">
+                <div className="empty-state">还没有设备。备份这台机器请点「启用本机」，接入其他机器请点「添加设备」。</div>
+              </div>
             )}
 
             {nodes.map((n) => (
-              <div key={n.id} className="node-card">
+              <div key={n.id} className="card node-card">
                 <div className="space-between">
                   <div className="row">
                     <strong>{n.name}</strong>
@@ -810,21 +815,21 @@ export default function App() {
                 {!n.isLocal && <RemoteCapture node={n} onRefresh={refresh} />}
               </div>
             ))}
-          </div>
+          </>
         )}
 
         {tab === 'repos' && (
           <>
-            <div className="card">
-              <div className="space-between section-head">
-                <div>
-                  <h2>存储仓库</h2>
-                  <p className="page-subtitle">选择设备硬盘或远端网盘。每个仓库使用独立的目录和加密密码。</p>
-                </div>
-                {localNode ? <button className="btn" disabled={!!sys?.vault.locked} onClick={openRepoForm}>添加仓库</button>
-                  : ready && <button className="btn" disabled={!!busy} onClick={handleEnableLocalNode}>启用本机</button>}
+            <div className="page-title">
+              <div>
+                <h2>存储仓库</h2>
+                <p className="page-subtitle">选择设备硬盘或远端网盘。每个仓库使用独立的目录和加密密码。</p>
               </div>
-              {ready && !localNode && <p className="hint">请先启用面板本机，由它读写硬盘和已授权网盘。</p>}
+              {localNode ? <button className="btn" disabled={!!sys?.vault.locked} onClick={openRepoForm}>添加仓库</button>
+                : ready && <button className="btn" disabled={!!busy} onClick={handleEnableLocalNode}>启用本机</button>}
+            </div>
+            <div className="card">
+              {ready && !localNode && <p className="hint mb-0">请先启用面板本机，由它读写硬盘和已授权网盘。</p>}
               {addingRepo && localNode && <RepositoryDialog local={localNode} repos={repos} onClose={() => setAddingRepo(false)}
                 onSaved={message => { setAddingRepo(false); refresh(); flash('ok', message); }} />}
               {ready && !repos.length && localNode && <div className="empty-state">还没有仓库。点「添加仓库」选择存储位置，新建或只读导入已有备份。</div>}
@@ -971,60 +976,74 @@ export default function App() {
         )}
 
         {tab === 'hooks' && (
-          <div className="grid-2">
-            <div className="card">
-              <div className="space-between section-head">
-                <h2>添加自定义脚本</h2>
-                {draft && <button className="btn secondary sm" onClick={() => setTab('flows')}>返回备份草稿</button>}
+          <>
+            <div className="page-title">
+              <div>
+                <h2>自定义脚本</h2>
+                <p className="page-subtitle">管理加密脚本库，在备份任务中按阶段选择对应版本执行。</p>
               </div>
-              <p className="hint">这里管理脚本库。创建后请在「备份任务 → 自定义脚本」选择对应版本，不会自动应用到所有任务。</p>
-              <p className="hint">脚本内容会加密保存。是否允许运行由对应设备自己的配置决定，面板里不能远程打开这个开关。</p>
-              <form onSubmit={handleCreateHook}>
-                <label>脚本名称</label>
-                <input value={hookName} onChange={(e) => setHookName(e.target.value)} required />
-                <label>在哪个设备上运行</label>
-                <select value={hookNodeId} onChange={(e) => setHookNodeId(e.target.value)} required>
-                  <option value="">请选择设备</option>
-                  {nodes.map((n) => (
-                    <option key={n.id} value={n.id}>
-                      {n.name}（{n.capabilities?.scriptsEnabled ? '已允许脚本' : '默认关闭'}）
-                    </option>
-                  ))}
-                </select>
-                <label>什么时候运行</label>
-                <select value={hookPhase} onChange={(e) => setHookPhase(e.target.value as any)}>
-                  <option value="pre">备份前（失败则停止备份）</option>
-                  <option value="post_success">备份成功后（失败不影响已有快照）</option>
-                  <option value="finally">结束后（不管成功失败都执行）</option>
-                </select>
-                <label>脚本内容</label>
-                <textarea value={hookBody} onChange={(e) => setHookBody(e.target.value)} required />
-                <button className="btn" type="submit">加密保存</button>
-              </form>
+              {draft && <button className="btn secondary" onClick={() => setTab('flows')}>返回备份草稿</button>}
             </div>
-            <div className="card">
-              <h2>已保存的脚本</h2>
-              {hooksList.length === 0 ? (
-                <div className="empty-state">还没有自定义脚本。</div>
-              ) : (
-                hooksList.map((h) => (
-                  <div key={h.id} className="node-card">
-                    <div className="space-between">
-                      <div>
-                        <div className="row">
-                          <strong>{h.name}</strong>
-                          <span className="badge">第 {h.activeRev} 版</span>
-                          <span className="badge">{hookPhaseLabel(h.phase)}</span>
+            <div className="grid-2">
+              <div className="card">
+                <div className="section-head">
+                  <h3>添加自定义脚本</h3>
+                </div>
+                <p className="hint">创建后请在「备份任务 → 自定义脚本」选择对应版本，不会自动应用到所有任务。</p>
+                <p className="hint">脚本内容会加密保存。是否允许运行由对应设备自己的配置决定，面板里不能远程打开这个开关。</p>
+                <form onSubmit={handleCreateHook}>
+                  <label>脚本名称</label>
+                  <input value={hookName} onChange={(e) => setHookName(e.target.value)} required />
+                  <label>在哪个设备上运行</label>
+                  <select value={hookNodeId} onChange={(e) => setHookNodeId(e.target.value)} required>
+                    <option value="">请选择设备</option>
+                    {nodes.map((n) => (
+                      <option key={n.id} value={n.id}>
+                        {n.name}（{n.capabilities?.scriptsEnabled ? '已允许脚本' : '默认关闭'}）
+                      </option>
+                    ))}
+                  </select>
+                  <label>什么时候运行</label>
+                  <select value={hookPhase} onChange={(e) => setHookPhase(e.target.value as any)}>
+                    <option value="pre">备份前（失败则停止备份）</option>
+                    <option value="post_success">备份成功后（失败不影响已有快照）</option>
+                    <option value="finally">结束后（不管成功失败都执行）</option>
+                  </select>
+                  <label>脚本内容</label>
+                  <textarea value={hookBody} onChange={(e) => setHookBody(e.target.value)} required />
+                  <button className="btn" type="submit">加密保存</button>
+                </form>
+              </div>
+              <div className="card">
+                <div className="section-head">
+                  <h3>已保存的脚本</h3>
+                </div>
+                {hooksList.length === 0 ? (
+                  <div className="empty-state">还没有自定义脚本。</div>
+                ) : (
+                  hooksList.map((h) => {
+                    const nodeName = nodes.find(n => n.id === h.nodeId)?.name;
+                    return (
+                      <div key={h.id} className="list-entry space-between">
+                        <div>
+                          <div className="row">
+                            <strong>{h.name}</strong>
+                            <span className="badge">第 {h.activeRev} 版</span>
+                            <span className="badge">{hookPhaseLabel(h.phase)}</span>
+                          </div>
+                          <div className="muted-line">
+                            <span>设备：{nodeName ? `${nodeName}（${h.nodeId}）` : <code>{h.nodeId}</code>}</span>
+                            <span>校验码：<code>{h.digest.slice(0, 12)}</code></span>
+                          </div>
                         </div>
-                        <div className="muted small mt-8">设备：<code>{h.nodeId}</code> · 校验码：<code>{h.digest.slice(0, 12)}</code></div>
+                        <button className="btn secondary sm" onClick={() => handleRunHook(h.id)}>试运行</button>
                       </div>
-                      <button className="btn secondary sm" onClick={() => handleRunHook(h.id)}>试运行</button>
-                    </div>
-                  </div>
-                ))
-              )}
+                    );
+                  })
+                )}
+              </div>
             </div>
-          </div>
+          </>
         )}
 
         {tab === 'runs' && (
@@ -1039,8 +1058,10 @@ export default function App() {
         {tab === 'engines' && (
           <>
             <div className="page-title">
-              <h2>高级功能</h2>
-              <p className="page-subtitle">这里汇总了扩展备份引擎、文件同步、SSH 采集和跨平台支持情况；日常本机备份一般用不到。</p>
+              <div>
+                <h2>高级功能</h2>
+                <p className="page-subtitle">这里汇总了扩展备份引擎、文件同步、SSH 采集和跨平台支持情况；日常本机备份一般用不到。</p>
+              </div>
             </div>
 
             <details className="card">
@@ -1141,7 +1162,7 @@ export default function App() {
 
             <SyncReview jobs={syncJobs} onDone={() => { refresh(); flash('ok', '同步已执行完成，请核对目标文件。'); }} />
 
-            <div className="grid-2">
+            <div className="grid-2 equal">
               <div className="card">
                 <h3>无 Agent SSH 采集</h3>
                 <p className="hint">固定主机公钥指纹与允许的目录，只做只读打包；对方主机指纹一旦变化就会自动暂停。</p>
@@ -1199,8 +1220,10 @@ export default function App() {
                   </tbody>
                 </table>
               </div>
+            </div>
 
-              <h3 className="mt-12">加密中继路由</h3>
+            <div className="card">
+              <h3>加密中继路由</h3>
               <p className="hint">默认优先设备直连；只有直连不通且你明确打开时，才会临时加密转发，中继机不会保存任何备份副本。</p>
               {relayRoutes.length === 0 ? (
                 <div className="empty-state">还没有配置中继路由。</div>
@@ -1228,13 +1251,28 @@ export default function App() {
 
         {tab === 'settings' && (
           <>
+            <div className="page-title">
+              <div>
+                <h2>设置</h2>
+                <p className="page-subtitle">管理密钥库解锁方式、面板数据备份、失败通知和审计记录。</p>
+              </div>
+              <button className="btn secondary" onClick={() => { refresh(); loadSystem().catch(err => flash('danger', err.message)); }}>刷新</button>
+            </div>
             <VaultSettings vault={sys.vault} latest={selfBackups[0]} onRefresh={refresh}
               onVault={vault => setSys(old => old && { ...old, vault })} />
 
             <div className="card">
-              <h2>失败通知</h2>
-              <p className="hint">备份失败时会尝试向已启用的 Webhook 发送提醒。请用测试通知核对接收端。</p>
-              <form className="row" onSubmit={async (e) => {
+              <div className="space-between section-head">
+                <h3>失败通知</h3>
+                <button className="btn secondary sm" type="button" disabled={!notifications.some(n => n.enabled)} onClick={async () => {
+                  try {
+                    await apiFetch('/notifications/tests', { method: 'POST' });
+                    flash('ok', '测试请求已提交，请到接收端确认是否收到。');
+                  } catch (err: any) { flash('danger', err.message); }
+                }}>发一条测试</button>
+              </div>
+              <p className="hint">备份失败时会尝试向已启用的 Webhook 发送提醒。添加地址后，可点右上角「发一条测试」核对接收端。</p>
+              <form className="webhook-form" onSubmit={async (e) => {
                 e.preventDefault();
                 try {
                   await apiFetch('/notifications', { method: 'POST', body: { name: webhookName, targetUrl: webhookUrl } });
@@ -1243,20 +1281,14 @@ export default function App() {
                   flash('ok', '已添加通知地址');
                 } catch (err: any) { flash('danger', err.message); }
               }}>
-                <input className="compact w-180" value={webhookName} onChange={(e) => setWebhookName(e.target.value)} placeholder="名称" required />
-                <input className="compact w-360" value={webhookUrl} onChange={(e) => setWebhookUrl(e.target.value)} placeholder="https://hooks.example.com/duobei" required />
-                <button className="btn secondary" type="submit">添加通知</button>
-                <button className="btn secondary" type="button" disabled={!notifications.some(n => n.enabled)} onClick={async () => {
-                  try {
-                    await apiFetch('/notifications/tests', { method: 'POST' });
-                    flash('ok', '测试请求已提交，请到接收端确认是否收到。');
-                  } catch (err: any) { flash('danger', err.message); }
-                }}>发一条测试</button>
+                <input className="compact" aria-label="通知名称" value={webhookName} onChange={(e) => setWebhookName(e.target.value)} placeholder="名称" required />
+                <input className="compact" aria-label="Webhook 地址" value={webhookUrl} onChange={(e) => setWebhookUrl(e.target.value)} placeholder="https://hooks.example.com/duobei" required />
+                <button className="btn" type="submit">添加通知</button>
               </form>
               {notifications.length === 0 ? (
                 <div className="empty-state mt-12">还没设置通知地址。</div>
               ) : (
-                <ul className="simple-list">
+                <ul className="simple-list mt-12">
                   {notifications.map((n) => (
                     <li key={n.id}><strong>{n.name}</strong> → <code>{n.targetUrl}</code></li>
                   ))}
@@ -1265,7 +1297,7 @@ export default function App() {
             </div>
 
             <div className="card">
-              <h2>巡检与自动清理</h2>
+              <h3>巡检与自动清理</h3>
               <p className="hint">自动清理默认关闭，需要按仓库单独开启。</p>
               <div className="grid-3">
                 <div className="stat">
@@ -1287,22 +1319,22 @@ export default function App() {
             </div>
 
             <div className="card">
-              <h2>操作记录</h2>
+              <h3>操作记录</h3>
               {audit.length === 0 ? (
                 <div className="empty-state">暂无操作记录。</div>
               ) : (
                 <div className="table-wrap">
-                  <table>
+                  <table className="audit-table">
                     <thead><tr><th>序号</th><th>操作人</th><th>操作</th><th>对象</th><th>结果</th><th>时间</th></tr></thead>
                     <tbody>
                       {audit.map((a) => (
                         <tr key={a.seq}>
-                          <td>#{a.seq}</td>
-                          <td><code>{a.actor}</code></td>
-                          <td>{a.action}</td>
-                          <td><code>{a.resource}</code></td>
-                          <td><span className={`badge ${a.decision.startsWith('allow') ? 'ok' : 'danger'}`}>{auditDecisionLabel(a.decision)}</span></td>
-                          <td>{fmtTime(a.at)}</td>
+                          <td data-label="序号">#{a.seq}</td>
+                          <td data-label="操作人"><code>{a.actor}</code></td>
+                          <td data-label="操作">{a.action}</td>
+                          <td data-label="对象"><code>{a.resource}</code></td>
+                          <td data-label="结果"><span className={`badge ${a.decision.startsWith('allow') ? 'ok' : 'danger'}`}>{auditDecisionLabel(a.decision)}</span></td>
+                          <td data-label="时间">{fmtTime(a.at)}</td>
                         </tr>
                       ))}
                     </tbody>

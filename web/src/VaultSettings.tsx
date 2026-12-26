@@ -70,7 +70,7 @@ export default function VaultSettings({ vault, latest, onVault, onRefresh }: {
 
   return <section className="card">
     <div className="space-between section-head">
-      <h2>密钥库与面板备份</h2>
+      <h3>密钥库与面板备份</h3>
       <span className={`badge ${vault.locked ? 'warn' : 'ok'}`}>{vault.locked ? '已锁定' : '已解锁'} · {vaultModeLabel(vault.mode)}</span>
     </div>
     <p className="hint">密钥库保护仓库密码和网盘凭据。面板备份只保存管理数据，不含业务文件。恢复时还需要对应的密钥文件或手动解锁口令。</p>

@@ -81,8 +81,10 @@ export default function RestorePage({ active, ready, locked, repos, nodes, onRef
   return (
     <>
       <div className="page-title">
-        <h2>恢复数据</h2>
-        <p className="page-subtitle">单个文件通过浏览器下载。整份快照可恢复到面板本机或已授权远程设备上的空目录。</p>
+        <div>
+          <h2>恢复数据</h2>
+          <p className="page-subtitle">单个文件通过浏览器下载。整份快照可恢复到面板本机或已授权远程设备上的空目录。</p>
+        </div>
       </div>
       {tracking && (
         <section className="card restore-job" aria-live="polite" ref={status} tabIndex={-1}>

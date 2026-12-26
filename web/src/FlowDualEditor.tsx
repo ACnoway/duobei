@@ -11,6 +11,7 @@ import {
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import TaskHooks from './TaskHooks';
+import SourcePicker from './SourcePicker';
 import FailedCopies, { cloudRootDenied, cloudWriteIssue, copyKey, CopyNotice, isCloud } from './FailedCopies';
 import { apiFetch, FailedCopy, FlowItem, HookBindings, HookItem, NodeItem, RepoItem } from './api';
 import { fmtTime, stepOpLabel, storageLabel } from './ui';
@@ -55,6 +56,7 @@ interface Props {
   blocked: boolean;
   running: string;
   onNew: () => void;
+  onSetup: () => void;
   onEdit: (draft: FlowItem | null) => void;
   onSaved: () => void;
   onTriggerRun: (flowId: string) => Promise<void>;
@@ -225,6 +227,9 @@ export default function FlowDualEditor(props: Props) {
   }, [draft, failedFlowId]);
   if (draft) return <Editor {...props} existing={draft === 'new' ? undefined : draft} />;
 
+  const hasLocal = nodes.some(n => n.isLocal && !n.revokedAt);
+  const hasTarget = repos.some(r => r.canWrite && !cloudRootDenied(r));
+  const needsSetup = ready && !flows.length && (!hasLocal || !hasTarget);
   const retryCopy = async (flow: FlowItem, item: FailedCopy): Promise<CopyNotice | undefined> => {
     const key = copyKey(flow.id, item);
     if (blocked || activeCopies.has(key)) return;
@@ -268,10 +273,13 @@ export default function FlowDualEditor(props: Props) {
           <h2>备份任务</h2>
           <p className="page-subtitle">定时备份到本机硬盘成功后，可立即复制到其他硬盘或 Rclone 网盘，也可由各分支定时选版。暂停会保留复制时点。「立即备份」产生的版本不参与自动复制。</p>
         </div>
-        <button className="btn" disabled={!ready} onClick={onNew}>新建备份</button>
+        {!needsSetup && <button className="btn" disabled={!ready} onClick={onNew}>新建备份</button>}
       </div>
       {ready && !flows.length && (
-        <div className="empty-state">还没有备份任务。新建一个后，可以先手动跑一次看看效果，再打开自动备份。</div>
+        needsSetup ? <div className="empty-state">
+          <p>{!hasLocal ? '先启用面板本机，才能选择要备份的目录。' : '还没有可写且已授权的仓库。先选择备份要存到哪里。'}</p>
+          <button className="btn" onClick={props.onSetup}>{!hasLocal ? '前往概览启用本机' : '前往存储仓库'}</button>
+        </div> : <div className="empty-state">还没有备份任务。新建一个后，可以先手动跑一次看看效果，再打开自动备份。</div>
       )}
       {flows.map(f => {
         const step = f.steps.find(s => s.op === 'capture');
@@ -679,6 +687,8 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
                 <span className="field-hint">可填写范围：{runner.capabilities.allowedSources.join('、')}</span>
               )}
             </label>
+            {runner?.isLocal && !runner.revokedAt && <SourcePicker paths={st.pathsText} onChange={pathsText => change({ pathsText })} />}
+            {isCloud(repos.find(r => r.id === st.targetId)) && <p className="hint">目标是网盘，运行时会将加密备份上传到所选仓库。请先用一个小目录试备份。</p>}
             <TaskHooks runner={runner} hooks={hooks} bindings={st.bindings} onManage={onManageHooks}
               single={steps.length === 1 && st.consistency === 'online'} onChange={bindings => change({ bindings })} />
             <details>

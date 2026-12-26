@@ -15,12 +15,15 @@ python3 docs/reference/check.py
 # 构建前端与 Go 单二进制
 make all
 
-# 恢复页、任务脚本、添加设备、运行记录与仓库目录选择浏览器回归（模拟 API，不连接真实仓库、不执行脚本或安装 Agent）。需安装 Edge（Windows）或 Chromium。
+# 首次初始化、恢复页、任务脚本、添加设备、运行记录与仓库和源目录选择浏览器回归（模拟 API，不连接真实仓库、不执行脚本或安装 Agent）。需安装 Edge（Windows）或 Chromium。
 # 可通过 BROWSER_PATH 指定浏览器可执行文件；首次运行先在 web 下 npm ci。
-(cd web && npm run build && npm run test:restore && npm run test:hooks && npm run test:devices && npm run test:runs && npm run test:repos)
+(cd web && npm run build && npm run test:setup && npm run test:restore && npm run test:hooks && npm run test:devices && npm run test:runs && npm run test:repos)
 
 # 安装 restic 和 rclone 后，使用临时本地别名验证网盘新建、只读导入、备份、文件下载和恢复；不访问真实网盘。
-go test ./internal/api -run TestRcloneRepositoryRoundTrip -count=1
+go test ./internal/engine ./internal/api -run 'TestRclone|TestManagedCloud|TestBrowseLocalScope' -count=1
+
+# 可选：只在临时目录下载并校验固定的 Rclone；有 Restic 时同时验证私有程序路径，不修改系统安装。
+DUOBEI_TEST_RCLONE_INSTALL=1 go test ./internal/engine -run TestRcloneInstallLive -count=1
 
 # Linux：一键安装脚本离线回归（模拟下载与 Docker，不安装服务）
 bash tests/agent-bootstrap.sh

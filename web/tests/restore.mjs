@@ -50,7 +50,8 @@ try {
     }
     if (path === '/repositories/r/snapshots') {
       const older = Array.from({ length: 7 }, (_, i) => ({ ...versions[0], id: `old-${i}`, locator: String(i).repeat(64) }));
-      return reply({ items: [...versions.filter(s => !omitB || s.id !== 'b'), ...older] });
+      const list = [versions[3], versions[2], { ...older[0], complete: false }, versions[0], versions[1], ...older.slice(1)];
+      return reply({ items: list.filter(s => !omitB || s.id !== 'b') });
     }
     if (path.endsWith('/entries')) {
       assert.equal(searchParams.get('scope'), 'children');
@@ -86,6 +87,10 @@ try {
   await button('选版本恢复').first().click();
   assert.equal(await repo.inputValue(), 'r');
   await version.waitFor();
+  assert.equal(await version.inputValue(), 'a');
+  await page.getByText(/已跳过较新/).waitFor();
+  await version.selectOption('old-0');
+  await page.getByText(/这次备份可能不完整/).waitFor();
   const slow = page.waitForRequest('**/slow/snapshots');
   await repo.selectOption('slow');
   await slow;

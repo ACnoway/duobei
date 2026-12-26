@@ -13,6 +13,8 @@ import {
   SystemInfo,
 } from './api';
 import AgentInstall from './AgentInstall';
+import SetupForm from './SetupForm';
+import { cloudRootDenied } from './FailedCopies';
 import RemoteCapture from './RemoteCapture';
 import RecoveryOverview, { Destination } from './RecoveryOverview';
 import RunHistory, { RunSelection } from './RunHistory';
@@ -62,11 +64,10 @@ export default function App() {
   const [sseConnected, setSseConnected] = useState(false);
 
   // Auth states
-  const [setupToken, setSetupToken] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+  const pendingRuns = React.useRef(new Map<string, string>());
   const [loginName, setLoginName] = useState('admin');
   const [password, setPassword] = useState('');
-  const [vaultMode, setVaultMode] = useState<'auto' | 'manual'>('auto');
-  const [vaultPass, setVaultPass] = useState('');
   const [unlockPass, setUnlockPass] = useState('');
 
   // Domain states
@@ -245,43 +246,20 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [notice]);
 
-  const handleSetup = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setNotice(null);
-    try {
-      const res = await apiFetch('/setup', {
-        method: 'POST',
-        body: {
-          setupToken,
-          login: loginName,
-          password,
-          vaultMode,
-          vaultPassphrase: vaultMode === 'manual' ? vaultPass : '',
-        },
-      });
-      setUser(res.user);
-      setCsrfToken(res.csrfToken);
-      await loadSystem();
-      setSetupToken('');
-      setVaultPass('');
-      setPassword('');
-      flash('ok', '初始化完成，可以开始使用了');
-    } catch (err: any) {
-      flash('danger', err.message);
-    }
-  };
-
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    setNotice(null);
+    if (authBusy) return;
+    setAuthBusy(true); setNotice(null);
     try {
-      const res = await apiFetch('/sessions', { method: 'POST', body: { login: loginName, password } });
-      setUser(res.user);
+      const res = await apiFetch('/sessions', { method: 'POST', body: { login: loginName.trim(), password } });
+      setPassword('');
       setCsrfToken(res.csrfToken);
       await loadSystem();
-      setPassword('');
+      setUser(res.user);
     } catch (err: any) {
       flash('danger', err.message);
+    } finally {
+      setAuthBusy(false);
     }
   };
 
@@ -466,24 +444,36 @@ export default function App() {
   };
 
   const handleTriggerRun = async (flowId: string) => {
+    if (busy) return;
     setBusy(flowId);
     setNotice(null);
+    const pending = pendingRuns.current;
+    const key = pending.get(flowId) ?? newIdempotencyKey();
+    const triggerKey = `manual:${key}`;
+    const previous = runs.find(r => r.flowId === flowId && r.triggerKey === triggerKey);
     try {
-      const res = await apiFetch<{ jobId: string; runId?: string }>(`/flows/${flowId}/runs`, {
-        method: 'POST',
-        idempotencyKey: newIdempotencyKey(),
-        body: {},
+      // A lost response can arrive after a run commits but before the replay
+      // record is saved. The same trigger also uses the server's unique constraint.
+      const res = previous ? { runId: previous.id } : await apiFetch<{ jobId?: string; runId?: string }>(`/flows/${flowId}/runs`, {
+        method: 'POST', idempotencyKey: key, body: { triggerKey },
       });
-      if (res.runId) {
-        openRunDetail(res.runId);
-      } else {
-        // A replayed idempotent request may return only the original job ID.
+      const runId = res.runId;
+      if (runId) {
+        openRunDetail(runId);
+      } else if (res.jobId) {
         flash('ok', '备份请求已受理，请在运行记录中查看进度');
         setTab('runs');
         refresh();
+      } else {
+        throw new Error('未收到运行编号');
       }
+      pending.delete(flowId);
     } catch (err: any) {
-      flash('danger', err.message);
+      if (pending.has(flowId) || !err.status || err.status >= 500) {
+        pending.set(flowId, key);
+        flash('warn', '还不能确认备份是否启动，请先看运行记录。在本页面重试会沿用原请求编号。');
+        refresh();
+      } else flash('danger', err.message);
     } finally {
       setBusy('');
     }
@@ -511,43 +501,36 @@ export default function App() {
     </a>
   );
 
-  if (sys && !sys.initialized) {
-    return (
-      <div className="auth-wrap">
-        <div className="card auth-card">
-          <div className="auth-brand">
-            <div className="brand-icon"><Icon name="logo" size={18} /></div>
-            <h2>欢迎使用多备一份</h2>
-          </div>
-          <p className="hint">
-            第一次使用，先创建管理员账号并初始化密钥库。一次性初始化口令在服务端数据目录的 <code>setup.token</code> 文件里（启动日志只打印文件路径）。
-          </p>
-          {notice && <div className={`banner ${notice.type}`}>{notice.text}</div>}
-          <form onSubmit={handleSetup}>
-            <label>初始化口令（setup.token）</label>
-            <input value={setupToken} onChange={(e) => setSetupToken(e.target.value)} required />
-            <label>管理员账号</label>
-            <input value={loginName} onChange={(e) => setLoginName(e.target.value)} required />
-            <label>登录密码（至少 8 位）</label>
-            <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required minLength={8} />
-            <label>重启后如何解锁密钥库</label>
-            <select value={vaultMode} onChange={(e) => setVaultMode(e.target.value as 'auto' | 'manual')}>
-              <option value="auto">自动解锁（从独立密钥文件读取，推荐）</option>
-              <option value="manual">手动解锁（每次重启自己输入口令）</option>
-            </select>
-            {vaultMode === 'manual' && (
-              <>
-                <label>解锁口令（至少 8 位）</label>
-                <input type="password" value={vaultPass} onChange={(e) => setVaultPass(e.target.value)} required minLength={8} />
-              </>
-            )}
-            <button className="btn block" type="submit">开始使用</button>
-          </form>
-          <div className="auth-footer">{sourceLink}</div>
-        </div>
+  if (!sys) return <div className="auth-wrap"><section className="card auth-card">
+    <h2>暂时无法读取面板状态</h2>
+    <p role="alert">{notice?.text || '请检查网络与服务状态。'}</p>
+    <button className="btn block" onClick={() => window.location.reload()}>重新读取状态</button>
+  </section></div>;
+
+  if (!sys.initialized) return <div className="auth-wrap">
+    <div className="card auth-card setup-form-card">
+      <div className="auth-brand">
+        <div className="brand-icon"><Icon name="logo" size={18} /></div>
+        <h2>欢迎使用多备一份</h2>
       </div>
-    );
-  }
+      <SetupForm onCreated={async result => {
+        setLoginName(result.user.login);
+        setLoading(true);
+        try {
+          const info = await loadSystem();
+          if (!info.initialized) throw new Error();
+          if (result.csrfToken) {
+            setCsrfToken(result.csrfToken); setUser(result.user);
+            flash('ok', '账号已创建，接下来开始第一次备份。');
+          } else flash('warn', '账号已创建，请用刚设置的密码登录。');
+        } catch {
+          setSys(null);
+          flash('warn', '账号已创建，不用再次初始化。请重新读取状态。');
+        } finally { setLoading(false); }
+      }} />
+      <div className="auth-footer">{sourceLink}</div>
+    </div>
+  </div>;
 
   if (!user) {
     return (
@@ -564,7 +547,7 @@ export default function App() {
             <input id="login-name" autoComplete="username" value={loginName} onChange={(e) => setLoginName(e.target.value)} required />
             <label htmlFor="login-password">密码</label>
             <input id="login-password" autoComplete="current-password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
-            <button className="btn block" type="submit">登录</button>
+            <button className="btn block" type="submit" disabled={authBusy}>{authBusy ? '登录中…' : '登录'}</button>
           </form>
           <div className="auth-footer">{sourceLink}</div>
         </div>
@@ -573,7 +556,8 @@ export default function App() {
   }
 
   const localNode = nodes.find(n => n.isLocal && !n.revokedAt);
-  const writableCount = repos.filter(r => r.canWrite).length;
+  const writableCount = repos.filter(r => r.canWrite && !cloudRootDenied(r)).length;
+  const deniedCount = repos.filter(cloudRootDenied).length;
   const ready = loadedTab === tab && !loadError;
   const blocked = sys?.paused || sys?.vault.locked;
   const newFlow = (repoId = '') => {
@@ -693,17 +677,19 @@ export default function App() {
               <section className="card setup-card">
                 <div className="space-between">
                   <div>
-                    <h3>三步开始第一次本机备份</h3>
+                    <div className="step-caption">新手引导 · 第 {setupStep} 步 / 共 3 步</div>
+                    <h3>{['启用面板所在的设备', '选择备份存放位置', '选择要备份的目录'][setupStep - 1]}</h3>
                     <div className="muted mt-8">
-                      {setupStep === 1 && '先启用本机，自动检查备份工具和允许读写的目录。'}
-                      {setupStep === 2 && '本机已就绪，选择设备硬盘或远端网盘来存放备份。'}
-                      {setupStep === 3 && '仓库已就绪，挑好要备份的目录和时间就行。'}
+                      {setupStep === 1 && '本机指运行面板的服务器。启用只检查工具和目录，不会自动备份。'}
+                      {setupStep === 2 && (deniedCount ? '原网盘目录授权已移除。请恢复原授权或添加其他可写仓库。' : '仓库是加密保存备份的地方。可选硬盘或网盘，已有仓库可只读导入。')}
+                      {setupStep === 3 && '先选一个小目录，保存发布后点「立即备份」。定时备份需要单独开启。'}
                     </div>
                   </div>
                   <div className="row">
                     {setupAction}
                   </div>
                 </div>
+                {localNode?.capabilities?.tools?.restic?.available === false && <p className="banner warn mt-12">上次检查没有发现 Restic。请在面板本机安装 Restic 后，点「设备 → 刷新本机」，再添加仓库。</p>}
                 <div className="steps-bar">
                   <div className={`step-pill ${setupStep > 1 ? 'done' : 'current'}`}>
                     <span className="step-num">{setupStep > 1 ? '✓' : '1'}</span>启用本机
@@ -852,13 +838,13 @@ export default function App() {
                         <strong>{r.name}</strong>
                         <span className="badge">{storageLabel(r.locator)}</span>
                         <span className="badge">{r.origin === 'imported' ? '外部导入' : '新建'}</span>
-                        <span className={`badge ${r.canWrite ? 'ok' : 'warn'}`}>{r.canWrite ? '可写' : '只读'}</span>
+                        <span className={`badge ${r.canWrite && !cloudRootDenied(r) ? 'ok' : 'warn'}`}>{cloudRootDenied(r) ? '目录授权已移除' : r.canWrite ? '可写' : '只读'}</span>
                         {r.canMaintain && <span className="badge warn">允许清理</span>}
                       </div>
                       <code>{r.locator?.replace(/^rclone:/, '')}</code>
                     </div>
                     <div className="row">
-                      {r.canWrite && <button className="btn secondary" onClick={() => newFlow(r.id)}>{draft ? '继续编辑' : '新建备份'}</button>}
+                      {r.canWrite && !cloudRootDenied(r) && <button className="btn secondary" onClick={() => newFlow(r.id)}>{draft ? '继续编辑' : '新建备份'}</button>}
                       <button className="btn" aria-expanded={selectedRepoId === r.id} onClick={() => setSelectedRepoId(selectedRepoId === r.id ? '' : r.id)}>
                         {selectedRepoId === r.id ? '收起快照' : '查看快照'}
                       </button>
@@ -976,6 +962,7 @@ export default function App() {
               blocked={!!blocked}
               running={busy}
               onNew={() => newFlow()}
+              onSetup={() => setTab(localNode ? 'repos' : 'overview')}
               onEdit={setDraft}
               onSaved={refresh}
               onTriggerRun={handleTriggerRun}

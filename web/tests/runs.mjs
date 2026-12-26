@@ -10,7 +10,7 @@ try {
   server = await preview({ preview: { host: '127.0.0.1', port: 0 } });
   const page = await browser.newPage();
   page.setDefaultTimeout(6000);
-  const errors = [], writes = [];
+  const errors = [], writes = [], keys = [];
   page.on('pageerror', e => errors.push(e.message));
   const button = (name, scope = page) => scope.getByRole('button', { name, exact: true });
   const dialog = page.getByRole('dialog');
@@ -36,6 +36,11 @@ try {
     if (path === '/events') return route.fulfill({ status: 204 }); // no SSE fallback in this test
     if (path === '/flows') return reply({ items: [{ id: 'task_0', name: live.flowName, steps: [] }] });
     if (path === '/flows/task_0/runs') {
+      const key = req.headers()['idempotency-key'];
+      assert.ok(key);
+      assert.equal(req.postDataJSON().triggerKey, `manual:${key}`);
+      keys.push(key);
+      if (keys.length === 1) return route.abort('failed');
       if (jobOnly) return reply({ jobId: 'job' });
       runs.unshift(live);
       return reply({ runId: live.id, jobId: 'job' });
@@ -103,7 +108,10 @@ try {
   await page.setViewportSize({ width: 360, height: 740 });
   await button('概览').click();
   await button('立即备份').click();
+  await page.getByText(/在本页面重试会沿用原请求编号/).waitFor();
+  await button('立即备份').click();
   await dialog.getByText(/每 4 秒刷新/).waitFor();
+  assert.equal(keys[0], keys[1]);
   await page.clock.fastForward(4200);
   await dialog.getByText(/新增 2 个文件.*1.0 KB/).waitFor();
   await page.clock.fastForward(9000);
@@ -121,14 +129,15 @@ try {
   assert.doesNotMatch(await dialog.innerText(), /demo\/site|run_live/);
   await button('关闭', dialog).click();
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-  assert.deepEqual(writes, ['/flows/task_0/runs']);
+  assert.deepEqual(writes, Array(2).fill('/flows/task_0/runs'));
   jobOnly = true;
   await button('概览').click();
   await button('立即备份').click();
   await page.getByText(/备份请求已受理/).waitFor();
   await rows.first().waitFor();
   assert.equal(await dialog.count(), 0);
-  assert.deepEqual(writes, ['/flows/task_0/runs', '/flows/task_0/runs']);
+  assert.deepEqual(writes, Array(3).fill('/flows/task_0/runs'));
+  assert.notEqual(keys[1], keys[2]);
   assert.deepEqual(errors, []);
   console.log('Runs: search, status, paging, log refresh/retry, replay isolation, manual start, polling and mobile layout passed');
 } finally {

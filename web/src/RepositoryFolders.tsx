@@ -3,14 +3,15 @@ import { apiFetch, RepoItem } from './api';
 import { fmtBytes } from './ui';
 
 interface Listing {
+  sourcePath?: string;
   items: string[];
   truncated: boolean;
   freeBytes?: number;
   totalBytes?: number;
 }
 
-export default function RepositoryFolders({ root, cloud, repos, onPick, onCancel }: {
-  root: string; cloud: boolean; repos: RepoItem[];
+export default function RepositoryFolders({ root, cloud, repos, onPick, onCancel, source = false }: {
+  source?: boolean; root: string; cloud: boolean; repos: RepoItem[];
   onPick: (path: string) => void; onCancel: () => void;
 }) {
   const title = useRef<HTMLHeadingElement>(null);
@@ -31,12 +32,12 @@ export default function RepositoryFolders({ root, cloud, repos, onPick, onCancel
     const controller = new AbortController();
     const { signal } = controller;
     apiFetch<Listing>('/repository-locations/browse', {
-      method: 'POST', signal, body: { kind: cloud ? 'rclone' : 'local', root, directory, query: term },
+      method: 'POST', signal, body: { kind: source ? 'source' : cloud ? 'rclone' : 'local', root, directory, query: term },
     }).then(data => {
       if (!signal.aborted) setResult(data);
     }).catch(e => { if (!signal.aborted) setError(e.message); });
     return () => controller.abort();
-  }, [root, cloud, directory, term, revision]);
+  }, [root, cloud, source, directory, term, revision]);
 
   function reload(next: string) {
     setError(''); setResult(undefined); setTerm(next); setRevision(n => n + 1);
@@ -52,7 +53,7 @@ export default function RepositoryFolders({ root, cloud, repos, onPick, onCancel
   return <section className="repo-folders" aria-label="选择存储目录">
     <div className="space-between">
       <h3 ref={title} tabIndex={-1}>选择已有目录</h3>
-      <button type="button" className="btn secondary sm" onClick={onCancel}>返回填写</button>
+      {!source && <button type="button" className="btn secondary sm" onClick={onCancel}>返回填写</button>}
     </div>
     <div className="repo-folder-path">
       {path.length > 0 && <button type="button" className="text-btn" onClick={() => navigate(path.slice(0, -1))}>↑ 上一级</button>}
@@ -79,21 +80,23 @@ export default function RepositoryFolders({ root, cloud, repos, onPick, onCancel
         {term && `“${term}” · `}{result.truncated ? '仅列出前 200 个匹配目录，请缩小搜索范围。' : `共 ${result.items.length} 个可见目录`}
         {term && <button className="text-btn" type="button" onClick={() => { setQuery(''); reload(''); }}>清空搜索</button>}
       </p>
-      {!result.items.length && <div className="empty-state">{term ? '没有匹配的目录。' : '没有可列出的子目录。返回填写可指定新目录名。'}</div>}
+      {!result.items.length && <div className="empty-state">{term ? '没有匹配的目录。' : source ? '没有可列出的子目录。' : '没有可列出的子目录。返回填写可指定新目录名。'}</div>}
       <div className="repo-folder-list">
         {result.items.map(name => {
           const exists = cloud && repos.some(repo => repo.locator === `rclone:${root}/${name}`);
           return <div className="repo-folder" key={name}>
             <strong>{name}</strong>
             {!cloud && <button type="button" className="text-btn" aria-label={`进入 ${name}`} onClick={() => navigate([...path, name])}>进入</button>}
-            <button className="btn secondary sm" type="button" disabled={exists} aria-label={`选择 ${name}`}
-              onClick={() => onPick([...path, name].join('/'))}>{exists ? '已添加' : '选择'}</button>
+            {!source && <button className="btn secondary sm" type="button" disabled={exists} aria-label={`选择 ${name}`}
+              onClick={() => onPick([...path, name].join('/'))}>{exists ? '已添加' : '选择'}</button>}
           </div>;
         })}
       </div>
       <p className="hint mt-8">{cloud ? '网盘仅显示授权位置下的第一层可用目录。能列出目录不代表可以写入。'
         : '只列出目录，不显示文件、隐藏目录、软链接或已登记的本机仓库。选择目录不会写入数据。'}</p>
-      {!cloud && <button className="btn block" type="button" onClick={() => onPick(directory)}>使用当前目录</button>}
+      {source && (result.sourcePath ? <button className="btn block" type="button" onClick={() => onPick(result.sourcePath!)}>添加当前目录</button>
+        : <p className="banner warn">当前目录包含受保护位置或不允许整体备份，请进入子目录。</p>)}
+      {!source && !cloud && <button className="btn block" type="button" onClick={() => onPick(directory)}>使用当前目录</button>}
     </>}
   </section>;
 }

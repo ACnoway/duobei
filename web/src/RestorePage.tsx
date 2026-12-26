@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { apiFetch, JobItem, newIdempotencyKey, RepoItem, SnapshotReplica } from './api';
 import { fmtTime, formatLabel, provenanceLabel, StateBadge } from './ui';
 import SnapshotBrowser from './SnapshotBrowser';
+import { cloudRootDenied } from './FailedCopies';
 
 export type RestoreSource = { repoId: string; replicaId?: string };
 type Props = {
@@ -157,16 +158,19 @@ function Versions({ repo, replicaId, onSelect, ...actions }: Actions & {
   if (!items.length) return <div className="row" role="status">仓库索引中还没有快照。<button className="btn secondary sm" onClick={reload}>刷新列表</button></div>;
 
   // An explicit choice (especially a link from the repository) must never fall back to another version.
-  const snapshot = replicaId ? items.find(s => s.id === replicaId) : items[0];
+  const online = (s: SnapshotReplica) => s.format === 'restic' && s.state !== 'forgotten';
+  const snapshot = replicaId ? items.find(s => s.id === replicaId)
+    : items.find(s => online(s) && s.complete) ?? items.find(online) ?? items[0];
   return (
     <>
       <div>
         <label htmlFor="restore-version">备份时间与编号 · 共 {items.length} 个版本</label>
         <select id="restore-version" value={snapshot?.id ?? ''} onChange={e => onSelect(e.target.value)}>
           {!snapshot && <option value="" disabled>原版本已不可用，请重新选择</option>}
-          {items.map(s => <option key={s.id} value={s.id}>{snapshotLabel(s)} · {formatLabel(s.format)}{s.state === 'forgotten' ? '（已清理）' : ''}</option>)}
+          {items.map(s => <option key={s.id} value={s.id}>{snapshotLabel(s)} · {formatLabel(s.format)}{s.state === 'forgotten' ? '（已清理）' : !s.complete ? '（可能不完整）' : ''}</option>)}
         </select>
       </div>
+      {!replicaId && snapshot !== items[0] && <p className="restore-wide hint" role="status">已跳过较新的不可直接恢复或不完整版本，请核对所选时间与编号。</p>}
       {snapshot && <SnapshotActions key={snapshot.id} snapshot={snapshot} repo={repo} {...actions} />}
     </>
   );
@@ -175,6 +179,7 @@ function Versions({ repo, replicaId, onSelect, ...actions }: Actions & {
 function SnapshotActions({ repo, snapshot, locked, busy, submit }: Actions & { repo: RepoItem; snapshot: SnapshotReplica }) {
   const [mode, setMode] = useState<'files' | 'whole'>();
   const [target, setTarget] = useState('');
+  if (cloudRootDenied(repo)) return <p className="restore-wide banner warn" role="status">网盘目录授权已移除。当前仅能查看索引，请先恢复原位置的授权。</p>;
   if (snapshot.state === 'forgotten') return <p className="restore-wide muted" role="status">这个版本已清理，请选择其他版本。</p>;
   if (snapshot.format !== 'restic') return <p className="restore-wide muted" role="status">离线归档需要先检查空间并解包，不能在这里直接浏览或恢复。</p>;
   return (

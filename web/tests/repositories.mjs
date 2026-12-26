@@ -29,7 +29,7 @@ try {
       { id: 'n', name: '本机', isLocal: true, capabilities: { allowedRepos: ['/old'] } },
       { id: 'remote', name: '独立设备', capabilities: { allowedRepos: ['/remote'] } },
     ] });
-    const locations = () => ({ localRoots: ['/mnt/a', '/mnt/b'], rcloneRoots: roots, rcloneAvailable: installed, rcloneInstallable: true, managedRoots: roots.filter(r => r.startsWith('home:')) });
+    const locations = () => ({ localRoots: ['/mnt/a', '/mnt/b'], sourceRoots: ['/srv', '/data'], rcloneRoots: roots, rcloneAvailable: installed, rcloneInstallable: true, managedRoots: roots.filter(r => r.startsWith('home:')) });
     if (path === '/repository-locations') return reply(locations());
     if (path === '/rclone/install') {
       assert.equal(req.method(), 'POST'); assert.equal(req.headers()['x-csrf-token'], 'test');
@@ -50,6 +50,10 @@ try {
       const payload = req.postDataJSON();
       browsed.push({ payload, method: req.method(), csrf: req.headers()['x-csrf-token'] });
       const { kind, root, directory, query } = payload;
+      if (kind === 'source') {
+        if (directory === '网站') return reply({ items: [], sourcePath: `${root}/网站` });
+        return reply({ items: ['网站'] });
+      }
       if (kind === 'rclone') {
         if (root === 'drive:backups') return slow.then(() => reply({ items: ['过期目录'] }));
         return reply({ items: ['网站', '长目录'.repeat(50)] });
@@ -193,6 +197,22 @@ try {
     assert.deepEqual(Object.keys(payload).sort(), ['directory', 'kind', 'query', 'root']);
   }
   assert.deepEqual(browsed.at(-1).payload, { kind: 'rclone', root: roots[1], directory: '', query: '' });
+  const paths = page.getByLabel(/要备份的目录（每行一个）/);
+  await paths.fill('/srv/demo');
+  for (let i = 0; i < 2; i++) {
+    await button('选择备份目录').click();
+    await dialog.getByLabel('允许备份的范围').selectOption('/data');
+    await dialog.getByText(/当前目录包含受保护位置/).waitFor();
+    assert.equal(await button('添加当前目录').count(), 0);
+    await button('进入 网站').click();
+    await button('添加当前目录').click();
+    assert.equal(await paths.inputValue(), '/srv/demo\n/data/网站');
+  }
+  await page.getByText('这个目录已在列表中').waitFor();
+  assert.deepEqual(browsed.at(-1).payload, { kind: 'source', root: '/data', directory: '网站', query: '' });
+  await button('设置').click();
+  await button('备份任务').click();
+  assert.equal(await paths.inputValue(), '/srv/demo\n/data/网站');
   assert.deepEqual(errors, []);
   console.log('Repositories: storage selection, folder browsing, space, retry, isolation, import, mobile and flow handoff passed');
 } finally {

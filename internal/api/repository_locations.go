@@ -17,6 +17,7 @@ import (
 
 type repositoryLocations struct {
 	LocalRoots        []string `json:"localRoots"`
+	SourceRoots       []string `json:"sourceRoots"`
 	RcloneRoots       []string `json:"rcloneRoots"`
 	RcloneAvailable   bool     `json:"rcloneAvailable"`
 	RcloneInstallable bool     `json:"rcloneInstallable"`
@@ -34,11 +35,16 @@ func (s *Server) repositoryLocations(w http.ResponseWriter, r *http.Request) *re
 		writeErr(w, r, http.StatusInternalServerError, "DB_ERROR", "无法读取设备状态", "", "", true)
 		return nil
 	}
-	locations := &repositoryLocations{LocalRoots: []string{}, RcloneRoots: []string{}}
+	locations := &repositoryLocations{LocalRoots: []string{}, SourceRoots: []string{}, RcloneRoots: []string{}}
 	if enabled {
 		for _, root := range s.agentCfg.AllowedRepos {
 			if abs, err := filepath.Abs(root); err == nil && root != "" {
 				locations.LocalRoots = append(locations.LocalRoots, abs)
+			}
+		}
+		for _, root := range s.agentCfg.AllowedSources {
+			if abs, err := filepath.Abs(root); err == nil && root != "" && !strings.ContainsAny(abs, "\r\n") {
+				locations.SourceRoots = append(locations.SourceRoots, abs)
 			}
 		}
 		locations.RcloneRoots = append(locations.RcloneRoots, s.restic.RcloneRoots...)
@@ -76,6 +82,7 @@ func (s *Server) repositoryLocator(owner, locator string) (string, error) {
 
 type folderList struct {
 	Items      []string `json:"items"`
+	SourcePath string   `json:"sourcePath,omitempty"`
 	Truncated  bool     `json:"truncated"`
 	FreeBytes  *uint64  `json:"freeBytes,omitempty"`
 	TotalBytes *uint64  `json:"totalBytes,omitempty"`
@@ -106,11 +113,20 @@ func (s *Server) handleBrowseRepositoryLocation(w http.ResponseWriter, r *http.R
 	ctx := r.Context()
 	var err error
 	switch {
-	case req.Kind == "local" && slices.Contains(locations.LocalRoots, req.Root):
+	case req.Kind == "local" && slices.Contains(locations.LocalRoots, req.Root),
+		req.Kind == "source" && slices.Contains(locations.SourceRoots, req.Root):
 		var protected []string
 		protected, err = s.protectedLocalPaths(ctx)
 		if err == nil {
 			list.FreeBytes, list.TotalBytes, err = browseLocal(ctx, req.Root, req.Directory, protected, visit)
+			if err == nil && req.Kind == "source" {
+				// Allow navigating through a parent of a protected location, but
+				// never offer the entire parent for capture. Dispatch checks again.
+				path := filepath.Join(req.Root, filepath.FromSlash(req.Directory))
+				if _, check := checkedPath(path, s.agentCfg.AllowedSources, protected); check == nil {
+					list.SourcePath = path
+				}
+			}
 		}
 	case req.Kind == "rclone" && req.Directory == "" && slices.Contains(locations.RcloneRoots, req.Root):
 		list.FreeBytes, list.TotalBytes, err = s.restic.BrowseRcloneRoot(ctx, req.Root, visit)

@@ -172,6 +172,10 @@ func testRepositoryRoundTrip(t *testing.T, cloud bool) {
 		t.Fatalf("unexpected access before enabling local node: %d", resp.Code)
 	}
 
+	if resp := browse("source", filepath.Dir(srcDir), "", "", nil); resp.Code != http.StatusForbidden {
+		t.Fatalf("source visible before enrollment: %d", resp.Code)
+	}
+
 	// 2. Enable local node twice (must be idempotent)
 	rrNode1 := doReq("POST", "/api/v1/nodes/local", nil, nil)
 	if rrNode1.Code != http.StatusCreated {
@@ -191,6 +195,20 @@ func testRepositoryRoundTrip(t *testing.T, cloud bool) {
 	}
 
 	t.Run("BrowseLocations", func(t *testing.T) {
+		sources := filepath.Dir(srcDir)
+		for _, bad := range [][2]string{{repoRoot, ""}, {srcDir, ""}, {sources, "../repos"}, {sources, "site/app.db"}} {
+			if resp := browse("source", bad[0], bad[1], "", nil); resp.Code != http.StatusForbidden {
+				t.Fatalf("unexpected source access: %v %d", bad, resp.Code)
+			}
+		}
+		resp := browse("source", sources, "site", "", nil)
+		var listing struct {
+			SourcePath string
+			Items      []string
+		}
+		if resp.Code != 200 || json.Unmarshal(resp.Body.Bytes(), &listing) != nil || listing.SourcePath != srcDir || len(listing.Items) != 1 || listing.Items[0] != "uploads" {
+			t.Fatalf("source listing: %d %s", resp.Code, resp.Body)
+		}
 		kind, base := "local", repoRoot
 		if cloud {
 			kind, base = "rclone", "duobeifixture:repos"

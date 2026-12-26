@@ -611,6 +611,11 @@ code {
 }
 
 .repo-dialog { width: min(610px, calc(100% - 24px)); }
+.sync-paths { min-width: 0; max-width: 100%; line-height: 1.9; font-size: 13px; overflow-wrap: anywhere; }
+.sync-files { margin: 12px 0; }
+.sync-files summary { color: var(--text-secondary); }
+.sync-files ol { padding: 10px 12px 10px 42px; border-radius: var(--radius-sm); background: var(--bg); max-height: 220px; overflow: auto; }
+.sync-files code { overflow-wrap: anywhere; white-space: pre-wrap; unicode-bidi: isolate; }
 .cloud-tools { margin-bottom: 14px; font-size: 13px; color: #86efac; }
 .cloud-setup.inset { padding: 16px; margin-bottom: 14px; border-color: var(--border-strong); }
 .cloud-setup h3 { font-size: 16px; }

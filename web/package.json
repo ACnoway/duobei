@@ -8,6 +8,7 @@
     "build": "tsc && vite build && node -e \"require('node:fs').writeFileSync('dist/.gitkeep', '\\n')\"",
     "preview": "vite preview",
     "test:setup": "node tests/setup.mjs",
+    "test:safety": "node tests/safety.mjs",
     "test:restore": "node tests/restore.mjs",
     "test:hooks": "node tests/task-hooks.mjs",
     "test:devices": "node tests/devices.mjs",

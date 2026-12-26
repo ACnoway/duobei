@@ -17,7 +17,8 @@ make all
 
 # 首次初始化、恢复页、任务脚本、添加设备、运行记录与仓库和源目录选择浏览器回归（模拟 API，不连接真实仓库、不执行脚本或安装 Agent）。需安装 Edge（Windows）或 Chromium。
 # 可通过 BROWSER_PATH 指定浏览器可执行文件；首次运行先在 web 下 npm ci。
-(cd web && npm run build && npm run test:setup && npm run test:restore && npm run test:hooks && npm run test:devices && npm run test:runs && npm run test:repos)
+(cd web && npm run build && npm run test:setup && npm run test:restore && npm run test:hooks && npm run test:devices && npm run test:runs && npm run test:repos && npm run test:safety)
+# test:safety 使用模拟接口核对密钥库操作与镜像删除确认，不会更换真实密钥或同步文件。
 
 # 安装 restic 和 rclone 后，使用临时本地别名验证网盘新建、只读导入、备份、文件下载和恢复；不访问真实网盘。
 go test ./internal/engine ./internal/api -run 'TestRclone|TestManagedCloud|TestBrowseLocalScope' -count=1

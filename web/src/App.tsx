@@ -14,6 +14,8 @@ import {
 } from './api';
 import AgentInstall from './AgentInstall';
 import SetupForm from './SetupForm';
+import SyncReview, { SyncJob } from './SyncReview';
+import VaultSettings, { PanelBackup } from './VaultSettings';
 import { cloudRootDenied } from './FailedCopies';
 import RemoteCapture from './RemoteCapture';
 import RecoveryOverview, { Destination } from './RecoveryOverview';
@@ -36,7 +38,6 @@ import {
   serviceManagerLabel,
   StateBadge,
   storageLabel,
-  syncModeLabel,
   unsupportedItemLabel,
   vaultModeLabel,
 } from './ui';
@@ -80,7 +81,7 @@ export default function App() {
   const [audit, setAudit] = useState<AuditItem[]>([]);
   const [notifications, setNotifications] = useState<any[]>([]);
   const [overviewSummary, setOverviewSummary] = useState<Destination[]>([]);
-  const [selfBackups, setSelfBackups] = useState<any[]>([]);
+  const [selfBackups, setSelfBackups] = useState<PanelBackup[]>([]);
   const [maintPreview, setMaintPreview] = useState<any>(null);
   const [maintAdminPass, setMaintAdminPass] = useState('');
   const [maintBusy, setMaintBusy] = useState(false);
@@ -116,17 +117,15 @@ export default function App() {
   const [archiveChains, setArchiveChains] = useState<any[]>([]);
   const [duplicityProbe, setDuplicityProbe] = useState<any>(null);
   const [dbCompat, setDbCompat] = useState<any[]>([]);
-  const [syncJobs, setSyncJobs] = useState<any[]>([]);
+  const [syncJobs, setSyncJobs] = useState<SyncJob[]>([]);
   const [sshSources, setSshSources] = useState<any[]>([]);
   const [flowTemplates, setFlowTemplates] = useState<any[]>([]);
-  const [syncPreview, setSyncPreview] = useState<any>(null);
 
   // Platform & relay states
   const [platformMatrix, setPlatformMatrix] = useState<any[]>([]);
   const [relayRoutes, setRelayRoutes] = useState<any[]>([]);
 
   // Settings vault & webhook
-  const [switchPass, setSwitchPass] = useState('');
   const [webhookName, setWebhookName] = useState('备份告警');
   const [webhookUrl, setWebhookUrl] = useState('');
 
@@ -1140,58 +1139,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="card">
-              <h3>文件直接同步（Rclone / Rsync）</h3>
-              <p className="hint">默认只复制不删除文件。镜像模式执行前必须先预览删除清单，而且不能指向已登记的备份仓库。</p>
-              {syncJobs.length === 0 ? (
-                <div className="empty-state">还没有文件同步任务。</div>
-              ) : (
-                <div className="table-wrap">
-                  <table>
-                    <thead><tr><th>名称</th><th>工具 / 模式</th><th>源目录 → 目标目录</th><th>状态</th><th>操作</th></tr></thead>
-                    <tbody>
-                      {syncJobs.map((j) => (
-                        <tr key={j.id}>
-                          <td><strong>{j.name}</strong> {j.cryptEnabled && <span className="badge">加密</span>}</td>
-                          <td><code>{j.engine}</code> · <span className="badge">{syncModeLabel(j.mode)}</span></td>
-                          <td><code>{j.sourcePath}</code> → <code>{j.targetPath}</code></td>
-                          <td><StateBadge state={j.state} /></td>
-                          <td>
-                            <button className="btn secondary sm" onClick={async () => {
-                              try {
-                                const pv = await apiFetch<any>(`/sync-jobs/${j.id}/preview`, { method: 'POST' });
-                                setSyncPreview({ jobId: j.id, ...pv });
-                              } catch (e: any) { flash('danger', e.message); }
-                            }}>预览差异</button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-              {syncPreview && (
-                <div className="inset-card space-between">
-                  <div>
-                    <strong>差异预览</strong>
-                    <div className="muted small mt-8">
-                      新增 {syncPreview.toCopy?.length || 0} 项 · 更新 {syncPreview.toUpdate?.length || 0} 项 · 删除 {syncPreview.toDelete?.length || 0} 项 · 校验码 <code>{String(syncPreview.digest || '').slice(0, 14)}</code>
-                    </div>
-                  </div>
-                  <div className="row">
-                    <button className="btn secondary sm" onClick={() => setSyncPreview(null)}>取消</button>
-                    <button className="btn sm" onClick={async () => {
-                      try {
-                        await apiFetch(`/sync-jobs/${syncPreview.jobId}/execute`, { method: 'POST', body: { confirmedDigest: syncPreview.digest } });
-                        setSyncPreview(null);
-                        refresh();
-                        flash('ok', '同步已按预览执行完成');
-                      } catch (e: any) { flash('danger', e.message); }
-                    }}>按预览执行</button>
-                  </div>
-                </div>
-              )}
-            </div>
+            <SyncReview jobs={syncJobs} onDone={() => { refresh(); flash('ok', '同步已执行完成，请核对目标文件。'); }} />
 
             <div className="grid-2">
               <div className="card">
@@ -1280,62 +1228,12 @@ export default function App() {
 
         {tab === 'settings' && (
           <>
-            <div className="card">
-              <h2>密钥库</h2>
-              <p className="hint">
-                当前方式：<strong>{vaultModeLabel(sys?.vault.mode)}</strong> · 密钥编号：<code>{sys?.vault.keyId || '—'}</code> · 版本：v{sys?.vault.activeKeyVersion}
-              </p>
-              <div className="row mb-12">
-                <button className="btn secondary" onClick={async () => {
-                  try {
-                    await apiFetch('/vault/lock', { method: 'POST' });
-                    await loadSystem();
-                    flash('warn', '密钥库已锁定');
-                  } catch (e: any) { flash('danger', e.message); }
-                }}>立刻锁定</button>
-                <button className="btn" onClick={async () => {
-                  try {
-                    await apiFetch('/vault/rotate', { method: 'POST', body: { passphrase: switchPass } });
-                    await loadSystem();
-                    flash('ok', '主密钥已更换');
-                  } catch (e: any) { flash('danger', e.message); }
-                }}>更换主密钥</button>
-                <button className="btn secondary" onClick={async () => {
-                  try {
-                    const res = await apiFetch('/self-backups', { method: 'POST' });
-                    refresh();
-                    flash('ok', `面板数据已备份：${res.id}（校验码 ${res.sha256.slice(0, 12)}）`);
-                  } catch (e: any) { flash('danger', e.message); }
-                }}>备份面板数据</button>
-              </div>
-              {selfBackups.length > 0 && (
-                <p className="hint">
-                  最近一次面板备份：<code>{selfBackups[0].id}</code>（{fmtBytes(selfBackups[0].bytes)}，结构 v{selfBackups[0].schemaVersion}，{fmtTime(selfBackups[0].createdAt)}）
-                </p>
-              )}
-              <div className="row">
-                <input
-                  type="password"
-                  className="compact w-320"
-                  placeholder={sys?.vault.mode === 'auto' ? '切换到手动解锁时需填新口令（至少 8 位）' : '可选填当前口令'}
-                  value={switchPass}
-                  onChange={(e) => setSwitchPass(e.target.value)}
-                />
-                <button className="btn secondary" onClick={async () => {
-                  try {
-                    const target = sys?.vault.mode === 'auto' ? 'manual' : 'auto';
-                    await apiFetch('/vault/mode', { method: 'POST', body: { mode: target, passphrase: switchPass } });
-                    setSwitchPass('');
-                    await loadSystem();
-                    flash('ok', `已切换为「${vaultModeLabel(target)}」`);
-                  } catch (e: any) { flash('danger', e.message); }
-                }}>改为{sys?.vault.mode === 'auto' ? '手动口令解锁' : '自动解锁'}</button>
-              </div>
-            </div>
+            <VaultSettings vault={sys.vault} latest={selfBackups[0]} onRefresh={refresh}
+              onVault={vault => setSys(old => old && { ...old, vault })} />
 
             <div className="card">
               <h2>失败通知</h2>
-              <p className="hint">备份失败时会往这些 Webhook 地址发提醒。</p>
+              <p className="hint">备份失败时会尝试向已启用的 Webhook 发送提醒。请用测试通知核对接收端。</p>
               <form className="row" onSubmit={async (e) => {
                 e.preventDefault();
                 try {
@@ -1348,10 +1246,10 @@ export default function App() {
                 <input className="compact w-180" value={webhookName} onChange={(e) => setWebhookName(e.target.value)} placeholder="名称" required />
                 <input className="compact w-360" value={webhookUrl} onChange={(e) => setWebhookUrl(e.target.value)} placeholder="https://hooks.example.com/duobei" required />
                 <button className="btn secondary" type="submit">添加通知</button>
-                <button className="btn secondary" type="button" onClick={async () => {
+                <button className="btn secondary" type="button" disabled={!notifications.some(n => n.enabled)} onClick={async () => {
                   try {
                     await apiFetch('/notifications/tests', { method: 'POST' });
-                    flash('ok', '已发出测试通知');
+                    flash('ok', '测试请求已提交，请到接收端确认是否收到。');
                   } catch (err: any) { flash('danger', err.message); }
                 }}>发一条测试</button>
               </form>

@@ -76,7 +76,7 @@ func (s *Server) handleImportRepository(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, r, http.StatusUnprocessableEntity, "MISSING_LOCATOR", "仓库路径不能为空", "locator", "", false)
 		return
 	}
-	canonPath, err := s.repositoryLocator(req.Locator)
+	canonPath, err := s.repositoryLocator(sess.UserID, req.Locator)
 	if err != nil {
 		writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "仓库位置未获授权，请选择允许的硬盘目录或网盘子目录", "locator", "", false)
 		return
@@ -211,7 +211,7 @@ func (s *Server) handleCreateRepository(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, r, http.StatusUnprocessableEntity, "MISSING_LOCATOR", "仓库路径不能为空", "locator", "", false)
 		return
 	}
-	canonPath, err := s.repositoryLocator(req.Locator)
+	canonPath, err := s.repositoryLocator(sess.UserID, req.Locator)
 	if err != nil {
 		writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "仓库位置未获授权，请选择允许的硬盘目录或网盘子目录", "locator", "", false)
 		return

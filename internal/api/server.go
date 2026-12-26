@@ -42,15 +42,15 @@ type ErrorResponse struct {
 
 type Server struct {
 	authBudget authBudget
-	db       *store.DB
+	db         *store.DB
 	auth     *auth.Service
 	vault    *vault.Vault
 	restic   *engine.ResticEngine
 	runner   *scheduler.Runner
 	gateway  *gateway.Gateway
 	broker   *EventBroker
-	agentCfg agent.Config
-	webFS    fs.FS
+	agentCfg   agent.Config
+	webFS      fs.FS
 	mux      *http.ServeMux
 }
 
@@ -145,6 +145,9 @@ func (s *Server) registerRoutes() {
 
 	// Repositories
 	s.mux.Handle("GET /api/v1/repository-locations", s.requireAuth(false, http.HandlerFunc(s.handleRepositoryLocations)))
+	s.mux.Handle("POST /api/v1/rclone/install", s.requireAuth(true, http.HandlerFunc(s.handleInstallRclone)))
+	s.mux.Handle("POST /api/v1/rclone/connections", s.requireAuth(true, http.HandlerFunc(s.handleSaveCloud)))
+	s.mux.Handle("PUT /api/v1/rclone/connections", s.requireAuth(true, http.HandlerFunc(s.handleSaveCloud)))
 	s.mux.Handle("POST /api/v1/repository-locations/browse", s.requireAuth(true, http.HandlerFunc(s.handleBrowseRepositoryLocation)))
 	s.mux.Handle("POST /api/v1/repositories/imports", s.requireAuth(true, http.HandlerFunc(s.handleImportRepository)))
 	s.mux.Handle("POST /api/v1/repositories", s.requireAuth(true, http.HandlerFunc(s.handleCreateRepository)))
@@ -214,7 +217,7 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 		"schemaVersion": schemaVer,
 		"paused":        paused,
 		"pauseReason":   pauseReason,
-		"vault":         s.vault.Status(),
+		"vault":     s.vault.Status(),
 		"features": map[string]bool{
 			"localNode":         true,
 			"remoteAgentWss":    true,
@@ -229,15 +232,15 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 			"multiTarget":       true,
 			"offlineArchive":    true,
 			"recoveryKit":       true,
-			"manualMaintenance": true,
+			"manualMaintenance":   true,
 			"selfBackup":        true,
 			"webFileTree":       true,
-			"singleFileDownload": true,
+			"singleFileDownload":  true,
 			"managedReceivers":  true,
 			"patrolAlerts":      true,
 			"optInAutoClean":     true,
 			"restoreEmptyDir":    true,
-			"incrementalArchive": true,
+			"incrementalArchive":  true,
 			"dbTemplates":        true,
 			"namedVolumes":       s.agentCfg.EnableDocker,
 			"rawFileSync":        true,
@@ -255,7 +258,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var req struct {
 		SetupToken      string `json:"setupToken"`
-		Login           string `json:"login"`
+		Login    string `json:"login"`
 		Password        string `json:"password"`
 		VaultMode       string `json:"vaultMode"` // auto | manual
 		VaultPassphrase string `json:"vaultPassphrase"`
@@ -315,7 +318,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var req struct {
 		Login    string `json:"login"`
-		Password string `json:"password"`
+		Password        string `json:"password"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", "", false)
@@ -525,7 +528,7 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 		if err := rows.Scan(&n.ID, &n.OwnerID, &n.Name, &n.Generation, &caps, &n.Address, &seen, &revoked, &isLocal); err != nil {
 			continue
 		}
-		n.CapabilitiesJSON = json.RawMessage(caps)
+		n.CapabilitiesJSON = s.nodeCapabilities(caps, isLocal == 1)
 		n.IsLocal = isLocal == 1
 		if seen.Valid {
 			v := seen.Int64
@@ -567,7 +570,7 @@ func (s *Server) loadNode(ctx context.Context, id string) (*store.Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	n.CapabilitiesJSON = json.RawMessage(caps)
+	n.CapabilitiesJSON = s.nodeCapabilities(caps, isLocal == 1)
 	n.IsLocal = isLocal == 1
 	if seen.Valid {
 		v := seen.Int64
@@ -580,15 +583,39 @@ func (s *Server) loadNode(ctx context.Context, id string) (*store.Node, error) {
 	return &n, nil
 }
 
+// The local panel can install Rclone after device enrollment. Never change a
+// remote agent's reported capabilities to match those of the panel.
+func (s *Server) nodeCapabilities(raw string, local bool) json.RawMessage {
+	if local && s.restic != nil {
+		var caps map[string]json.RawMessage
+		var tools map[string]agent.ToolInfo
+		if json.Unmarshal([]byte(raw), &caps) == nil && json.Unmarshal(caps["tools"], &tools) == nil && tools != nil {
+			bin := s.restic.Rclone.Path()
+			if old := tools["rclone"]; old.Path != bin || old.Available != (bin != "") {
+				tools["rclone"] = agent.ToolInfo{Available: bin != "", Path: bin}
+				caps["tools"], _ = json.Marshal(tools)
+				if out, err := json.Marshal(caps); err == nil {
+					return out
+				}
+			}
+		}
+	}
+	return json.RawMessage(raw)
+}
+
 func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) {
 	sess := getSession(r.Context())
 	var req struct {
-		Name   string `json:"name"`
-		Kind   string `json:"kind"`
+		Name   string          `json:"name"`
+		Kind   string          `json:"kind"`
 		Secret string `json:"secret"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", "", false)
+		return
+	}
+	if req.Kind == vault.CloudKind {
+		writeErr(w, r, 422, "INVALID_KIND", "请从添加仓库接入网盘", "kind", "", false)
 		return
 	}
 	if req.Kind == "" {
@@ -646,6 +673,11 @@ func (s *Server) handleUpdateCredential(w http.ResponseWriter, r *http.Request) 
 	}
 	if req.Secret == "" {
 		writeErr(w, r, http.StatusUnprocessableEntity, "EMPTY_SECRET", "密钥内容不能为空", "secret", "", false)
+		return
+	}
+	var kind string
+	if err := s.db.SQL.QueryRowContext(r.Context(), `SELECT kind FROM credentials WHERE id=? AND owner_id=?`, id, sess.UserID).Scan(&kind); err != nil || kind == vault.CloudKind {
+		writeErr(w, r, 404, "NOT_FOUND", "找不到这项密钥或需要从网盘设置更新", "", "", false)
 		return
 	}
 	cred, err := s.vault.UpdateCredential(r.Context(), id, sess.UserID, []byte(req.Secret))

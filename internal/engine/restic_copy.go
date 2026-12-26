@@ -253,6 +253,9 @@ func (r *ResticEngine) runDualCaptured(ctx context.Context, dstRepo, dstPass, sr
 	env := resticEnv(dstRepo, dstPass, "")
 	env = append(env, "RESTIC_FROM_REPOSITORY="+srcRepo, "RESTIC_FROM_PASSWORD="+srcPass)
 	cmd.Env = env
+	if err := r.configureCloud(runCtx, cmd, dstRepo); err != nil {
+		return nil, nil, -1, err
+	}
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

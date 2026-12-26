@@ -22,6 +22,16 @@
 - **整份恢复**：输入服务器允许范围内的空目录，核对版本与目的地后再提交。请求同时携带 `repoId`、`replicaId`、`snapshotId` 和 `targetDir`。作业卡单独显示本次来源、目标和状态，切换侧栏再回来仍可查看；查询失败可重新查询，不会重复发起恢复。页面刷新或退出不保留作业卡，也不会取消已提交的作业。
 - **加载与异常**：概览会加载设备、仓库、任务、运行记录和最新可恢复摘要；其他页面按需加载。实时更新连接后会刷新当前页面；部分请求失败时保留已有数据并提供重试，不会把普通接口错误当成登录失效。
 
+### <a id="cloud-setup"></a>不用挂载配置，连接第一块网盘
+
+1. 通过本机或 HTTPS 登录，启用面板本机并解锁密钥库。打开「存储仓库 → 添加仓库 → 远端网盘」。看到「Rclone 已就绪」直接下一步；否则点「一键安装 Rclone」。Docker 默认已装。[安装范围与存储方式](05-engines.md)。
+2. 没有连接时直接填写，有连接时点「连接其他网盘」。取一个不含敏感信息的连接名，如 `home`（小写字母开头，2–24 位小写字母或数字）。它会显示在路径、审计与恢复资料中。请只授权专用目录，别用两个连接指向同一仓库。
+   - **坚果云**：先在网盘建好 `备份` 目录，填写 `备份`，不用加 `/`。填登录邮箱和在「账户信息 → 安全选项」生成的应用密码，不是登录密码。
+   - **Cloudflare R2**：填已建存储桶（如 `my-bucket` 或 `my-bucket/backups`）、32 位账户 ID 和桶的 S3 访问密钥对，不是 API 令牌本身。使用默认管辖区的端点。
+   - **Amazon S3**：填已建存储桶或桶内路径、桶所在区域（如 `ap-southeast-1`）和访问密钥对。使用最小权限；只读导入需要列举和读取，写入还需要创建对象及删除锁文件等权限。
+3. 点「验证并保存连接」。失败时先核对目录、凭据和服务器网络；成功仅代表能列出目录，不代表可写或已完成备份。接着选择「新建仓库」或「导入已有仓库」，填写单层子目录，如 `site`。例：`home:备份/site`。仓库密码单独保存，不能用网盘密钥代替。
+4. 更换密钥时，选中已授权网盘，点「更新凭据」，选择原服务并填写同一账号、区域和新密钥。验证失败不会覆盖旧值。先暂停关联任务，确认读回成功再吊销旧密钥；要立即撤销访问，在网盘服务商处吊销。解除仓库绑定不等于撤销连接。恢复包不含网盘凭据，务必单独保存。其他 OAuth 或自建服务仍使用管理员预设。
+
 ## 本机定时采集与复制接口
 
 - `GET /api/v1/repositories` 的网盘项额外返回 `rcloneRootAllowed`，只表示位置符合本进程的根目录白名单；与 `canWrite` 独立，不能证明远端在线或凭据可用。复制步骤不自动预选网盘；手选目标后显示上传提示。已启用分支失去授权时显示积压提醒，恢复前可先暂停。网盘补传确认框显示实际位置。参见[硬盘到网盘复制](03-scheduler.md#cloud-copy)。
@@ -58,7 +68,9 @@
 | P1 | POST /nodes/local，GET /nodes、/nodes/{id} | 预置 Agent 配对 → 身份、能力、心跳和可用目录。重复调用返回已有节点 |
 | P1–2 | POST /credentials，PUT /credentials/{id} | 类型、通过 HTTPS 提交的新秘密 → 引用、版本、更新时间。禁止取回明文 |
 | P1–2 | POST /endpoints、/endpoints/{id}/probes | 访问方式、非敏感配置、凭据引用、runnerId、测试范围 → 实测能力与失败原因 |
-| P1–2 | GET /repository-locations | 仅返回当前用户本机可用的存储范围 `localRoots`、`rcloneRoots`（如 `drive:backups`）及 `rcloneAvailable`（仅表示已安装工具）。未启用本机时不返回路径。不会枚举未授权的网盘或探测网络。 |
+| P1–2 | GET /repository-locations | 仅返回当前用户本机可用的存储范围 `localRoots`、`rcloneRoots`（如 `drive:backups`）及 `rcloneAvailable`（仅表示已安装工具）、`rcloneInstallable`（支持安装）、`managedRoots`（面板管理子集）。未启用本机时不返回路径。不会枚举未授权的网盘或探测网络。 |
+| P1–2 | POST /rclone/install | 已启用本机、已解锁，Cookie 会话需 CSRF。无需参数，安装本机仓库工具；已安装不覆盖。成功返回存储位置列表。 |
+| P1–2 | POST、PUT /rclone/connections | 同上。`name`、`folder`、`provider`（`jianguoyun`、`aws` 或 `r2`）、`region`（坚果云留空、AWS 区域或 R2 账户 ID）、`user`、`secret`。验证后新建或更新同一根的凭据，成功只返回存储位置列表，不回显密钥。 |
 | P1–2 | POST /repository-locations/browse | 只读，Cookie 会话需要 CSRF。`kind` 为 `local` 或 `rclone`，`root` 必须是上述对应列表中的原值，`directory` 为 `/` 分隔的相对目录，空串表示根（网盘仅允许空串），可选 `query` 按名称片段搜索。返回 `items`（目录名数组）、`truncated` 和可选 `freeBytes`、`totalBytes`。不会返回文件或云端工具原始输出。 |
 | P1–2 | POST /repositories/imports、/repositories | 分别导入和初始化。使用当前用户的本机执行端点，`locator` 为本机允许路径或 `rclone:drive:backups/site`（已授权根下的一个子目录），`password` 和有效的 `secretRef` 二选一。导入只读检查，新建验证目标为空。导入响应含 `repository` 和 `importedSnapshots`；新版幂等键重放保留首次导入数量，旧键按当前索引计数 |
 | P1–2 | GET /repositories/{id}/snapshots，POST /repositories/{id}/snapshots/refresh | GET 只读面板索引。旧 `?refresh=true` 返回 405，改用 POST 刷新，无需请求体；Cookie 会话必须带 CSRF 头。两者成功均返回按采集时间倒序的 `items` |

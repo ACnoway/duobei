@@ -425,8 +425,20 @@ func (v *Vault) UpdateCredential(ctx context.Context, id, ownerID string, secret
 	return &cred, nil
 }
 
+// CloudKind is reserved for panel-managed Rclone connections. Do not allow
+// these secrets to be reused as repository passwords, notifications or kits.
+const CloudKind = "duobei_rclone_v1"
+
+func (v *Vault) DecryptCloud(ctx context.Context, id string) ([]byte, error) {
+	return v.decryptCredential(ctx, id, true)
+}
+
 // DecryptCredential unwraps and returns the plaintext secret bytes for internal engine execution only.
 func (v *Vault) DecryptCredential(ctx context.Context, id string) ([]byte, error) {
+	return v.decryptCredential(ctx, id, false)
+}
+
+func (v *Vault) decryptCredential(ctx context.Context, id string, cloud bool) ([]byte, error) {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 	if !v.initialized || len(v.masterKey) != 32 {
@@ -450,6 +462,9 @@ func (v *Vault) DecryptCredential(ctx context.Context, id string) ([]byte, error
 	}
 	if err != nil {
 		return nil, err
+	}
+	if (kind == CloudKind) != cloud {
+		return nil, store.ErrNotFound
 	}
 	if revokedAt.Valid {
 		return nil, errors.New("credential is revoked")

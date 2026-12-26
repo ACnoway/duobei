@@ -149,6 +149,9 @@ func (r *ResticEngine) StreamSnapshotFile(ctx context.Context, repoPath, passwor
 	cmd := exec.CommandContext(runCtx, r.bin(), args...)
 	setupProcessGroup(cmd)
 	cmd.Env = resticEnv(repoPath, password, cacheDir)
+	if err := r.configureCloud(runCtx, cmd, repoPath); err != nil {
+		return err
+	}
 	cmd.Stdout = w
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

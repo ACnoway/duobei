@@ -67,7 +67,7 @@ func (s *Server) refreshRepoSnapshots(w http.ResponseWriter, r *http.Request, re
 		writeErr(w, r, http.StatusConflict, "REPO_UNAVAILABLE", "仓库已移除，或者缺少标识和密码", "", "", false)
 		return false
 	}
-	if canon, err := s.repositoryLocator(repo.Locator); err != nil || canon != repo.Locator {
+	if canon, err := s.repositoryLocator(owner, repo.Locator); err != nil || canon != repo.Locator {
 		denyLocalPath(w, r, "locator")
 		return false
 	}

@@ -107,6 +107,14 @@ func RunServer(ctx context.Context, cfg ServerConfig) error {
 	}
 	resticEng := engine.NewResticEngine()
 	resticEng.RcloneRoots = cfg.RcloneRoots
+	tools, err := filepath.Abs(filepath.Join(cfg.DataDir, "tools"))
+	if err != nil {
+		return err
+	}
+	resticEng.Rclone = &engine.RcloneInstaller{Dir: tools}
+	if err := resticEng.LoadCloud(ctx, db, v); err != nil {
+		return fmt.Errorf("load cloud connections: %w", err)
+	}
 	runner := scheduler.NewRunner(db, v, resticEng, agentCfg)
 	webFS, err := web.DistFS()
 	if err != nil {

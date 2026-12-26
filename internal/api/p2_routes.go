@@ -122,7 +122,7 @@ func (s *Server) handleProbeEndpoint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	probe := engine.ProbeEndpoint(r.Context(), kind, json.RawMessage(cfgJSON), "")
+	probe := engine.ProbeEndpoint(r.Context(), kind, json.RawMessage(cfgJSON), "", s.restic.Rclone)
 	probeBytes, _ := json.Marshal(probe)
 	_, _ = s.db.SQL.ExecContext(r.Context(), `UPDATE endpoints SET probe_json=? WHERE id=?`, string(probeBytes), epID)
 	_ = s.db.RecordAudit(r.Context(), sess.UserID, "endpoint.probe", epID, "allow", getReqID(r.Context()))

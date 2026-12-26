@@ -108,6 +108,8 @@ type RestoreResult struct {
 type ResticEngine struct {
 	Binary      string
 	RcloneRoots []string
+	Rclone      *RcloneInstaller
+	Cloud       *CloudRegistry
 }
 
 func NewResticEngine() *ResticEngine {
@@ -158,7 +160,7 @@ func (r *ResticEngine) InitManaged(ctx context.Context, repoPath, password, cach
 		if err := r.CheckRemote(repoPath); err != nil {
 			return nil, err
 		}
-		if err := checkRemoteEmpty(ctx, repoPath); err != nil {
+		if err := r.checkRemoteEmpty(ctx, repoPath); err != nil {
 			return nil, err
 		}
 	} else {
@@ -287,6 +289,9 @@ func (r *ResticEngine) Backup(ctx context.Context, spec BackupSpec, emit func(Pr
 	cmd := exec.CommandContext(runCtx, r.bin(), args...)
 	setupProcessGroup(cmd)
 	cmd.Env = resticEnv(spec.RepoPath, spec.Password, spec.CacheDir)
+	if err := r.configureCloud(runCtx, cmd, spec.RepoPath); err != nil {
+		return nil, err
+	}
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
@@ -543,6 +548,9 @@ func (r *ResticEngine) runCaptured(ctx context.Context, repoPath, password strin
 		return nil, nil, -1, err
 	}
 	cmd.Env = resticEnv(repoPath, password, "")
+	if err := r.configureCloud(runCtx, cmd, repoPath); err != nil {
+		return nil, nil, -1, err
+	}
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

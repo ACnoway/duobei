@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -31,7 +30,7 @@ type EndpointProbeResult struct {
 }
 
 // ProbeEndpoint performs a non-destructive read-only connectivity and capability check across supported backends.
-func ProbeEndpoint(ctx context.Context, kind string, configJSON json.RawMessage, secret string) EndpointProbeResult {
+func ProbeEndpoint(ctx context.Context, kind string, configJSON json.RawMessage, secret string, installer *RcloneInstaller) EndpointProbeResult {
 	start := time.Now()
 	res := EndpointProbeResult{
 		EndpointKind: kind,
@@ -120,7 +119,7 @@ func ProbeEndpoint(ctx context.Context, kind string, configJSON json.RawMessage,
 		}
 
 	case "rclone":
-		if _, err := exec.LookPath("rclone"); err != nil {
+		if installer.Path() == "" {
 			res.SafeError = "rclone binary not installed on runner node"
 			res.HopDiagnosis = "missing_tool:rclone"
 			break

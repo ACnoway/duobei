@@ -5,22 +5,23 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"os/exec"
-	"slices"
 	"time"
-
-	"github.com/ACnoway/duobei/internal/agent"
 )
 
 // List only direct children of an operator-approved root. Decode individual
 // JSON entries: a newline in a filename must not become a second directory.
 func (r *ResticEngine) BrowseRcloneRoot(ctx context.Context, root string, visit func(string)) (free, total *uint64, err error) {
-	if !slices.Contains(r.RcloneRoots, root) {
-		return nil, nil, agent.ErrPathNotAllowed
+	env, err := r.cloudEnv(ctx, root, os.Environ())
+	if err != nil {
+		return nil, nil, err
 	}
+	bin := r.Rclone.Path()
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "rclone", "lsjson", "--dirs-only", "--max-depth", "1", "--no-modtime", "--no-mimetype", "--", root)
+	cmd := exec.CommandContext(ctx, bin, "lsjson", "--dirs-only", "--max-depth", "1", "--no-modtime", "--no-mimetype", "--", root)
+	cmd.Env = env
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, nil, err
@@ -40,7 +41,9 @@ func (r *ResticEngine) BrowseRcloneRoot(ctx context.Context, root string, visit 
 	// Some backends expose no quota. Never fall back to a recursive size scan.
 	quotaCtx, stop := context.WithTimeout(ctx, 4*time.Second)
 	defer stop()
-	out, err := exec.CommandContext(quotaCtx, "rclone", "about", "--json", "--", root).Output()
+	about := exec.CommandContext(quotaCtx, bin, "about", "--json", "--", root)
+	about.Env = env
+	out, err := about.Output()
 	var quota struct{ Free, Total *uint64 }
 	if err != nil || json.Unmarshal(out, &quota) != nil {
 		return nil, nil, nil

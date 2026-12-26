@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,8 +25,7 @@ func validRemotePart(part string) bool {
 	return remotePart.MatchString(part) && !strings.HasSuffix(part, " ") && !strings.HasSuffix(part, ".")
 }
 
-// Roots come only from the service administrator, never from endpoint URLs or
-// request bodies. A named remote must have a dedicated, non-empty prefix.
+// Both preconfigured and panel-authorized remotes require a dedicated prefix.
 func ValidateRcloneRoots(roots []string) error {
 	for i, root := range roots {
 		name, dir, ok := strings.Cut(root, ":")
@@ -54,8 +55,10 @@ func (r *ResticEngine) CheckRemote(locator string) error {
 	if !IsRclone(locator) {
 		return nil
 	}
-	for _, root := range r.RcloneRoots {
-		if part, ok := strings.CutPrefix(locator, rclonePrefix+root+"/"); ok && validRemotePart(part) {
+	target := strings.TrimPrefix(locator, rclonePrefix)
+	if i := strings.LastIndexByte(target, '/'); i > 0 && validRemotePart(target[i+1:]) {
+		_, managed := r.cloudRef(target[:i])
+		if managed || slices.Contains(r.RcloneRoots, target[:i]) {
 			return nil
 		}
 	}
@@ -64,13 +67,19 @@ func (r *ResticEngine) CheckRemote(locator string) error {
 
 // Check the parent even when the target is absent. A missing drive or an
 // unreadable listing is never an invitation to initialize a repository.
-func checkRemoteEmpty(ctx context.Context, locator string) error {
+func (r *ResticEngine) checkRemoteEmpty(ctx context.Context, locator string) error {
 	target := strings.TrimPrefix(locator, rclonePrefix)
 	parent := target[:strings.LastIndexByte(target, '/')]
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	env, err := r.cloudEnv(ctx, parent, os.Environ())
+	if err != nil {
+		return err
+	}
 	list := func(dir string) *exec.Cmd {
-		return exec.CommandContext(ctx, "rclone", "lsf", "--max-depth", "1", "--", dir)
+		cmd := exec.CommandContext(ctx, r.Rclone.Path(), "lsf", "--max-depth", "1", "--", dir)
+		cmd.Env = env
+		return cmd
 	}
 	if err := list(parent).Run(); err != nil {
 		return errors.New("无法读取网盘根目录，请检查 Rclone 授权和目录是否存在")
@@ -78,7 +87,7 @@ func checkRemoteEmpty(ctx context.Context, locator string) error {
 	var contents listingCheck
 	cmd := list(target)
 	cmd.Stdout = &contents
-	err := cmd.Run()
+	err = cmd.Run()
 	if contents {
 		return agent.ErrTargetNotEmpty
 	}

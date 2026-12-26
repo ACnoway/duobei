@@ -15,7 +15,8 @@ services:
       # Explicit container-visible path whitelists
       DUOBEI_ALLOWED_SOURCES: "/mnt/sources"
       DUOBEI_ALLOWED_REPOS: "/var/lib/duobei/repos"
-      # Optional: mount a dedicated rclone config directory below, then enable
+      # Rclone is bundled. Use Add Repository in the panel without a config mount.
+      # Optional legacy/OAuth remotes only: mount a dedicated directory below and enable
       # existing storage roots (comma-separated remote:folder, not URLs).
       # RCLONE_CONFIG: "/etc/duobei/rclone/rclone.conf"
       # DUOBEI_RCLONE_ROOTS: "drive:backups,r2:bucket/backups"

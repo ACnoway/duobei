@@ -1,12 +1,7 @@
 import { FormEvent, useEffect, useRef, useState } from 'react';
 import { apiFetch, newIdempotencyKey, NodeItem, RepoItem } from './api';
 import RepositoryFolders from './RepositoryFolders';
-
-interface Locations {
-  localRoots: string[];
-  rcloneRoots: string[];
-  rcloneAvailable: boolean;
-}
+import CloudConnection, { Locations } from './CloudConnection';
 
 export default function RepositoryDialog({ local, repos, onClose, onSaved }: {
   local: NodeItem; repos: RepoItem[]; onClose: () => void; onSaved: (message: string) => void;
@@ -17,6 +12,8 @@ export default function RepositoryDialog({ local, repos, onClose, onSaved }: {
   const [retry, setRetry] = useState(0);
   const [cloud, setCloud] = useState(false);
   const [root, setRoot] = useState('');
+  const [connecting, setConnecting] = useState<'add' | 'update'>();
+  const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [browsing, setBrowsing] = useState(false);
   useEffect(() => { dialog.current?.showModal(); }, []);
@@ -31,8 +28,14 @@ export default function RepositoryDialog({ local, repos, onClose, onSaved }: {
 
   const roots = (cloud ? locations?.rcloneRoots : locations?.localRoots) ?? [];
   const selected = root || roots[0];
+  const editingCloud = cloud && !!locations && (!locations.rcloneAvailable || !roots.length || !!connecting);
+  function switchStorage(next: boolean) {
+    if (next === cloud) return;
+    setCloud(next); setRoot(''); setConnecting(undefined); setNotice('');
+  }
   return <dialog ref={dialog} className="repo-dialog" aria-labelledby="repo-title" onClose={onClose}
-    onCancel={e => { if (busy || browsing) e.preventDefault(); if (browsing) setBrowsing(false); }}>
+    onCancel={e => { if (busy || browsing || connecting) e.preventDefault();
+      if (!busy) { setBrowsing(false); setConnecting(undefined); } }}>
     <div className="space-between section-head">
       <h2 id="repo-title">添加仓库</h2>
       <button className="btn secondary sm" disabled={busy} onClick={() => dialog.current?.close()}>关闭</button>
@@ -41,11 +44,11 @@ export default function RepositoryDialog({ local, repos, onClose, onSaved }: {
       {!browsing && <>
         <h3>1. 备份存到哪里？</h3>
         <div className="agent-platforms">
-          <button type="button" aria-pressed={!cloud} onClick={() => { if (cloud) { setCloud(false); setRoot(''); } }}>
+          <button type="button" aria-pressed={!cloud} onClick={() => switchStorage(false)}>
             <strong>设备硬盘</strong><span>本机磁盘、外接硬盘、已挂载的 NAS</span>
           </button>
-          <button type="button" aria-pressed={cloud} onClick={() => { if (!cloud) { setCloud(true); setRoot(''); } }}>
-            <strong>远端网盘</strong><span>OneDrive、S3、WebDAV 等 Rclone 连接</span>
+          <button type="button" aria-pressed={cloud} onClick={() => switchStorage(true)}>
+            <strong>远端网盘</strong><span>坚果云、R2、S3 或已有 Rclone 连接</span>
           </button>
         </div>
       </>}
@@ -55,20 +58,38 @@ export default function RepositoryDialog({ local, repos, onClose, onSaved }: {
       </div>}
       {locations && <>
         {!browsing && !cloud && <p className="hint">当前设备：{local.name}（面板本机）。其他 Agent 暂不支持直接写入，可先将共享盘挂载到本机。</p>}
-        {cloud && !locations.rcloneAvailable ? <div className="banner warn">面板本机缺少 Rclone，请先安装后再添加网盘。</div>
-          : !roots.length ? <div className="empty-state">{cloud ? '还没有授权给面板的网盘。' : '还没有允许存放备份的硬盘目录。'}</div>
-          : <label>{cloud ? '已授权网盘' : '硬盘目录'}
-            <select value={selected} onChange={e => { setBrowsing(false); setRoot(e.target.value); }}>
-              {roots.map(path => <option key={path} value={path}>{path}</option>)}
-            </select>
-          </label>}
-        {!browsing && <details open={!roots.length || (cloud && !locations.rcloneAvailable)} key={String(cloud)}>
-          <summary>{cloud ? '如何接入其他网盘？' : '如何添加其他硬盘？'}</summary>
-          {cloud ? <p className="hint">用服务账户运行 <code>rclone config</code> 配置网盘，在网盘上准备专用目录。设置 <code>DUOBEI_RCLONE_ROOTS=drive:backups</code>，将 drive 和 backups 换成实际连接名和目录。Docker 还需要挂载配置文件。多个位置用英文逗号分隔，重启面板后生效。不要在此填写网盘密码。</p>
+        {cloud && !browsing && <>
+          {notice && <p role="status" className="banner ok">{notice}</p>}
+          {locations.rcloneAvailable && <div className="space-between cloud-tools">
+            <span>✓ Rclone 已就绪</span>
+            {!editingCloud && <div className="row">
+              {locations.managedRoots?.includes(selected) && <button type="button" className="text-btn" onClick={() => { setNotice(''); setConnecting('update'); }}>更新凭据</button>}
+              <button type="button" className="btn secondary sm" onClick={() => { setNotice(''); setConnecting('add'); }}>连接其他网盘</button>
+            </div>}
+          </div>}
+          {!roots.length && locations.rcloneAvailable && <p className="hint">还没有授权给面板的网盘。连接后就能选择备份位置。</p>}
+          {editingCloud && <CloudConnection key={String(locations.rcloneAvailable)} locations={locations} busy={busy} setBusy={setBusy}
+            updating={connecting === 'update' ? selected : undefined} onCancel={connecting ? () => setConnecting(undefined) : undefined}
+            onDone={(next, location) => {
+              setLocations(next); setConnecting(undefined);
+              if (location) setRoot(location);
+              setNotice(location ? '已验证目录并加密保存凭据。请继续选择新建或导入仓库。' : 'Rclone 安装完成。');
+            }} />}
+        </>}
+        {!editingCloud && (roots.length ? <label>{cloud ? '已授权网盘' : '硬盘目录'}
+          <select value={selected} onChange={e => { setNotice(''); setBrowsing(false); setRoot(e.target.value); }}>
+            {roots.map(path => <option key={path} value={path}>{path}</option>)}
+          </select>
+        </label> : <div className="empty-state">还没有允许存放备份的硬盘目录。</div>)}
+        {!browsing && <details open={!cloud && !roots.length} key={String(cloud)}>
+          <summary>{cloud ? '其他网盘与已有配置（高级）' : '如何添加其他硬盘？'}</summary>
+          {cloud ? <p className="hint">OneDrive、自建 WebDAV 等仍需由管理员用 <code>rclone config</code> 配置连接，设置 <code>DUOBEI_RCLONE_ROOTS=drive:backups</code> 并重启。面板内添加的连接不需要这一步。</p>
             : <p className="hint">将磁盘挂载到面板所在设备，在 <code>DUOBEI_ALLOWED_REPOS</code> 追加允许的目录，多个目录用英文逗号分隔。Docker 请先映射磁盘并填写容器内路径，重启面板后生效。</p>}
         </details>}
-        {selected && (!cloud || locations.rcloneAvailable) && <LocationForm key={`${cloud}:${selected}`} root={selected}
-          cloud={cloud} repos={repos} browsing={browsing} setBrowsing={setBrowsing} busy={busy} setBusy={setBusy} onSaved={onSaved} />}
+        {selected && (!cloud || locations.rcloneAvailable) && <div hidden={editingCloud}>
+          <LocationForm key={`${cloud}:${selected}`} root={selected}
+            cloud={cloud} repos={repos} browsing={browsing} setBrowsing={setBrowsing} busy={busy} setBusy={setBusy} onSaved={onSaved} />
+        </div>}
       </>}
     </fieldset>
   </dialog>;

@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -17,9 +16,12 @@ import (
 )
 
 type repositoryLocations struct {
-	LocalRoots      []string `json:"localRoots"`
-	RcloneRoots     []string `json:"rcloneRoots"`
-	RcloneAvailable bool     `json:"rcloneAvailable"`
+	LocalRoots        []string `json:"localRoots"`
+	RcloneRoots       []string `json:"rcloneRoots"`
+	RcloneAvailable   bool     `json:"rcloneAvailable"`
+	RcloneInstallable bool     `json:"rcloneInstallable"`
+	ManagedRoots      []string `json:"managedRoots"`
+	enabled           bool
 }
 
 // Both discovery and browsing use the current process configuration, never
@@ -40,8 +42,11 @@ func (s *Server) repositoryLocations(w http.ResponseWriter, r *http.Request) *re
 			}
 		}
 		locations.RcloneRoots = append(locations.RcloneRoots, s.restic.RcloneRoots...)
-		_, err := exec.LookPath("rclone")
-		locations.RcloneAvailable = err == nil
+		locations.enabled = true
+		locations.ManagedRoots = s.restic.ManagedRoots(getSession(r.Context()).UserID)
+		locations.RcloneRoots = append(locations.RcloneRoots, locations.ManagedRoots...)
+		locations.RcloneAvailable = s.restic.Rclone.Path() != ""
+		locations.RcloneInstallable = s.restic.Rclone.CanInstall()
 	}
 	return locations
 }
@@ -52,9 +57,16 @@ func (s *Server) handleRepositoryLocations(w http.ResponseWriter, r *http.Reques
 	}
 }
 
-func (s *Server) repositoryLocator(locator string) (string, error) {
+func (s *Server) repositoryLocator(owner, locator string) (string, error) {
 	if engine.IsRclone(locator) {
-		return locator, s.restic.CheckRemote(locator)
+		if err := s.restic.CheckRemote(locator); err != nil {
+			return "", err
+		}
+		root := strings.TrimPrefix(locator[:strings.LastIndexByte(locator, '/')], "rclone:")
+		if !slices.Contains(s.restic.RcloneRoots, root) && !slices.Contains(s.restic.ManagedRoots(owner), root) {
+			return "", agent.ErrPathNotAllowed
+		}
+		return locator, nil
 	}
 	if !filepath.IsAbs(locator) {
 		return "", agent.ErrPathNotAllowed

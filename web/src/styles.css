@@ -606,6 +606,11 @@ code {
 }
 
 .repo-dialog { width: min(610px, calc(100% - 24px)); }
+.cloud-tools { margin-bottom: 14px; font-size: 13px; color: #86efac; }
+.cloud-setup.inset { padding: 16px; margin-bottom: 14px; border-color: var(--border-strong); }
+.cloud-setup h3 { font-size: 16px; }
+.cloud-setup label, .cloud-setup input { min-width: 0; }
+.cloud-setup input:read-only { color: var(--muted); }
 .repo-dialog .agent-platforms button { min-width: 0; }
 .repo-dialog .agent-method { grid-template-columns: 1fr 1fr; }
 .repo-dialog .repo-preview { display: grid; gap: 5px; margin: 0 0 14px; padding: 12px; font-size: 13px; }

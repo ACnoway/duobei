@@ -15,7 +15,7 @@ try {
   const cloud = dialog.getByRole('button', { name: /远端网盘/ });
   const errors = [], writes = [], repos = [];
   page.on('pageerror', err => errors.push(err.message));
-  let roots = [], reject = true, retry = true, releaseSlow;
+  let roots = [], installed = false, reject = true, retry = true, releaseSlow;
   const slow = new Promise(resolve => { releaseSlow = resolve; });
   const browsed = [];
   await page.route('**/api/v1/**', route => {
@@ -29,7 +29,23 @@ try {
       { id: 'n', name: '本机', isLocal: true, capabilities: { allowedRepos: ['/old'] } },
       { id: 'remote', name: '独立设备', capabilities: { allowedRepos: ['/remote'] } },
     ] });
-    if (path === '/repository-locations') return reply({ localRoots: ['/mnt/a', '/mnt/b'], rcloneRoots: roots, rcloneAvailable: true });
+    const locations = () => ({ localRoots: ['/mnt/a', '/mnt/b'], rcloneRoots: roots, rcloneAvailable: installed, rcloneInstallable: true, managedRoots: roots.filter(r => r.startsWith('home:')) });
+    if (path === '/repository-locations') return reply(locations());
+    if (path === '/rclone/install') {
+      assert.equal(req.method(), 'POST'); assert.equal(req.headers()['x-csrf-token'], 'test');
+      installed = true;
+      return reply(locations());
+    }
+    if (path === '/rclone/connections') {
+      const data = req.postDataJSON();
+      assert.equal(req.headers()['x-csrf-token'], 'test');
+      assert.equal(data.provider, 'jianguoyun');
+      assert.equal(data.region, '');
+      if (data.secret === 'reject') return reply({ message: '目录不可读' }, 422);
+      assert.equal(req.method(), roots.length ? 'PUT' : 'POST');
+      roots = [`${data.name}:${data.folder}`];
+      return reply(locations());
+    }
     if (path === '/repository-locations/browse') {
       const payload = req.postDataJSON();
       browsed.push({ payload, method: req.method(), csrf: req.headers()['x-csrf-token'] });
@@ -60,8 +76,34 @@ try {
   await page.goto(server.resolvedUrls.local[0]);
   await button('添加仓库').click();
   await cloud.click();
+  await button('一键安装 Rclone').click();
   await dialog.getByText(/还没有授权/).waitFor();
   assert.equal(await button('创建仓库').count(), 0);
+  await page.setViewportSize({ width: 360, height: 740 });
+  await dialog.getByLabel('网盘服务').selectOption('r2');
+  await field('Secret Access Key').fill('discard');
+  await dialog.getByLabel('网盘服务').selectOption('jianguoyun');
+  assert.equal(await field('应用密码').inputValue(), '');
+  await field('连接名').fill('home');
+  await field('已建好的网盘目录').fill('备份');
+  await field('坚果云账号').fill('test@example.org');
+  await field('应用密码').fill('reject');
+  await button('验证并保存连接').click();
+  await dialog.getByText('目录不可读').waitFor();
+  assert.ok(await dialog.evaluate(d => d.scrollWidth <= d.clientWidth));
+  await field('应用密码').fill('fixture-only');
+  await button('验证并保存连接').click();
+  assert.equal(await dialog.getByLabel('已授权网盘').inputValue(), 'home:备份');
+  assert.equal(await field('仓库密码（至少 8 位）').inputValue(), '');
+  await field('仓库名称').fill('草稿');
+  await button('更新凭据').click();
+  assert.equal(await field('应用密码').inputValue(), '');
+  await field('坚果云账号').fill('test@example.org');
+  await field('应用密码').fill('changed-fixture');
+  await button('验证并更新').click();
+  await button('更新凭据').waitFor();
+  assert.equal(await field('仓库名称').inputValue(), '草稿');
+  await page.setViewportSize({ width: 1280, height: 800 });
   await dialog.getByRole('button', { name: /设备硬盘/ }).click();
   const disk = dialog.getByLabel('硬盘目录');
   assert.deepEqual(await disk.locator('option').allTextContents(), ['/mnt/a', '/mnt/b']);

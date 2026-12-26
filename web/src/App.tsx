@@ -13,6 +13,7 @@ import {
   SystemInfo,
 } from './api';
 import AgentInstall from './AgentInstall';
+import ConfirmDialog, { ConfirmOptions } from './ConfirmDialog';
 import SetupForm from './SetupForm';
 import SyncReview, { SyncJob } from './SyncReview';
 import VaultSettings, { PanelBackup } from './VaultSettings';
@@ -37,6 +38,7 @@ import {
   recommendedModeLabel,
   serviceManagerLabel,
   StateBadge,
+  stateLabel,
   storageLabel,
   unsupportedItemLabel,
   vaultModeLabel,
@@ -62,7 +64,20 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<Tab>('overview');
   const [notice, setNotice] = useState<{ type: 'ok' | 'danger' | 'warn'; text: string } | null>(null);
-  const [sseConnected, setSseConnected] = useState(false);
+  const [sseState, setSseState] = useState<'connecting' | 'open' | 'reconnecting'>('connecting');
+  const [confirmState, setConfirmState] = useState<(ConfirmOptions & { onConfirm: () => void }) | null>(null);
+  const maintRef = React.useRef<HTMLFormElement>(null);
+  const kitRef = React.useRef<HTMLDivElement>(null);
+
+  const askConfirm = (opts: ConfirmOptions, onConfirm: () => void) => {
+    setConfirmState({
+      ...opts,
+      onConfirm: () => {
+        setConfirmState(null);
+        onConfirm();
+      },
+    });
+  };
 
   // Auth states
   const [authBusy, setAuthBusy] = useState(false);
@@ -227,17 +242,26 @@ export default function App() {
   // Live SSE updates when signed in.
   useEffect(() => {
     if (!user) return;
+    setSseState('connecting');
     const es = new EventSource('/api/v1/events', { withCredentials: true });
-    es.onopen = () => setSseConnected(true);
-    es.onerror = () => setSseConnected(false);
+    es.onopen = () => setSseState('open');
+    es.onerror = () => setSseState('reconnecting');
     for (const name of ['node.online', 'node.offline', 'node.revoked', 'task.result', 'capture.changed', 'flow.state', 'reset']) {
       es.addEventListener(name, () => refresh());
     }
     return () => {
       es.close();
-      setSseConnected(false);
+      setSseState('connecting');
     };
   }, [user]);
+
+  useEffect(() => {
+    if (maintPreview) maintRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }, [maintPreview]);
+
+  useEffect(() => {
+    if (kitResult) kitRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }, [kitResult]);
 
   useEffect(() => {
     if (notice?.type !== 'ok') return;
@@ -262,8 +286,7 @@ export default function App() {
     }
   };
 
-  const handleLogout = async () => {
-    if (draft && !window.confirm('还有没发布的备份草稿，退出后会丢失，确定退出吗？')) return;
+  const doLogout = async () => {
     try {
       await apiFetch('/sessions/current', { method: 'DELETE' });
       setDraft(null);
@@ -273,6 +296,19 @@ export default function App() {
     } catch (err: any) {
       flash('danger', err.message);
     }
+  };
+
+  const handleLogout = () => {
+    if (draft) {
+      askConfirm({
+        title: '确认退出登录',
+        body: <p>还有没发布的备份草稿，退出后会丢失。确定退出吗？</p>,
+        confirmLabel: '确定退出',
+        tone: 'danger',
+      }, () => { void doLogout(); });
+      return;
+    }
+    void doLogout();
   };
 
   const handleUnlockVault = async (e: React.FormEvent) => {
@@ -303,15 +339,24 @@ export default function App() {
     }
   };
 
-  const handleRevokeNode = async (node: NodeItem) => {
-    if (!window.confirm(`确定要停用「${node.name}」吗？停用后会立刻断开连接，以后也不能再连上来。未确认的远端备份将继续占用仓库，无法通过该设备补交结果。`)) return;
-    try {
-      await apiFetch(`/nodes/${node.id}/revoke`, { method: 'POST' });
-      refresh();
-      flash('warn', `设备「${node.name}」已停用`);
-    } catch (err: any) {
-      flash('danger', err.message);
-    }
+  const handleRevokeNode = (node: NodeItem) => {
+    askConfirm({
+      title: `停用「${node.name}」`,
+      body: <>
+        <p>停用后会立刻断开连接，以后也不能再连上来。</p>
+        <p className="muted">未确认的远端备份将继续占用仓库，无法通过该设备补交结果。</p>
+      </>,
+      confirmLabel: '确认停用',
+      tone: 'danger',
+    }, async () => {
+      try {
+        await apiFetch(`/nodes/${node.id}/revoke`, { method: 'POST' });
+        refresh();
+        flash('warn', `设备「${node.name}」已停用`);
+      } catch (err: any) {
+        flash('danger', err.message);
+      }
+    });
   };
 
   const handleCreateEndpoint = async (e: React.FormEvent) => {
@@ -365,16 +410,25 @@ export default function App() {
     }
   };
 
-  const detachRepo = async (repo: RepoItem) => {
-    if (!window.confirm(`确定将「${repo.name}」从面板中移除吗？存储位置的仓库文件和备份数据不会被删除。`)) return;
-    try {
-      await apiFetch(`/repositories/${repo.id}/detach`, { method: 'POST' });
-      if (selectedRepoId === repo.id) setSelectedRepoId('');
-      refresh();
-      flash('ok', '已从面板移除，原有文件未改动');
-    } catch (err: any) {
-      flash('danger', err.message);
-    }
+  const detachRepo = (repo: RepoItem) => {
+    askConfirm({
+      title: `移除仓库绑定「${repo.name}」`,
+      body: <>
+        <p>将从面板中移除此仓库关联。</p>
+        <p className="muted">存储位置的仓库文件和备份数据不会被删除。</p>
+      </>,
+      confirmLabel: '确认移除',
+      tone: 'danger',
+    }, async () => {
+      try {
+        await apiFetch(`/repositories/${repo.id}/detach`, { method: 'POST' });
+        if (selectedRepoId === repo.id) setSelectedRepoId('');
+        refresh();
+        flash('ok', '已从面板移除，原有文件未改动');
+      } catch (err: any) {
+        flash('danger', err.message);
+      }
+    });
   };
 
   const handleExportKit = async (e: React.FormEvent) => {
@@ -433,12 +487,16 @@ export default function App() {
   };
 
   const handleRunHook = async (hookId: string) => {
+    if (busy) return;
+    setBusy(hookId);
     try {
       const res = await apiFetch(`/hooks/${hookId}/run`, { method: 'POST' });
       const out = res.result.outputExcerpt ? `，输出：${res.result.outputExcerpt}` : '';
-      flash('ok', `试运行结束：状态 ${res.result.state}，退出码 ${res.result.exitCode}${out}`);
+      flash('ok', `试运行结束：状态 ${stateLabel(res.result.state)}，退出码 ${res.result.exitCode}${out}`);
     } catch (err: any) {
       flash('danger', err.message);
+    } finally {
+      setBusy('');
     }
   };
 
@@ -604,8 +662,8 @@ export default function App() {
         </nav>
         <div className="account">
           <div className="conn-line">
-            <span className={`status-dot ${sseConnected ? 'ok' : 'warn'}`} />
-            <span>{sseConnected ? '实时更新已连接' : '正在重连…'}</span>
+            <span className={`status-dot ${sseState === 'open' ? 'ok' : 'warn'}`} />
+            <span>{sseState === 'open' ? '实时更新已连接' : sseState === 'reconnecting' ? '连接已断开，重连中…' : '正在连接实时更新…'}</span>
           </div>
           <div className="account-user">账号：{user.login}</div>
           <button className="btn secondary" onClick={handleLogout}>退出</button>
@@ -918,14 +976,14 @@ export default function App() {
               ))}
 
               {kitResult && (
-                <div className="banner ok mt-12">
+                <div ref={kitRef} className="banner ok mt-12">
                   <strong>恢复包已准备好</strong>（有效期至 {fmtTime(kitResult.expiresAt)}，只能下载一次）：{' '}
                   <a href={kitResult.downloadUrl}>下载恢复包 (.duobei-kit.enc)</a>
                 </div>
               )}
 
               {maintPreview && (
-                <form onSubmit={handleExecuteMaintenance} className="inset-card danger-box">
+                <form ref={maintRef} onSubmit={handleExecuteMaintenance} className="inset-card danger-box">
                   <div className="space-between">
                     <strong>清理预览 <span className="mono-id">({maintPreview.planId} · 校验码 {maintPreview.digest.slice(0, 12)})</span></strong>
                     <button className="btn secondary sm" type="button" onClick={() => { setMaintPreview(null); setMaintAdminPass(''); }}>取消</button>
@@ -1036,7 +1094,9 @@ export default function App() {
                             <span>校验码：<code>{h.digest.slice(0, 12)}</code></span>
                           </div>
                         </div>
-                        <button className="btn secondary sm" onClick={() => handleRunHook(h.id)}>试运行</button>
+                        <button className="btn secondary sm" disabled={!!busy} onClick={() => handleRunHook(h.id)}>
+                          {busy === h.id ? '试运行中…' : '试运行'}
+                        </button>
                       </div>
                     );
                   })
@@ -1345,6 +1405,7 @@ export default function App() {
           </>
         )}
       </main>
+      {confirmState && <ConfirmDialog {...confirmState} onCancel={() => setConfirmState(null)} />}
     </div>
   );
 }

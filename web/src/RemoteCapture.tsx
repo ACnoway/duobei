@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import ConfirmDialog from './ConfirmDialog';
 import { apiFetch, CaptureConfig, NodeItem, RemoteCaptureItem } from './api';
 import { fmtTime, StateBadge } from './ui';
 
@@ -26,6 +27,7 @@ export default function RemoteCapture({ node, onRefresh }: { node: NodeItem; onR
   const [revision, setRevision] = useState(0);
   const [items, setItems] = useState<RemoteCaptureItem[]>();
   const [sending, setSending] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
   const [error, setError] = useState('');
   // Only retain the opaque key, never a path or credential. A lost response
   // remains unresolved across page reloads until the server matches that key.
@@ -73,10 +75,15 @@ export default function RemoteCapture({ node, onRefresh }: { node: NodeItem; onR
       ? '已有备份等待开始或正在运行，请稍后刷新记录。' : '';
   const disabled = !!(blocked || pending || sending || loading || error);
 
-  const start = async () => {
+  const start = () => {
     if (disabled || !config || !items) return;
+    setConfirmOpen(true);
+  };
+
+  const executeStart = async () => {
+    if (disabled || !config || !items) return;
+    setConfirmOpen(false);
     const { source, repo, nativeId } = config;
-    if (!window.confirm(`确认让「${node.name}」立即备份一次？\n备份源：${source}\n目标仓库：${repo}\n原生 ID：${nativeId}\n仅由远端 Agent 执行，不加入本机流程。`)) return;
     const key = captureKey();
     setSending(true);
     remember(key);
@@ -131,6 +138,19 @@ export default function RemoteCapture({ node, onRefresh }: { node: NodeItem; onR
           <details className="mt-8"><summary>备份编号：{item.id}</summary><Config value={item} /></details>
         </div>)}
       </div>
+      {confirmOpen && config && (
+        <ConfirmDialog
+          title={`确认远端备份 · ${node.name}`}
+          body={<>
+            <p>确认让「{node.name}」立即备份一次？</p>
+            <Config value={config} />
+            <p className="muted">仅由远端 Agent 执行，不加入本机流程。</p>
+          </>}
+          confirmLabel="确认备份"
+          onConfirm={() => { void executeStart(); }}
+          onCancel={() => setConfirmOpen(false)}
+        />
+      )}
     </dialog>}
   </div>;
 }

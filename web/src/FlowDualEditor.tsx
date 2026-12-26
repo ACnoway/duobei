@@ -13,6 +13,7 @@ import {
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import TaskHooks from './TaskHooks';
+import ConfirmDialog from './ConfirmDialog';
 import SourcePicker from './SourcePicker';
 import FailedCopies, { cloudRootDenied, cloudWriteIssue, copyKey, CopyNotice, isCloud } from './FailedCopies';
 import { apiFetch, FailedCopy, FlowItem, HookBindings, HookItem, NodeItem, RepoItem } from './api';
@@ -389,6 +390,7 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
   const [positions, setPositions] = useState<Record<string, { x: number; y: number }>>({});
   const [layoutDirty, setLayoutDirty] = useState(false);
   const [dirty, setDirty] = useState(false);
+  const [confirmExit, setConfirmExit] = useState(false);
   const [layoutReady, setLayoutReady] = useState(!existing);
 
   React.useEffect(() => {
@@ -798,7 +800,8 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
           </div>
           <button type="button" className="btn secondary" disabled={!!working} onClick={addStep}>加一步</button>
           <button type="button" className="btn secondary" disabled={!!working} onClick={() => {
-            if ((!dirty && !layoutDirty) || window.confirm('还有没保存的修改，确定返回列表吗？')) onEdit(null);
+            if (!dirty && !layoutDirty) onEdit(null);
+            else setConfirmExit(true);
           }}>返回列表</button>
         </div>
       </div>
@@ -893,6 +896,16 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
           </div>
         )}
       </fieldset>
+      {confirmExit && (
+        <ConfirmDialog
+          title="放弃未保存的修改"
+          body={<p>还有没保存的修改，返回列表后本次改动将不会保留。确定返回吗？</p>}
+          confirmLabel="放弃并返回"
+          tone="danger"
+          onConfirm={() => { setConfirmExit(false); onEdit(null); }}
+          onCancel={() => setConfirmExit(false)}
+        />
+      )}
     </>
   );
 }

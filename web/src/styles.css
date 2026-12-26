@@ -906,6 +906,14 @@ code {
   background: var(--surface);
 }
 .dialog-foot.end { justify-content: flex-end; }
+.confirm-body {
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+.confirm-body p { margin: 0 0 8px; }
+.confirm-body p:last-child { margin-bottom: 0; }
+.confirm-body .capture-config { margin: 10px 0; }
 .agent-dialog::backdrop, .run-dialog::backdrop, .repo-dialog::backdrop, .confirm-dialog::backdrop { background: rgb(3 8 20 / 76%); }
 .agent-dialog h2:focus, .confirm-dialog h2:focus { outline: none; }
 .agent-dialog h3 { margin: 0 0 8px; }

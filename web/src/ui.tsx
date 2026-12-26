@@ -74,10 +74,15 @@ const okStates = new Set(['success', 'succeeded', 'verified', 'verified_upload',
 const warnStates = new Set(['running', 'queued', 'offered', 'pending', 'unverified', 'incomplete', 'paused', 'reconciling', 'unknown']);
 const neutralStates = new Set(['idle', 'disabled', 'forgotten', 'cancelled']);
 
+export function stateLabel(state?: string): string {
+  const key = state || '';
+  return stateLabels[key] ?? (key || '未知');
+}
+
 export function StateBadge({ state }: { state?: string }) {
   const key = state || '';
   const cls = okStates.has(key) ? 'ok' : warnStates.has(key) ? 'warn' : neutralStates.has(key) ? '' : 'danger';
-  return <span className={`badge ${cls}`.trim()}>{stateLabels[key] ?? (key || '未知')}</span>;
+  return <span className={`badge ${cls}`.trim()}>{stateLabel(key)}</span>;
 }
 
 export function stepOpLabel(op: string): string {

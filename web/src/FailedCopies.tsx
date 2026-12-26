@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import ConfirmDialog from './ConfirmDialog';
 import { apiFetch, FailedCopy, FlowItem, RepoItem } from './api';
 import { fmtTime } from './ui';
 
@@ -49,6 +50,7 @@ export default function FailedCopies({ flow, repos, blocked, sending, refreshKey
   const [cursors, setCursors] = useState<string[]>([]);
   const [page, setPage] = useState<Page | null>(); // undefined: loading, null: failed
   const [notice, setNotice] = useState<CopyNotice>();
+  const [confirming, setConfirming] = useState<FailedCopy>();
 
   useEffect(() => { dialog.current?.showModal(); }, []);
   useEffect(() => {
@@ -78,10 +80,14 @@ export default function FailedCopies({ flow, repos, blocked, sending, refreshKey
     body.current?.scrollTo(0, 0);
   };
 
-  const retry = async (item: FailedCopy) => {
-    const { flowRev, stepId, batchId, sourceRepoId, targetRepoId } = item;
-    if (blocked || sending.has(copyKey(flow.id, item)) || targetIssue(repos.find(r => r.id === targetRepoId))) return;
-    if (!window.confirm(`确认补传「${flow.name}」第 ${flowRev} 版 · 步骤 ${stepId} 的原批次 ${batchId}？\n${repoLabel(sourceRepoId)} → ${repoLabel(targetRepoId, true)}\n不会重新采集。手动接管后，即使补传失败也不再自动重试。`)) return;
+  const requestRetry = (item: FailedCopy) => {
+    if (blocked || sending.has(copyKey(flow.id, item)) || targetIssue(repos.find(r => r.id === item.targetRepoId))) return;
+    setConfirming(item);
+  };
+
+  const executeRetry = async (item: FailedCopy) => {
+    const { flowRev, stepId } = item;
+    setConfirming(undefined);
     setNotice(undefined);
     const result = await onRetry(flow, item);
     if (!result) return;
@@ -129,9 +135,22 @@ export default function FailedCopies({ flow, repos, blocked, sending, refreshKey
             <div className="muted-line">已重试 {item.retryCount} 次 · {pending ? '正在手动补传' : retryLabel(item, flow)}</div>
             {issue && <div className="badge warn">{issue}，暂不能手动补传。</div>}
           </div>
-          <button className="btn sm" disabled={blocked || pending || !!issue} onClick={() => retry(item)}>{pending ? '补传中…' : '手动补传'}</button>
+          <button className="btn sm" disabled={blocked || pending || !!issue} onClick={() => requestRetry(item)}>{pending ? '补传中…' : '手动补传'}</button>
         </div>;
       })}
     </div>
+    {confirming && (
+      <ConfirmDialog
+        title="确认手动补传"
+        body={<>
+          <p>补传「{flow.name}」第 {confirming.flowRev} 版 · 步骤 {confirming.stepId} 的原批次 <code>{confirming.batchId}</code>。</p>
+          <p>{repoLabel(confirming.sourceRepoId)} → {repoLabel(confirming.targetRepoId, true)}</p>
+          <p className="muted">不会重新采集。手动接管后，即使补传失败也不再自动重试。</p>
+        </>}
+        confirmLabel="确认补传"
+        onConfirm={() => { void executeRetry(confirming); }}
+        onCancel={() => setConfirming(undefined)}
+      />
+    )}
   </dialog>;
 }

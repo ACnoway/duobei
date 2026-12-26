@@ -32,9 +32,9 @@ export default function RestoreDestination({ nodes, onRefresh, ...props }: Props
   const node = nodes?.find(n => n.id === id);
   const reason = node ? unavailable(node) : '设备已不可用';
   return <div className="restore-panel">
-    <div className="space-between">
-      <label htmlFor="restore-node">目标设备</label>
-      <button type="button" className="text-btn" onClick={onRefresh}>刷新设备</button>
+    <div className="space-between mb-12">
+      <label htmlFor="restore-node" style={{ marginBottom: 0 }}>目标设备</label>
+      <button type="button" className="btn secondary sm" onClick={onRefresh}>刷新设备</button>
     </div>
     <select id="restore-node" value={id} disabled={props.busy || !nodes} onChange={e => setId(e.target.value)}>
       {!node && <option value={id} disabled>{id ? `${id}（不可用）` : '请选择目标设备'}</option>}

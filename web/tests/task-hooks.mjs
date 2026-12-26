@@ -421,26 +421,28 @@ try {
   assert.deepEqual(queries.at(-1), ['flow', '']);
   assert.equal(await button('上一页').isDisabled(), true);
   const retry = button('手动补传').first();
-  const prompts = [];
-  let confirm = false;
-  page.on('dialog', async prompt => {
-    prompts.push(prompt.message());
-    if (confirm) await prompt.accept(); else await prompt.dismiss();
-  });
+  const confirmBox = page.getByRole('dialog', { name: '确认手动补传' });
+  const confirmRetry = async () => {
+    await retry.click();
+    await confirmBox.getByRole('button', { name: '确认补传', exact: true }).click();
+  };
   await dialog.locator('.list-entry').filter({ hasText: 'current-batch' }).getByText(/异地库.*rclone:test:backups\/site.*会上传备份数据/).waitFor();
   await retry.click();
-  assert.match(prompts.at(-1), /站点.*current-batch.*\n测试仓库.*异地库.*rclone:test:backups\/site.*会上传备份数据.*\n不会重新采集.*手动接管后.*不再自动重试/);
+  await confirmBox.waitFor();
+  assert.match(await confirmBox.innerText(), /站点.*current-batch.*测试仓库.*异地库.*rclone:test:backups\/site.*会上传备份数据.*不会重新采集.*手动接管后.*不再自动重试/s);
+  await page.keyboard.press('Escape');
+  await confirmBox.waitFor({ state: 'detached' });
+  await dialog.waitFor({ state: 'visible' });
   assert.equal(replications.length, 0);
-  confirm = true;
   replicationStatus = 409;
-  await retry.click();
+  await confirmRetry();
   await dialog.getByText(/忙碌或批次状态已变化/).waitFor();
   await dialog.getByText(/下次自动重试：.*2031/).waitFor();
   assert.deepEqual(replications, [{ flowId: 'flow', flowRev: task.activeRev, stepId: current.stepId, batchId: 'current-batch',
     sourceRepoId: 'repo', targetRepoId: 'cloud', mode: 'online', retryFailedOnly: true }]);
   replicationStatus = 422;
   delete current.retryAt; // A manual attempt took over, even though the copy failed.
-  await retry.click();
+  await confirmRetry();
   await dialog.getByText(/补传未确认成功/).waitFor();
   await dialog.getByText(/已重试 1 次.*无待执行的自动重试/).waitFor();
   assert.equal(await page.getByText(/private-tool-error/).count(), 0);
@@ -459,7 +461,7 @@ try {
   let release;
   holdReplication = new Promise(resolve => { release = resolve; });
   const posted = page.waitForRequest(req => req.url().endsWith('/replications'));
-  await retry.click();
+  await confirmRetry();
   await posted;
   await button('补传中…').waitFor();
   assert.equal(await button('补传中…').isDisabled(), true);
@@ -517,7 +519,7 @@ try {
   await button('下一页').click();
   await dialog.getByText(/batch-19.*2026/).waitFor();
   holdReplication = new Promise(resolve => { release = resolve; });
-  await retry.click();
+  await confirmRetry();
   await button('补传中…').waitFor();
   await close();
   await open('站点').click();
@@ -533,7 +535,7 @@ try {
   // Finishing in the background must not discard an unrelated edit or expose a tool error.
   replicationStatus = 422;
   holdReplication = new Promise(resolve => { release = resolve; });
-  await retry.click();
+  await confirmRetry();
   await button('补传中…').waitFor();
   await close();
   await button('编辑').last().click();

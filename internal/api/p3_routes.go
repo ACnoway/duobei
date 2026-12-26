@@ -429,7 +429,7 @@ func (s *Server) handleMaintenanceExecute(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	res, err := maintenance.ExecutePlan(r.Context(), s.db, s.vault, s.restic, s.agentCfg.WorkDir, req.PlanID, req.Digest, sess.UserID, req.RunPrune, s.agentCfg.AllowedRepos)
+	res, err := maintenance.ExecutePlan(r.Context(), s.db, s.vault, s.restic, s.agentCfg.WorkDir, req.PlanID, req.Digest, sess.UserID, req.RunPrune, s.agentCfg.RepositoryRoots())
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound):

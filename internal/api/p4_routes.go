@@ -821,7 +821,7 @@ func (s *Server) handleRunCleanupPolicy(w http.ResponseWriter, r *http.Request) 
 	sess := getSession(r.Context())
 	id := r.PathValue("id")
 	paused, _ := s.SystemPauseState(r.Context())
-	res, err := maintenance.RunAutoCleanup(r.Context(), s.db, s.vault, s.restic, s.agentCfg.WorkDir, id, paused, sess.UserID, getReqID(r.Context()), s.agentCfg.AllowedRepos)
+	res, err := maintenance.RunAutoCleanup(r.Context(), s.db, s.vault, s.restic, s.agentCfg.WorkDir, id, paused, sess.UserID, getReqID(r.Context()), s.agentCfg.RepositoryRoots())
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "清理策略不存在", "", "", false)
 		return

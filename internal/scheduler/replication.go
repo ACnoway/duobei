@@ -279,8 +279,9 @@ func (r *Runner) validateCopyPaths(source, target string) error {
 	} else {
 		paths = append(paths, target)
 	}
+	roots := r.agentCfg.RepositoryRoots()
 	for _, path := range paths {
-		if canon, err := agent.ValidateAllowedPath(path, r.agentCfg.AllowedRepos); err != nil || canon != path {
+		if canon, err := agent.ValidateAllowedPath(path, roots); err != nil || canon != path {
 			return agent.ErrPathNotAllowed
 		}
 	}

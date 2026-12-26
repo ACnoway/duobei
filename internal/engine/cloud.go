@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"os"
 	"os/exec"
 	"regexp"
@@ -30,7 +31,8 @@ type CloudConfig struct {
 	Name     string `json:"name"`
 	Folder   string `json:"folder"`
 	Provider string `json:"provider"`
-	Region   string `json:"region"` // AWS region or R2 account ID
+	Region   string `json:"region"`             // AWS region or R2 account ID
+	Endpoint string `json:"endpoint,omitempty"` // WebDAV HTTPS base, not the authorized folder
 	User     string `json:"user"`
 	Secret   string `json:"secret"`
 }
@@ -41,13 +43,13 @@ var (
 	awsRegion        = regexp.MustCompile(`^[a-z]{2}(-[a-z]+){1,3}-[1-9]$`)
 	r2Account        = regexp.MustCompile(`^[a-f0-9]{32}$`)
 	ErrCloudConflict = errors.New("网盘名称已使用，请换一个名称")
-	ErrCloudInvalid  = errors.New("请检查网盘类型、连接名、授权目录和账号信息")
+	ErrCloudInvalid  = errors.New("请检查网盘类型、连接名、接入点、授权目录和账号信息")
 	ErrCloudProbe    = errors.New("无法列出网盘目录。请核对凭据、目录是否存在及列目录权限，或检查服务器网络")
 )
 
 func (c CloudConfig) Root() string { return c.Name + ":" + c.Folder }
 
-// Do not accept arbitrary backend names, URLs, command options or config files.
+// Do not accept arbitrary backend names, command options or config files.
 func (c CloudConfig) valid() bool {
 	if !cloudName.MatchString(c.Name) || len(c.Folder) > 512 || ValidateRcloneRoots([]string{c.Root()}) != nil {
 		return false
@@ -56,6 +58,12 @@ func (c CloudConfig) valid() bool {
 		if strings.TrimSpace(value) == "" || len(value) > 1024 || strings.ContainsAny(value, "\x00\r\n") {
 			return false
 		}
+	}
+	if c.Provider == "webdav" {
+		return c.Region == "" && parseDAVEndpoint(c.Endpoint) != nil
+	}
+	if c.Endpoint != "" {
+		return false
 	}
 	if c.Provider == "jianguoyun" {
 		return c.Region == ""
@@ -67,20 +75,59 @@ func (c CloudConfig) valid() bool {
 	return (c.Provider == "aws" && awsRegion.MatchString(c.Region)) || (c.Provider == "r2" && r2Account.MatchString(c.Region))
 }
 
-func (c CloudConfig) environment(env []string) []string {
+// Only called with validated configurations. Old vault records have an
+// implicit endpoint; their owners can rotate via the generic WebDAV form.
+func (c CloudConfig) davEndpoint() *url.URL {
+	switch c.Provider {
+	case "jianguoyun":
+		return parseDAVEndpoint("https://dav.jianguoyun.com/dav/")
+	case "webdav":
+		return parseDAVEndpoint(c.Endpoint)
+	}
+	return nil
+}
+
+func (c CloudConfig) canRotateTo(next CloudConfig) bool {
+	if c.Root() != next.Root() || c.Region != next.Region {
+		return false
+	}
+	if endpoint := c.davEndpoint(); endpoint != nil {
+		other := next.davEndpoint()
+		return other != nil && (next.Provider == c.Provider || next.Provider == "webdav") &&
+			endpoint.String() == other.String() && c.User == next.User
+	}
+	return c.Provider == next.Provider
+}
+
+func isolatedRcloneEnv(env []string) []string {
 	// A managed remote must never inherit options (e.g. endpoint overrides)
 	// from the service's legacy remotes. Do not change the parent environment.
 	env = slices.DeleteFunc(env, func(kv string) bool { return strings.HasPrefix(strings.ToUpper(kv), "RCLONE_") })
-	env = append(env, "RCLONE_CONFIG="+os.DevNull)
+	return append(env, "RCLONE_CONFIG="+os.DevNull)
+}
+
+func (c CloudConfig) environment(ctx context.Context, env []string) ([]string, error) {
+	env = isolatedRcloneEnv(env)
 	prefix := "RCLONE_CONFIG_" + strings.ToUpper(c.Name) + "_"
-	if c.Provider == "jianguoyun" {
-		return append(env, prefix+"TYPE=webdav", prefix+"URL=https://dav.jianguoyun.com/dav/", prefix+"VENDOR=other", prefix+"USER="+c.User, prefix+"PASS="+c.Secret)
+	if endpoint := c.davEndpoint(); endpoint != nil {
+		// The subprocess only needs loopback. Never send its capability or
+		// Basic credentials through a proxy inherited from the service.
+		env = slices.DeleteFunc(env, func(kv string) bool {
+			key, _, _ := strings.Cut(kv, "=")
+			return strings.HasSuffix(strings.ToUpper(key), "_PROXY")
+		})
+		local, token, err := startDAVBridge(ctx, endpoint, c.Folder)
+		if err != nil {
+			return nil, err
+		}
+		return append(env, prefix+"TYPE=webdav", prefix+"URL="+local, prefix+"HEADERS="+davCapability+","+token,
+			prefix+"VENDOR=other", prefix+"USER="+c.User, prefix+"PASS="+c.Secret), nil
 	}
 	env = append(env, prefix+"TYPE=s3", prefix+"ACCESS_KEY_ID="+c.User, prefix+"SECRET_ACCESS_KEY="+c.Secret, prefix+"NO_CHECK_BUCKET=true")
 	if c.Provider == "r2" {
-		return append(env, prefix+"PROVIDER=Cloudflare", prefix+"REGION=auto", prefix+"ENDPOINT=https://"+c.Region+".r2.cloudflarestorage.com")
+		return append(env, prefix+"PROVIDER=Cloudflare", prefix+"REGION=auto", prefix+"ENDPOINT=https://"+c.Region+".r2.cloudflarestorage.com"), nil
 	}
-	return append(env, prefix+"PROVIDER=AWS", prefix+"REGION="+c.Region)
+	return append(env, prefix+"PROVIDER=AWS", prefix+"REGION="+c.Region), nil
 }
 
 func (r *ResticEngine) LoadCloud(ctx context.Context, db *store.DB, v *vault.Vault) error {
@@ -169,7 +216,7 @@ func (r *ResticEngine) SaveCloud(ctx context.Context, owner string, cfg CloudCon
 		if err != nil {
 			return err
 		}
-		if old.Provider != cfg.Provider || old.Region != cfg.Region || (old.Provider == "jianguoyun" && old.User != cfg.User) {
+		if !old.canRotateTo(cfg) {
 			return ErrCloudInvalid
 		}
 	} else {
@@ -189,10 +236,11 @@ func (r *ResticEngine) SaveCloud(ctx context.Context, owner string, cfg CloudCon
 	if bin == "" {
 		return ErrCloudProbe
 	}
-	if cfg.Provider == "jianguoyun" {
+	if cfg.davEndpoint() != nil {
 		// Rclone requires an obscured WebDAV password. This is NOT encryption;
 		// the resulting config still goes in the encrypted vault.
 		cmd := exec.CommandContext(ctx, bin, "obscure", "-")
+		cmd.Env = isolatedRcloneEnv(os.Environ())
 		cmd.Stdin = strings.NewReader(cfg.Secret + "\n")
 		out, err := cmd.Output()
 		if err != nil {
@@ -204,7 +252,11 @@ func (r *ResticEngine) SaveCloud(ctx context.Context, owner string, cfg CloudCon
 		}
 	}
 	cmd := exec.CommandContext(ctx, bin, "lsf", "--max-depth", "1", "--retries", "1", "--", root)
-	cmd.Env = cfg.environment(os.Environ())
+	env, err := cfg.environment(ctx, os.Environ())
+	if err != nil {
+		return err
+	}
+	cmd.Env = env
 	if cmd.Run() != nil {
 		return ErrCloudProbe
 	}
@@ -251,12 +303,15 @@ func (r *ResticEngine) cloudEnv(ctx context.Context, root string, env []string) 
 	if err != nil {
 		return nil, err
 	}
-	return cfg.environment(env), nil
+	return cfg.environment(ctx, env)
 }
 
 // Called for every Restic entry point including dump and cross-repository copy.
 func (r *ResticEngine) configureCloud(ctx context.Context, cmd *exec.Cmd, repo string) error {
 	if !IsRclone(repo) {
+		if r.CheckLocalRepo != nil {
+			return r.CheckLocalRepo(repo)
+		}
 		return nil
 	}
 	if err := r.CheckRemote(repo); err != nil {

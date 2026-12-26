@@ -17,7 +17,7 @@ try {
   page.on('pageerror', err => errors.push(err.message));
   let roots = [], installed = false, reject = true, retry = true, releaseSlow;
   const slow = new Promise(resolve => { releaseSlow = resolve; });
-  const browsed = [];
+  const browsed = [], localRoots = ['/mnt/a', '/mnt/b'], sourceRoots = ['/srv', '/data'];
   await page.route('**/api/v1/**', route => {
     const req = route.request();
     const path = new URL(req.url()).pathname.slice('/api/v1'.length);
@@ -29,7 +29,7 @@ try {
       { id: 'n', name: '本机', isLocal: true, capabilities: { allowedRepos: ['/old'] } },
       { id: 'remote', name: '独立设备', capabilities: { allowedRepos: ['/remote'] } },
     ] });
-    const locations = () => ({ localRoots: ['/mnt/a', '/mnt/b'], sourceRoots: ['/srv', '/data'], rcloneRoots: roots, rcloneAvailable: installed, rcloneInstallable: true, managedRoots: roots.filter(r => r.startsWith('home:')) });
+    const locations = () => ({ agentDir: '/state/agent', localRoots, sourceRoots, rcloneRoots: roots, rcloneAvailable: installed, rcloneInstallable: true, managedRoots: roots.filter(r => r.startsWith('home:')) });
     if (path === '/repository-locations') return reply(locations());
     if (path === '/rclone/install') {
       assert.equal(req.method(), 'POST'); assert.equal(req.headers()['x-csrf-token'], 'test');
@@ -39,8 +39,9 @@ try {
     if (path === '/rclone/connections') {
       const data = req.postDataJSON();
       assert.equal(req.headers()['x-csrf-token'], 'test');
-      assert.equal(data.provider, 'jianguoyun');
+      assert.equal(data.provider, 'webdav');
       assert.equal(data.region, '');
+      assert.equal(data.endpoint, 'https://dav.example.com/remote.php/dav/');
       if (data.secret === 'reject') return reply({ message: '目录不可读' }, 422);
       assert.equal(req.method(), roots.length ? 'PUT' : 'POST');
       roots = [`${data.name}:${data.folder}`];
@@ -86,36 +87,50 @@ try {
   await page.setViewportSize({ width: 360, height: 740 });
   await dialog.getByLabel('网盘服务').selectOption('r2');
   await field('Secret Access Key').fill('discard');
-  await dialog.getByLabel('网盘服务').selectOption('jianguoyun');
-  assert.equal(await field('应用密码').inputValue(), '');
+  await dialog.getByLabel('网盘服务').selectOption('webdav');
+  assert.equal(await field('密码或应用密码').inputValue(), '');
   await field('连接名').fill('home');
   await field('已建好的网盘目录').fill('备份');
-  await field('坚果云账号').fill('test@example.org');
-  await field('应用密码').fill('reject');
+  await field('WebDAV 接入点').fill('https://dav.example.com/remote.php/dav/');
+  await field('WebDAV 用户名').fill('test@example.org');
+  await field('密码或应用密码').fill('reject');
   await button('验证并保存连接').click();
   await dialog.getByText('目录不可读').waitFor();
   assert.ok(await dialog.evaluate(d => d.scrollWidth <= d.clientWidth));
-  await field('应用密码').fill('fixture-only');
+  await field('密码或应用密码').fill('fixture-only');
   await button('验证并保存连接').click();
   assert.equal(await dialog.getByLabel('已授权网盘').inputValue(), 'home:备份');
   assert.equal(await field('仓库密码（至少 8 位）').inputValue(), '');
   await field('仓库名称').fill('草稿');
   await button('更新凭据').click();
-  assert.equal(await field('应用密码').inputValue(), '');
-  await field('坚果云账号').fill('test@example.org');
-  await field('应用密码').fill('changed-fixture');
+  assert.equal(await field('密码或应用密码').inputValue(), '');
+  await field('WebDAV 接入点').fill('https://dav.example.com/remote.php/dav/');
+  await field('WebDAV 用户名').fill('test@example.org');
+  await field('密码或应用密码').fill('changed-fixture');
   await button('验证并更新').click();
   await button('更新凭据').waitFor();
   assert.equal(await field('仓库名称').inputValue(), '草稿');
   await page.setViewportSize({ width: 1280, height: 800 });
   await dialog.getByRole('button', { name: /设备硬盘/ }).click();
-  const disk = dialog.getByLabel('硬盘目录');
-  assert.deepEqual(await disk.locator('option').allTextContents(), ['/mnt/a', '/mnt/b']);
-  await disk.selectOption('/mnt/b');
   await field('仓库名称').fill('移动硬盘');
-  await field('仓库子目录').fill('../outside');
+  assert.equal(await field('仓库完整路径').inputValue(), '/mnt/a/移动硬盘');
+  await field('仓库完整路径').fill('/mnt/a/../outside');
   assert.ok(await button('创建仓库').isDisabled());
+  await field('仓库完整路径').fill('/mnt/abc/site');
+  assert.ok(await button('创建仓库').isDisabled());
+  await dialog.getByText('添加其他硬盘或目录').click();
+  await field('要授权的已有目录').fill('/mnt/abc');
+  await dialog.getByText(/duobei allow .*--repo '\/mnt\/abc'/).waitFor();
+  localRoots.push('/mnt/abc');
+  await button('刷新目录').click();
+  await dialog.getByText('已授权，可直接选择此目录。').waitFor();
+  assert.equal(await field('仓库完整路径').inputValue(), '/mnt/abc/site');
+  assert.ok(await button('创建仓库').isEnabled());
   await button('浏览目录').click();
+  const disk = dialog.getByLabel('从这里开始浏览');
+  assert.deepEqual(await disk.locator('option').allTextContents(), localRoots);
+  assert.equal(await disk.inputValue(), '/mnt/abc');
+  await disk.selectOption('/mnt/b');
   await dialog.getByText(/仅列出前 200/).waitFor();
   assert.match(await dialog.innerText(), /2.0 KB.*8.0 KB/);
   await field('搜索当前目录').fill('none');
@@ -131,14 +146,14 @@ try {
   await button('↑ 上一级').click();
   await button('选择 blog').click();
   assert.equal(await field('仓库名称').inputValue(), '移动硬盘');
-  assert.equal(await field('仓库子目录').inputValue(), 'sites/blog');
+  assert.equal(await field('仓库完整路径').inputValue(), '/mnt/b/sites/blog');
   await dialog.getByText('/mnt/b/sites/blog', { exact: true }).waitFor();
   await field('仓库密码（至少 8 位）').fill('fixture-only');
   await button('浏览目录').click();
   await button('进入 sites').waitFor();
   await page.keyboard.press('Escape');
   await button('浏览目录').waitFor();
-  assert.equal(await field('仓库子目录').inputValue(), 'sites/blog');
+  assert.equal(await field('仓库完整路径').inputValue(), '/mnt/b/sites/blog');
   assert.equal(await field('仓库密码（至少 8 位）').inputValue(), 'fixture-only');
   await field('确认仓库密码').fill('different');
   await button('创建仓库').click();
@@ -164,7 +179,7 @@ try {
   await dialog.getByLabel('已授权网盘').selectOption(roots[1]);
   releaseSlow();
   await field('仓库名称').fill('异地');
-  await field('仓库子目录').fill('sub/path');
+  await field('网盘文件夹名').fill('sub/path');
   assert.ok(await button('创建仓库').isDisabled());
   await button('浏览目录').click();
   await dialog.getByText('此位置暂未提供容量信息').waitFor();
@@ -172,7 +187,7 @@ try {
   assert.equal(await dialog.getByRole('button', { name: /^进入 / }).count(), 0);
   assert.ok(await dialog.evaluate(d => d.scrollWidth <= d.clientWidth));
   await button('选择 网站').click();
-  assert.equal(await field('仓库子目录').inputValue(), '网站');
+  assert.equal(await field('网盘文件夹名').inputValue(), '网站');
   await field('仓库密码（至少 8 位）').fill('fixture-only');
   await field('确认仓库密码').fill('fixture-only');
   assert.ok(await dialog.evaluate(d => d.scrollWidth <= d.clientWidth));
@@ -181,7 +196,7 @@ try {
   await button('添加仓库').click();
   await cloud.click();
   await dialog.getByLabel('已授权网盘').selectOption(roots[1]);
-  await field('仓库子目录').fill('网站');
+  await field('网盘文件夹名').fill('网站');
   await dialog.getByText(/该位置已添加/).waitFor();
   await page.keyboard.press('Escape');
   await button('新建备份').click();
@@ -198,10 +213,21 @@ try {
   }
   assert.deepEqual(browsed.at(-1).payload, { kind: 'rclone', root: roots[1], directory: '', query: '' });
   const paths = page.getByLabel(/要备份的目录（每行一个）/);
+  await paths.fill('/opt/compose');
+  await page.getByText(/未找到「.*compose」的读取授权/).waitFor();
+  await button('选择备份目录').click();
+  await dialog.getByText('添加其他备份源').click();
+  assert.equal(await field('要授权的已有目录').inputValue(), '/opt/compose');
+  sourceRoots.push('/opt/compose');
+  await button('刷新目录').click();
+  await dialog.getByText('已授权，可直接选择此目录。').waitFor();
+  assert.equal(await dialog.getByLabel('从这里开始浏览').inputValue(), '/opt/compose');
+  await dialog.getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal(await page.getByText(/未找到「.*compose」的读取授权/).count(), 0);
   await paths.fill('/srv/demo');
   for (let i = 0; i < 2; i++) {
     await button('选择备份目录').click();
-    await dialog.getByLabel('允许备份的范围').selectOption('/data');
+    await dialog.getByLabel('从这里开始浏览').selectOption('/data');
     await dialog.getByText(/当前目录包含受保护位置/).waitFor();
     assert.equal(await button('添加当前目录').count(), 0);
     await button('进入 网站').click();

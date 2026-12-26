@@ -16,6 +16,7 @@ import (
 )
 
 type repositoryLocations struct {
+	AgentDir          string   `json:"agentDir,omitempty"`
 	LocalRoots        []string `json:"localRoots"`
 	SourceRoots       []string `json:"sourceRoots"`
 	RcloneRoots       []string `json:"rcloneRoots"`
@@ -37,12 +38,15 @@ func (s *Server) repositoryLocations(w http.ResponseWriter, r *http.Request) *re
 	}
 	locations := &repositoryLocations{LocalRoots: []string{}, SourceRoots: []string{}, RcloneRoots: []string{}}
 	if enabled {
-		for _, root := range s.agentCfg.AllowedRepos {
-			if abs, err := filepath.Abs(root); err == nil && root != "" {
+		if s.agentCfg.StateDir != "" {
+			locations.AgentDir, _ = filepath.Abs(s.agentCfg.StateDir)
+		}
+		for _, root := range s.agentCfg.RepositoryRoots() {
+			if abs, err := filepath.Abs(root); err == nil && root != "" && !strings.ContainsAny(abs, "\r\n") {
 				locations.LocalRoots = append(locations.LocalRoots, abs)
 			}
 		}
-		for _, root := range s.agentCfg.AllowedSources {
+		for _, root := range s.agentCfg.CaptureRoots() {
 			if abs, err := filepath.Abs(root); err == nil && root != "" && !strings.ContainsAny(abs, "\r\n") {
 				locations.SourceRoots = append(locations.SourceRoots, abs)
 			}
@@ -77,7 +81,31 @@ func (s *Server) repositoryLocator(owner, locator string) (string, error) {
 	if !filepath.IsAbs(locator) {
 		return "", agent.ErrPathNotAllowed
 	}
-	return agent.ValidateAllowedPath(locator, s.agentCfg.AllowedRepos)
+	return agent.ValidateAllowedPath(locator, s.agentCfg.RepositoryRoots())
+}
+
+// A broad disk grant must not permit creating a repository inside another
+// repository or the panel's private data, even via a manually typed path.
+func (s *Server) repositoryDestination(ctx context.Context, owner, locator string, importing bool) (string, error) {
+	canon, err := s.repositoryLocator(owner, locator)
+	if err != nil || engine.IsRclone(canon) {
+		return canon, err
+	}
+	protected, err := s.protectedLocalPaths(ctx)
+	if err != nil {
+		return "", err
+	}
+	if importing {
+		// An exact duplicate owned by this user goes through alias detection.
+		var owned bool
+		if err := s.db.SQL.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM repositories r JOIN endpoints e ON e.id=r.endpoint_id WHERE r.locator=? AND e.owner_id=?)`, canon, owner).Scan(&owned); err != nil {
+			return "", err
+		}
+		if owned {
+			protected = slices.DeleteFunc(protected, func(p string) bool { return p == canon })
+		}
+	}
+	return canon, agent.CheckNoOverlap([]string{canon}, protected)
 }
 
 type folderList struct {
@@ -123,7 +151,7 @@ func (s *Server) handleBrowseRepositoryLocation(w http.ResponseWriter, r *http.R
 				// Allow navigating through a parent of a protected location, but
 				// never offer the entire parent for capture. Dispatch checks again.
 				path := filepath.Join(req.Root, filepath.FromSlash(req.Directory))
-				if _, check := checkedPath(path, s.agentCfg.AllowedSources, protected); check == nil {
+				if _, check := checkedPath(path, locations.SourceRoots, protected); check == nil {
 					list.SourcePath = path
 				}
 			}

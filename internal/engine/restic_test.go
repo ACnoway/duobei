@@ -56,6 +56,10 @@ func TestResticRejectsInvalidIDBeforeSideEffects(t *testing.T) {
 
 // Re-exec the test binary as a fake Restic so argv checks require no shell or repository.
 func TestMain(m *testing.M) {
+	if os.Getenv("DUOBEI_TEST_DAV") == "1" {
+		fakeDAVCommand()
+		return
+	}
 	if os.Getenv("DUOBEI_TEST_RESTIC") != "1" {
 		os.Exit(m.Run())
 	}

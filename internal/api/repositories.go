@@ -76,9 +76,9 @@ func (s *Server) handleImportRepository(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, r, http.StatusUnprocessableEntity, "MISSING_LOCATOR", "仓库路径不能为空", "locator", "", false)
 		return
 	}
-	canonPath, err := s.repositoryLocator(sess.UserID, req.Locator)
+	canonPath, err := s.repositoryDestination(r.Context(), sess.UserID, req.Locator, true)
 	if err != nil {
-		writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "仓库位置未获授权，请选择允许的硬盘目录或网盘子目录", "locator", "", false)
+		writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "此位置未授权或与受保护目录重叠，请选择其他目录", "locator", "", false)
 		return
 	}
 	epID, secretRef, password, ok := s.resolveRepoAccess(w, r, req)
@@ -211,9 +211,9 @@ func (s *Server) handleCreateRepository(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, r, http.StatusUnprocessableEntity, "MISSING_LOCATOR", "仓库路径不能为空", "locator", "", false)
 		return
 	}
-	canonPath, err := s.repositoryLocator(sess.UserID, req.Locator)
+	canonPath, err := s.repositoryDestination(r.Context(), sess.UserID, req.Locator, false)
 	if err != nil {
-		writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "仓库位置未获授权，请选择允许的硬盘目录或网盘子目录", "locator", "", false)
+		writeErr(w, r, http.StatusForbidden, "PATH_NOT_ALLOWED", "此位置未授权或与受保护目录重叠，请选择其他目录", "locator", "", false)
 		return
 	}
 	if !engine.IsRclone(canonPath) && agent.CheckEmptyDir(canonPath) != nil {

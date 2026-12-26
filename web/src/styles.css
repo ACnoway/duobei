@@ -625,6 +625,8 @@ code {
 .repo-dialog .agent-method { grid-template-columns: 1fr 1fr; }
 .repo-dialog .repo-preview { display: grid; gap: 5px; margin: 0 0 14px; padding: 12px; font-size: 13px; }
 .repo-preview code { white-space: pre-wrap; }
+.local-access { margin-bottom: 14px; font-size: 13px; }
+.local-access code { display: block; user-select: all; overflow-wrap: anywhere; white-space: pre-wrap; }
 .repo-folder-input { align-items: flex-end; margin-bottom: 12px; }
 .repo-folder-input label { flex: 1 1 155px; min-width: 0; margin: 0; }
 .repo-folders { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 16px; }

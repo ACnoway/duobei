@@ -62,6 +62,22 @@ type Manifest struct {
 	Parts            []PartMeta `json:"parts"`
 }
 
+// Grant only the private temporary repository of this archive operation.
+// The source still uses the normal policy, and the shared engine is unchanged.
+func withStagingRepo(r *engine.ResticEngine, path string) *engine.ResticEngine {
+	if r.CheckLocalRepo == nil {
+		return r
+	}
+	local := *r
+	local.CheckLocalRepo = func(repo string) error {
+		if repo == path {
+			return nil
+		}
+		return r.CheckLocalRepo(repo)
+	}
+	return &local
+}
+
 type BuildSpec struct {
 	SetID              string
 	BatchID            string
@@ -155,7 +171,7 @@ func BuildSignedArchiveSet(ctx context.Context, resticEng *engine.ResticEngine, 
 			return nil, errors.New("targetRepoPassword is required for restic_tar format")
 		}
 		sourceTreeDir = filepath.Join(stageDir, "isolated-repo")
-		cpRes, err := resticEng.CopySnapshot(ctx, engine.CopySpec{
+		cpRes, err := withStagingRepo(resticEng, sourceTreeDir).CopySnapshot(ctx, engine.CopySpec{
 			SrcRepoPath:       spec.SrcRepoPath,
 			SrcPassword:       spec.SrcRepoPassword,
 			DstRepoPath:       sourceTreeDir,
@@ -404,6 +420,7 @@ func VerifyAndRestoreArchive(ctx context.Context, resticEng *engine.ResticEngine
 		if err := safeExtractTar(pr, repoDir); err != nil {
 			return nil, err
 		}
+		resticEng = withStagingRepo(resticEng, repoDir)
 		// Verify extracted Restic repository data integrity before restoring!
 		if _, err := resticEng.CheckRepo(ctx, repoDir, spec.ResticRepoPassword, cacheDir, true); err != nil {
 			return nil, fmt.Errorf("restic_tar repository integrity check failed: %w", err)

@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useRef, useState } from 'react';
 import { apiFetch, newIdempotencyKey, NodeItem, RepoItem } from './api';
+import LocalAccess, { localRoot } from './LocalAccess';
 import RepositoryFolders from './RepositoryFolders';
 import CloudConnection, { Locations } from './CloudConnection';
 
@@ -48,7 +49,7 @@ export default function RepositoryDialog({ local, repos, onClose, onSaved }: {
             <strong>设备硬盘</strong><span>本机磁盘、外接硬盘、已挂载的 NAS</span>
           </button>
           <button type="button" aria-pressed={cloud} onClick={() => switchStorage(true)}>
-            <strong>远端网盘</strong><span>坚果云、R2、S3 或已有 Rclone 连接</span>
+            <strong>远端网盘</strong><span>WebDAV、R2、S3 或已有 Rclone 连接</span>
           </button>
         </div>
       </>}
@@ -57,7 +58,7 @@ export default function RepositoryDialog({ local, repos, onClose, onSaved }: {
         <button type="button" className="btn secondary sm" onClick={() => { setLoadError(''); setRetry(n => n + 1); }}>重试</button>
       </div>}
       {locations && <>
-        {!browsing && !cloud && <p className="hint">当前设备：{local.name}（面板本机）。其他 Agent 暂不支持直接写入，可先将共享盘挂载到本机。</p>}
+        {!browsing && !cloud && <p className="hint">存储设备：{local.name}。请使用面板本机可访问的路径，Docker 部署请填写容器内路径。</p>}
         {cloud && !browsing && <>
           {notice && <p role="status" className="banner ok">{notice}</p>}
           {locations.rcloneAvailable && <div className="space-between cloud-tools">
@@ -76,18 +77,13 @@ export default function RepositoryDialog({ local, repos, onClose, onSaved }: {
               setNotice(location ? '已验证目录并加密保存凭据。请继续选择新建或导入仓库。' : 'Rclone 安装完成。');
             }} />}
         </>}
-        {!editingCloud && (roots.length ? <label>{cloud ? '已授权网盘' : '硬盘目录'}
+        {cloud && !editingCloud && <label>已授权网盘
           <select value={selected} onChange={e => { setNotice(''); setBrowsing(false); setRoot(e.target.value); }}>
             {roots.map(path => <option key={path} value={path}>{path}</option>)}
           </select>
-        </label> : <div className="empty-state">还没有允许存放备份的硬盘目录。</div>)}
-        {!browsing && <details open={!cloud && !roots.length} key={String(cloud)}>
-          <summary>{cloud ? '其他网盘与已有配置（高级）' : '如何添加其他硬盘？'}</summary>
-          {cloud ? <p className="hint">OneDrive、自建 WebDAV 等仍需由管理员用 <code>rclone config</code> 配置连接，设置 <code>DUOBEI_RCLONE_ROOTS=drive:backups</code> 并重启。面板内添加的连接不需要这一步。</p>
-            : <p className="hint">将磁盘挂载到面板所在设备，在 <code>DUOBEI_ALLOWED_REPOS</code> 追加允许的目录，多个目录用英文逗号分隔。Docker 请先映射磁盘并填写容器内路径，重启面板后生效。</p>}
-        </details>}
-        {selected && (!cloud || locations.rcloneAvailable) && <div hidden={editingCloud}>
-          <LocationForm key={`${cloud}:${selected}`} root={selected}
+        </label>}
+        {(!cloud || (selected && locations.rcloneAvailable)) && <div hidden={editingCloud}>
+          <LocationForm key={cloud ? `cloud:${selected}` : 'disk'} root={selected || ''} locations={locations} refresh={setLocations}
             cloud={cloud} repos={repos} browsing={browsing} setBrowsing={setBrowsing} busy={busy} setBusy={setBusy} onSaved={onSaved} />
         </div>}
       </>}
@@ -95,7 +91,13 @@ export default function RepositoryDialog({ local, repos, onClose, onSaved }: {
   </dialog>;
 }
 
-function LocationForm({ root, cloud, repos, browsing, setBrowsing, busy, setBusy, onSaved }: {
+function joinFolder(root: string, folder: string) {
+  const sep = root.includes('\\') ? '\\' : '/';
+  return folder ? root.replace(/[/\\]$/, '') + sep + folder.split('/').join(sep) : root;
+}
+
+function LocationForm({ root, cloud, locations, refresh, repos, browsing, setBrowsing, busy, setBusy, onSaved }: {
+  locations: Locations; refresh: (data: Locations) => void;
   browsing: boolean; setBrowsing: (open: boolean) => void;
   root: string; cloud: boolean; repos: RepoItem[]; busy: boolean;
   setBusy: (busy: boolean) => void; onSaved: (message: string) => void;
@@ -108,28 +110,28 @@ function LocationForm({ root, cloud, repos, browsing, setBrowsing, busy, setBusy
   }, [browsing]);
   function finishBrowsing(path?: string) {
     if (path !== undefined) {
-      setUseRoot(!path);
-      setFolder(path);
+      setFolder(cloud ? path : joinFolder(start, path));
       setError('');
     }
     setBrowsing(false);
   }
   const [importing, setImporting] = useState(false);
   const [name, setName] = useState('');
-  const [folder, setFolder] = useState('');
-  const [useRoot, setUseRoot] = useState(false);
+  const [manualFolder, setFolder] = useState<string>();
+  const [start, setStart] = useState(root);
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [error, setError] = useState('');
-  const windows = !cloud && root.includes('\\');
-  const separator = windows ? '\\' : '/';
-  const parts = (windows ? folder.replace(/\\/g, '/') : folder).split('/');
-  const invalid = cloud ? !/^[\p{L}\p{N}_-][\p{L}\p{N}_. -]*$/u.test(folder) || /[ .]$/.test(folder)
-    : parts.some(part => !part || part === '.' || part === '..' || /[:\\]/.test(part) || part !== part.trim());
-  const destination = useRoot ? root : root.replace(/[/\\]$/, '') + separator + parts.join(separator);
+  const safeName = (value: string) => /^[\p{L}\p{N}_-][\p{L}\p{N}_. -]*$/u.test(value) && !/[ .]$/.test(value);
+  // Suggest a dedicated folder for new repositories, but never change an
+  // explicitly selected path when the display name is subsequently edited.
+  const suggested = !importing && safeName(name.trim()) ? name.trim() : '';
+  const folder = manualFolder ?? (cloud ? suggested : root && suggested ? joinFolder(root, suggested) : '');
+  const disk = localRoot(locations.localRoots, folder);
+  const destination = cloud ? `${root}/${folder}` : folder.trim();
   const locator = (cloud ? 'rclone:' : '') + destination;
   const duplicate = repos.find(r => r.locator === locator);
-  const validFolder = useRoot || !invalid;
+  const validFolder = cloud ? safeName(folder) : !!disk && !!folder && folder === folder.trim();
 
   function changeMode(value: boolean) {
     if (value === importing) return;
@@ -154,8 +156,13 @@ function LocationForm({ root, cloud, repos, browsing, setBrowsing, busy, setBusy
     }
   }
 
-  if (browsing) return <RepositoryFolders root={root} cloud={cloud} repos={repos}
-    onPick={finishBrowsing} onCancel={() => finishBrowsing()} />;
+  if (browsing) return <>
+    {!cloud && <label>从这里开始浏览<select value={start} onChange={e => setStart(e.target.value)}>
+      {locations.localRoots.map(path => <option key={path}>{path}</option>)}
+    </select></label>}
+    <RepositoryFolders key={start} root={start} cloud={cloud} repos={repos}
+      onPick={finishBrowsing} onCancel={() => finishBrowsing()} />
+  </>;
 
   return <form onSubmit={submit} onChange={() => setError('')}>
     <h3>2. 在这里添加仓库</h3>
@@ -163,14 +170,25 @@ function LocationForm({ root, cloud, repos, browsing, setBrowsing, busy, setBusy
       <button type="button" aria-pressed={!importing} onClick={() => changeMode(false)}>新建仓库</button>
       <button type="button" aria-pressed={importing} onClick={() => changeMode(true)}>导入已有仓库</button>
     </div>
-    <p className="hint">{importing ? '只读接入已有 Restic 仓库，不初始化、不修改原数据。' : '选择空目录，或填写一个新目录名。不会格式化磁盘。'}</p>
+    {importing && <p className="hint">只读接入已有 Restic 仓库，不初始化、不修改原数据。</p>}
+    {cloud && !importing && <p className="hint">每个仓库使用独立文件夹，默认按仓库名称填写，可修改或选择空文件夹。</p>}
     <label>仓库名称<input placeholder="例如：网站异地备份" required value={name} onChange={e => setName(e.target.value)} /></label>
-    {!cloud && <label className="agent-verify"><input type="checkbox" checked={useRoot} onChange={e => setUseRoot(e.target.checked)} />直接使用所选目录，不加子目录</label>}
     <div className="row repo-folder-input">
-      {!useRoot && <label>仓库子目录<input className="compact" placeholder={cloud ? '例如：site' : '例如：site 或 sites/blog'} required value={folder} onChange={e => setFolder(e.target.value)} /></label>}
-      <button className="btn secondary" ref={browseButton} type="button" onClick={() => setBrowsing(true)}>浏览目录</button>
+      <label>{cloud ? '网盘文件夹名' : '仓库完整路径'}<input className="compact" spellCheck={false}
+        placeholder={cloud ? '例如：site' : root ? joinFolder(root, 'site') : '请输入本机绝对路径'} required
+        value={folder} onChange={e => setFolder(e.target.value)} /></label>
+      <button className="btn secondary" ref={browseButton} type="button" disabled={!root}
+        onClick={() => { setStart(cloud ? root : disk || root); setBrowsing(true); }}>浏览目录</button>
     </div>
-    {!validFolder && folder && <p className="hint" role="alert">{cloud ? '请填写单层目录名，以文字、数字、下划线或短横线开头，不含路径分隔符。' : '请填写相对目录，不能包含空路径段或上级目录。'}</p>}
+    {cloud && !validFolder && folder && <p className="hint" role="alert">请填写单层目录名，以文字、数字、下划线或短横线开头，不含路径分隔符。</p>}
+    {!cloud && <>
+      <p className="hint">{importing ? '请选择已有仓库所在的文件夹。' : '可直接选空文件夹，或输入要新建的完整路径。不会再追加目录。'}</p>
+      {!root ? <p role="alert">还没有可用的硬盘目录，请先添加。</p> : folder && !validFolder && <p className="hint" role="alert">请浏览已授权的位置，或先授权新路径所在的目录。</p>}
+      <LocalAccess kind="repo" locations={locations} suggestion={!disk && folder ? folder : ''} onRefresh={(next, granted) => {
+        refresh(next);
+        if (granted && !localRoot([granted], folder)) setFolder(suggested ? joinFolder(granted, suggested) : granted);
+      }} />
+    </>}
     {validFolder && <div className="inset repo-preview">{importing ? '将从这里读取' : '将备份到这里'}<code>{destination}</code>
       {duplicate && <span role="alert">该位置已添加为「{duplicate.name}」，请选择其他目录。</span>}
     </div>}

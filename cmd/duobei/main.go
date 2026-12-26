@@ -56,6 +56,12 @@ func main() {
 			os.Exit(1)
 		}
 
+	case "allow":
+		if err := runAllow(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+
 	case "agent":
 		err := cli.RunAgent(ctx, os.Args[2:])
 		if err != nil {
@@ -94,6 +100,7 @@ func usage() {
 
 Usage:
   duobei server   [flags]   Start control plane & embedded web console
+  duobei allow    [flags]   Grant or revoke local capture/repository roots without restarting
   duobei agent    [flags]   Start or probe local agent node
   duobei kit decrypt [flags] Decrypt an offline Recovery Kit to a private tar.gz
   duobei watchdog --state   Internal detached maintenance recovery watchdog

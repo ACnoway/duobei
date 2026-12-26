@@ -28,16 +28,17 @@ func (r *Runner) validateCapturePaths(ctx context.Context, cfg flow.CaptureConfi
 		if err := r.restic.CheckRemote(repo); err != nil {
 			return err
 		}
-	} else if _, err := agent.ValidateAllowedPath(repo, a.AllowedRepos); err != nil || !filepath.IsAbs(repo) {
+	} else if canon, err := agent.ValidateAllowedPath(repo, a.RepositoryRoots()); err != nil || canon != repo || !filepath.IsAbs(repo) {
 		return agent.ErrPathNotAllowed
 	}
 	protected, err := r.db.LocalExclusions(ctx, "", "", a.LocalExclusions())
 	if err != nil {
 		return err
 	}
+	sources := a.CaptureRoots()
 	for _, paths := range [][]string{cfg.Paths, cfg.SQLite} {
 		for _, p := range paths {
-			if _, err := agent.ValidateAllowedPath(p, a.AllowedSources); err != nil || !filepath.IsAbs(p) {
+			if _, err := agent.ValidateAllowedPath(p, sources); err != nil || !filepath.IsAbs(p) {
 				return agent.ErrPathNotAllowed
 			}
 		}

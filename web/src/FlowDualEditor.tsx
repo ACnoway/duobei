@@ -683,11 +683,9 @@ function Editor({ existing, initialRepoId, nodes, repos, hooks, onManageHooks, o
           <>
             <label>要备份的目录（每行一个）
               <textarea placeholder="比如 /srv/site" value={st.pathsText} onChange={e => change({ pathsText: e.target.value })} />
-              {!!runner?.capabilities?.allowedSources?.length && (
-                <span className="field-hint">可填写范围：{runner.capabilities.allowedSources.join('、')}</span>
-              )}
             </label>
-            {runner?.isLocal && !runner.revokedAt && <SourcePicker paths={st.pathsText} onChange={pathsText => change({ pathsText })} />}
+            {runner?.isLocal && !runner.revokedAt && <SourcePicker paths={st.pathsText} initialRoots={runner.capabilities?.allowedSources ?? []} onChange={pathsText => change({ pathsText })} />}
+            {runner && !runner.isLocal && <p className="hint">远端设备的备份源和目标由该设备授权。请在设备页使用「远端备份」。</p>}
             {isCloud(repos.find(r => r.id === st.targetId)) && <p className="hint">目标是网盘，运行时会将加密备份上传到所选仓库。请先用一个小目录试备份。</p>}
             <TaskHooks runner={runner} hooks={hooks} bindings={st.bindings} onManage={onManageHooks}
               single={steps.length === 1 && st.consistency === 'online'} onChange={bindings => change({ bindings })} />

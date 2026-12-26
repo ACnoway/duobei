@@ -110,6 +110,8 @@ type ResticEngine struct {
 	RcloneRoots []string
 	Rclone      *RcloneInstaller
 	Cloud       *CloudRegistry
+	// Set by the control plane; standalone engines have their own local policy.
+	CheckLocalRepo func(string) error
 }
 
 func NewResticEngine() *ResticEngine {
@@ -164,6 +166,11 @@ func (r *ResticEngine) InitManaged(ctx context.Context, repoPath, password, cach
 			return nil, err
 		}
 	} else {
+		if r.CheckLocalRepo != nil {
+			if err := r.CheckLocalRepo(repoPath); err != nil {
+				return nil, err
+			}
+		}
 		if err := agent.CheckEmptyDir(repoPath); err != nil {
 			return nil, fmt.Errorf("new repository target must be empty: %w", err)
 		}

@@ -13,13 +13,13 @@ import (
 // List only direct children of an operator-approved root. Decode individual
 // JSON entries: a newline in a filename must not become a second directory.
 func (r *ResticEngine) BrowseRcloneRoot(ctx context.Context, root string, visit func(string)) (free, total *uint64, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
 	env, err := r.cloudEnv(ctx, root, os.Environ())
 	if err != nil {
 		return nil, nil, err
 	}
 	bin := r.Rclone.Path()
-	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
-	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "lsjson", "--dirs-only", "--max-depth", "1", "--no-modtime", "--no-mimetype", "--", root)
 	cmd.Env = env
 	pipe, err := cmd.StdoutPipe()

@@ -94,6 +94,11 @@ func (r *ResticEngine) CopySnapshot(ctx context.Context, spec CopySpec) (*CopyRe
 
 	// Initialize independent target repo if requested and target directory is empty.
 	if spec.InitTargetIfEmpty {
+		if r.CheckLocalRepo != nil {
+			if err := r.CheckLocalRepo(spec.DstRepoPath); err != nil {
+				return nil, err
+			}
+		}
 		if err := agent.CheckEmptyDir(spec.DstRepoPath); err == nil {
 			if err := os.MkdirAll(spec.DstRepoPath, 0o750); err != nil {
 				return nil, err
@@ -246,6 +251,11 @@ func (r *ResticEngine) runDualCaptured(ctx context.Context, dstRepo, dstPass, sr
 	setupProcessGroup(cmd)
 	if IsRclone(srcRepo) {
 		return nil, nil, -1, agent.ErrPathNotAllowed
+	}
+	if r.CheckLocalRepo != nil {
+		if err := r.CheckLocalRepo(srcRepo); err != nil {
+			return nil, nil, -1, err
+		}
 	}
 	if err := r.CheckRemote(dstRepo); err != nil {
 		return nil, nil, -1, err

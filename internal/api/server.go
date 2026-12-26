@@ -594,9 +594,11 @@ func (s *Server) nodeCapabilities(raw string, local bool) json.RawMessage {
 			if old := tools["rclone"]; old.Path != bin || old.Available != (bin != "") {
 				tools["rclone"] = agent.ToolInfo{Available: bin != "", Path: bin}
 				caps["tools"], _ = json.Marshal(tools)
-				if out, err := json.Marshal(caps); err == nil {
-					return out
-				}
+			}
+			caps["allowedSources"], _ = json.Marshal(s.agentCfg.CaptureRoots())
+			caps["allowedRepos"], _ = json.Marshal(s.agentCfg.RepositoryRoots())
+			if out, err := json.Marshal(caps); err == nil {
+				return out
 			}
 		}
 	}

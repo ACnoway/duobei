@@ -107,6 +107,8 @@ func RunServer(ctx context.Context, cfg ServerConfig) error {
 	}
 	resticEng := engine.NewResticEngine()
 	resticEng.RcloneRoots = cfg.RcloneRoots
+	// A previously registered locator is not a permanent directory grant.
+	resticEng.CheckLocalRepo = agentCfg.CheckLocalRepo
 	tools, err := filepath.Abs(filepath.Join(cfg.DataDir, "tools"))
 	if err != nil {
 		return err

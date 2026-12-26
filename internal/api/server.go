@@ -56,6 +56,9 @@ type Server struct {
 
 func NewServer(db *store.DB, authSvc *auth.Service, v *vault.Vault, restic *engine.ResticEngine, runner *scheduler.Runner, agentCfg agent.Config, webFS fs.FS) *Server {
 	gw := gateway.New(db, "duobei-server")
+	if runner != nil {
+		runner.SetRestoreGateway(gw)
+	}
 	broker := NewEventBroker()
 	gw.SetEventBroadcaster(broker.Publish)
 	s := &Server{
@@ -169,6 +172,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/v1/runs", s.requireAuth(false, http.HandlerFunc(s.handleListRuns)))
 	s.mux.Handle("GET /api/v1/runs/{id}", s.requireAuth(false, http.HandlerFunc(s.handleGetRun)))
 	s.mux.Handle("POST /api/v1/attempts/{id}/cancel", s.requireAuth(true, http.HandlerFunc(s.handleCancelAttempt)))
+	s.mux.Handle("POST /api/v1/restore-locations/browse", s.requireAuth(true, http.HandlerFunc(s.handleRestoreBrowse)))
 	s.mux.Handle("POST /api/v1/restores", s.requireAuth(true, http.HandlerFunc(s.handleCreateRestore)))
 	s.mux.Handle("GET /api/v1/jobs/{id}", s.requireAuth(false, http.HandlerFunc(s.handleGetJob)))
 	s.mux.Handle("GET /api/v1/audit", s.requireAuth(false, http.HandlerFunc(s.handleListAudit)))
@@ -454,6 +458,7 @@ func (s *Server) handleEnableLocalNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	caps := agent.ProbeCapabilities(r.Context(), s.agentCfg)
+	caps.AllowedRestores = s.agentCfg.LocalRestoreRoots()
 	capsBytes, _ := json.Marshal(caps)
 	now := store.NowMillis()
 
@@ -586,20 +591,24 @@ func (s *Server) loadNode(ctx context.Context, id string) (*store.Node, error) {
 // The local panel can install Rclone after device enrollment. Never change a
 // remote agent's reported capabilities to match those of the panel.
 func (s *Server) nodeCapabilities(raw string, local bool) json.RawMessage {
-	if local && s.restic != nil {
+	if local {
 		var caps map[string]json.RawMessage
+		if json.Unmarshal([]byte(raw), &caps) != nil || caps == nil {
+			caps = make(map[string]json.RawMessage)
+		}
 		var tools map[string]agent.ToolInfo
-		if json.Unmarshal([]byte(raw), &caps) == nil && json.Unmarshal(caps["tools"], &tools) == nil && tools != nil {
+		if s.restic != nil && json.Unmarshal(caps["tools"], &tools) == nil && tools != nil {
 			bin := s.restic.Rclone.Path()
 			if old := tools["rclone"]; old.Path != bin || old.Available != (bin != "") {
 				tools["rclone"] = agent.ToolInfo{Available: bin != "", Path: bin}
 				caps["tools"], _ = json.Marshal(tools)
 			}
-			caps["allowedSources"], _ = json.Marshal(s.agentCfg.CaptureRoots())
-			caps["allowedRepos"], _ = json.Marshal(s.agentCfg.RepositoryRoots())
-			if out, err := json.Marshal(caps); err == nil {
-				return out
-			}
+		}
+		caps["allowedSources"], _ = json.Marshal(s.agentCfg.CaptureRoots())
+		caps["allowedRepos"], _ = json.Marshal(s.agentCfg.RepositoryRoots())
+		caps["allowedRestores"], _ = json.Marshal(s.agentCfg.LocalRestoreRoots())
+		if out, err := json.Marshal(caps); err == nil {
+			return out
 		}
 	}
 	return json.RawMessage(raw)

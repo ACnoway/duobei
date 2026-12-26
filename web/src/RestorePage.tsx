@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { apiFetch, JobItem, newIdempotencyKey, RepoItem, SnapshotReplica } from './api';
+import { apiFetch, JobItem, newIdempotencyKey, NodeItem, RepoItem, SnapshotReplica } from './api';
+import RestoreDestination, { RestoreTarget } from './RestoreDestination';
 import { fmtTime, formatLabel, provenanceLabel, StateBadge } from './ui';
 import SnapshotBrowser from './SnapshotBrowser';
 import { cloudRootDenied } from './FailedCopies';
@@ -10,20 +11,22 @@ type Props = {
   ready: boolean;
   locked: boolean;
   repos: RepoItem[];
+  nodes: NodeItem[];
+  onRefresh: () => void;
   source: RestoreSource;
   onSelect: (source: RestoreSource) => void;
   onRepositories: () => void;
 };
 
-type Submission = { repo: RepoItem; snapshot: SnapshotReplica; targetDir: string };
-type Tracking = { label: string; targetDir: string; job?: JobItem; error?: string };
+type Submission = RestoreTarget & { repo: RepoItem; snapshot: SnapshotReplica };
+type Tracking = { label: string; device: string; targetDir: string; job?: JobItem; error?: string };
 
 function snapshotLabel(s: SnapshotReplica) {
   return `${fmtTime(s.capturedAt)} · ${s.locator.slice(0, 10)}`;
 }
 
 // Keep the job independent of the current picker, including while changing tabs.
-export default function RestorePage({ active, ready, locked, repos, source, onSelect, onRepositories }: Props) {
+export default function RestorePage({ active, ready, locked, repos, nodes, onRefresh, source, onSelect, onRepositories }: Props) {
   const [tracking, setTracking] = useState<Tracking>();
   const previous = useRef<{ body: string; key: string }>();
   const status = useRef<HTMLElement>(null);
@@ -54,13 +57,13 @@ export default function RestorePage({ active, ready, locked, repos, source, onSe
     return () => { controller.abort(); window.clearTimeout(timer); };
   }, [active, running, job?.id, tracking?.error]);
 
-  async function submit({ repo, snapshot, targetDir }: Submission) {
-    if (busy || locked) return;
-    const body = { repoId: repo.id, replicaId: snapshot.id, snapshotId: snapshot.locator, targetDir };
+  async function submit({ repo, snapshot, targetNodeId, device, targetDir }: Submission) {
+    if (busy || locked || !ready) return;
+    const body = { repoId: repo.id, replicaId: snapshot.id, snapshotId: snapshot.locator, targetNodeId, targetDir };
     const fingerprint = JSON.stringify(body);
     // Reuse the key if the server accepted the request but its response was lost.
     if (previous.current?.body !== fingerprint) previous.current = { body: fingerprint, key: newIdempotencyKey() };
-    const info = { label: `${repo.name} · ${snapshotLabel(snapshot)}`, targetDir };
+    const info = { label: `${repo.name} · ${snapshotLabel(snapshot)}`, device, targetDir };
     setTracking(info);
     window.requestAnimationFrame(() => status.current?.focus());
     try {
@@ -79,7 +82,7 @@ export default function RestorePage({ active, ready, locked, repos, source, onSe
     <>
       <div className="page-title">
         <h2>恢复数据</h2>
-        <p className="page-subtitle">选好备份版本后，可以下载单个文件，也可以将整份快照恢复到服务器上的空目录。</p>
+        <p className="page-subtitle">单个文件通过浏览器下载。整份快照可恢复到面板本机或已授权远程设备上的空目录。</p>
       </div>
       {tracking && (
         <section className="card restore-job" aria-live="polite" ref={status} tabIndex={-1}>
@@ -88,7 +91,7 @@ export default function RestorePage({ active, ready, locked, repos, source, onSe
             {job ? <StateBadge state={job.state} /> : !tracking.error && '正在提交…'}
             {job && <span className="mono-id">作业编号：{job.id}</span>}
           </div>
-          <p className="muted">{tracking.label} → <code>{tracking.targetDir}</code></p>
+          <p className="muted">{tracking.label} → <bdi>{tracking.device}</bdi> · <code>{tracking.targetDir}</code></p>
           {(tracking.error || job?.error) && (
             <div className="banner danger space-between mb-0" role="alert">
               {tracking.error || job?.error?.message || '恢复失败'}
@@ -116,7 +119,7 @@ export default function RestorePage({ active, ready, locked, repos, source, onSe
             {repo ? (
               <Versions key={repo.id} repo={repo} replicaId={source.replicaId}
                 onSelect={id => onSelect({ repoId: repo.id, replicaId: id })}
-                locked={locked} busy={busy} submit={submit} />
+                nodes={ready ? nodes : undefined} onRefresh={onRefresh} locked={locked} busy={busy} submit={submit} />
             ) : (
               <div>
                 <label htmlFor="restore-version">备份时间与编号</label>
@@ -131,7 +134,10 @@ export default function RestorePage({ active, ready, locked, repos, source, onSe
   );
 }
 
-type Actions = { locked: boolean; busy: boolean; submit: (request: Submission) => void };
+type Actions = {
+  nodes?: NodeItem[]; onRefresh: () => void;
+  locked: boolean; busy: boolean; submit: (request: Submission) => void;
+};
 
 function Versions({ repo, replicaId, onSelect, ...actions }: Actions & {
   repo: RepoItem; replicaId?: string; onSelect: (id: string) => void;
@@ -176,9 +182,8 @@ function Versions({ repo, replicaId, onSelect, ...actions }: Actions & {
   );
 }
 
-function SnapshotActions({ repo, snapshot, locked, busy, submit }: Actions & { repo: RepoItem; snapshot: SnapshotReplica }) {
+function SnapshotActions({ repo, snapshot, nodes, onRefresh, locked, busy, submit }: Actions & { repo: RepoItem; snapshot: SnapshotReplica }) {
   const [mode, setMode] = useState<'files' | 'whole'>();
-  const [target, setTarget] = useState('');
   if (cloudRootDenied(repo)) return <p className="restore-wide banner warn" role="status">网盘目录授权已移除。当前仅能查看索引，请先恢复原位置的授权。</p>;
   if (snapshot.state === 'forgotten') return <p className="restore-wide muted" role="status">这个版本已清理，请选择其他版本。</p>;
   if (snapshot.format !== 'restic') return <p className="restore-wide muted" role="status">离线归档需要先检查空间并解包，不能在这里直接浏览或恢复。</p>;
@@ -198,16 +203,9 @@ function SnapshotActions({ repo, snapshot, locked, busy, submit }: Actions & { r
       {!snapshot.complete && <p className="banner warn mt-8" role="status">这次备份可能不完整，请先核对需要的文件。</p>}
       {!locked && mode === 'files' && <SnapshotBrowser replicaId={snapshot.id} />}
       {!locked && mode === 'whole' && (
-        <form className="restore-panel" onSubmit={e => {
-          e.preventDefault();
-          if (target.trim()) submit({ repo, snapshot, targetDir: target });
-        }}>
-          <label htmlFor="restore-target">服务器上的目标空目录</label>
-          <input id="restore-target" value={target} onChange={e => setTarget(e.target.value)} required disabled={busy} placeholder="例如 /var/lib/duobei/restores/site-v1" />
-          <p className="hint">目录须在允许的恢复范围内。为避免覆盖，目录非空时服务器会拒绝恢复。</p>
-          {target.trim() && <p className="restore-confirm">将「{repo.name}」的 {snapshotLabel(snapshot)} 整份恢复到 <code>{target}</code></p>}
-          <button className="btn" type="submit" disabled={busy || !target.trim()}>{busy ? '已有恢复作业待确认' : '确认整份恢复'}</button>
-        </form>
+        <RestoreDestination nodes={nodes} onRefresh={onRefresh} busy={busy}
+          source={`「${repo.name}」的 ${snapshotLabel(snapshot)}`}
+          onSubmit={target => submit({ repo, snapshot, ...target })} />
       )}
     </div>
   );

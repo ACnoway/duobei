@@ -20,8 +20,18 @@
 - **当时配置**：在同一窗口查看运行所用的版本、步骤、设备、备份目录、目标和前置依赖。版本变化时提示当前版本号；展开可核对配置和尝试记录原文。只读查看不重跑任务。点「关闭」或按 Esc 返回原列表并刷新状态，保留搜索和筛选条件。
 - **恢复数据**：选择仓库和版本，或从「存储仓库 → 查看快照 → 恢复此版本」直达。只读索引，未指定版本时优先选最近一份完整、未清理的 Restic 快照；如果只能找到不完整的在线版本，会提示先检查文件。手动选定或直达的版本如果已消失，不自动换成最新版本。选中后先核对时间、编号和完整性，再点「浏览文件」或「整份恢复」。离线归档需要单独解包，已清理的版本不可操作。
 - **浏览文件**：只列当前目录的直接子项，每页 50 条。支持前后翻页、返回上一级、回到根目录和原地重试；空目录也能返回。只有普通文件提供下载，浏览器会先接收完整文件再保存。切换版本会清空目录、翻页位置和目标目录，并取消未完成的浏览器读取。
-- **整份恢复**：输入服务器允许范围内的空目录，核对版本与目的地后再提交。请求同时携带 `repoId`、`replicaId`、`snapshotId` 和 `targetDir`。作业卡单独显示本次来源、目标和状态，切换侧栏再回来仍可查看；查询失败可重新查询，不会重复发起恢复。页面刷新或退出不保留作业卡，也不会取消已提交的作业。
+- **整份恢复**：按设备名称选择[整份快照的恢复位置](#whole-restore)。这里的来源是面板已索引的 Restic 快照，「设备 → 远端备份」的独立记录不会加入该索引。
 - **加载与异常**：概览会加载设备、仓库、任务、运行记录和最新可恢复摘要；其他页面按需加载。实时更新连接后会刷新当前页面；部分请求失败时保留已有数据并提供重试，不会把普通接口错误当成登录失效。
+
+### <a id="whole-restore"></a>整份恢复：选设备和空目录
+
+1. 核对 Restic 快照后，点「整份恢复」，在「目标设备」核对名称。**面板本机**是运行面板的服务器或容器，不是浏览器所在电脑。要写回原设备或另一台机器，请选对应的在线 Agent；不可选时检查[接收授权](AGENT_INSTALL.md#agent-restore)，再点「刷新设备」。选原设备也不等于覆盖原路径。
+2. 点「浏览目录」，从该设备允许的恢复根逐层进入，点「使用当前空目录」，或填写一个新目录名后点「使用新目录」。也可直接填写目标设备上的完整绝对路径。浏览和选择不创建目录，也不保证可写；恢复时会再次检查，拒绝写入非空目录。
+3. 面板本机的根由服务端 `--allowed-restores` / `DUOBEI_ALLOWED_RESTORES` 配置，无需 Agent 接收开关。先准备好可写目录。Docker 用**目标容器内**的路径，如 `/var/lib/duobei/restores/drill-01`，确认已挂载可写持久卷。
+4. **远程恢复**只支持普通文件和目录，不保留原权限、时间戳和链接。按展开后的大小预算空间：面板需暂存一份明文文件树，Agent 状态目录需容纳完整 tar，目标目录还需容纳解包结果。同一磁盘上的用量要相加并留余量。详见[传输与校验](04-agent.md#restore-receive)。
+5. 核对版本、设备名称和路径，点「确认整份恢复」。在「最近一次整份恢复」查看本次来源、实际目标设备、路径、作业编号和状态。切换侧栏不丢失作业卡；刷新页面或退出会清除卡片，但不取消作业。查询失败点「重新查询」，不会重新提交。
+
+**断线不会改投其他设备。** 失败可能留下部分文件，收尾时失联则结果可能不明。先核对作业状态和目标上的实际文件，确认写入已停止，再决定是否换新空目录重试。恢复后检查文件和数据库，验收通过后再切换业务。
 
 ### 设置与高影响操作
 
@@ -92,7 +102,9 @@
 | P1–2 | GET /repositories/{id}/snapshots，POST /repositories/{id}/snapshots/refresh | GET 只读面板索引。旧 `?refresh=true` 返回 405，改用 POST 刷新，无需请求体；Cookie 会话必须带 CSRF 头。两者成功均返回按采集时间倒序的 `items` |
 | P1–2 | PATCH /repositories/{id}/grants，POST /repositories/{id}/detach | 修改 canWrite、canMaintain、凭据引用及 grantRev。解绑有活动任务则先显示阻塞项 |
 | P1–3 | POST /flows/preview、/flows，PUT /flows/{id}，GET /flows/{id} | 见样例。预览无副作用，创建初始暂停，发布返回 flowId、rev、ETag 与校验摘要 |
-| P1–3 | POST /flows/{id}/runs、/restores，GET /jobs/{id} | flowRev、stepId、batchIds 或 replicaId、目标节点及空目录 → 异步作业。恢复须独立校验目标写权限 |
+| P1–3 | POST /flows/{id}/runs，GET /jobs/{id} | flowRev、stepId、batchIds → 异步作业；按作业编号查询状态 |
+| P1–3 | POST /restore-locations/browse | 已认证，Cookie 会话须带 `X-CSRF-Token`。提交 `{targetNodeId, root, directory, query}`，`root` 取目标节点 `capabilities.allowedRestores` 中的原值；`directory` 为 `/` 分隔的相对目录，空串表示根。返回 `items`（按 `query` 筛选的直接子目录名，最多 200 个）、`truncated` 和 `empty`。即使无匹配目录，文件和隐藏项也会使 `empty` 为假。 |
+| P1–3 | POST /restores | 已认证，Cookie 会话须带 `X-CSRF-Token`。面板提交 `{repoId, replicaId, snapshotId, targetNodeId, targetDir}`，`targetDir` 为目标设备上的绝对路径。面板始终指定 `targetNodeId`。为兼容旧客户端，省略该字段只表示面板本机；指定的设备不可用时不回退。返回 `jobId`，用 `GET /jobs/{id}` 查询。 |
 | P2 | POST /agents/{id}/captures | 当前设备声明的 `{source,repo,nativeId}`，必须带小写 UUID `Idempotency-Key`；202 返回记录而非完成保证。同主同设备同键同配置只返回原记录，不重发；冲突 409，锁库 423。拒绝额外字段 |
 | P2 | GET /agents/{id}/captures | 本人设备最近十次 `items`：`id`、三项配置、`state`、`createdAt`、可选 `finishedAt` 和 `snapshotId`。可带原 `Idempotency-Key` 查询 `matchedId`；不触发执行。已停用设备历史仍可读 |
 | P2 | POST /nodes/enrollments、/nodes/{id}/revoke | 能力上限、到期时间 → 仅展示一次配对信息。提供 `nameHint` 时优先使用面板指定名称，否则使用 Agent 上报的主机名。吊销后禁止续约和重新获取原绑定。 |

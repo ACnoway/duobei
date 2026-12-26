@@ -49,6 +49,7 @@ type EnrollmentResult struct {
 }
 
 type liveConn struct {
+	restores   sync.Map // message ID -> chan protocol.RestoreReply, scoped to this session
 	capture    *protocol.CaptureProfile
 	nodeID     string
 	generation int
@@ -416,6 +417,8 @@ func (g *Gateway) handleMessage(ctx context.Context, lc *liveConn, env protocol.
 	}
 	now := store.NowMillis()
 	switch env.Type {
+	case protocol.TypeRestoreReply:
+		lc.restoreReply(env)
 	case protocol.TypeHeartbeat:
 		_, _ = g.db.SQL.ExecContext(ctx, `UPDATE nodes SET seen_at=? WHERE id=?`, now, lc.nodeID)
 		_, _ = g.db.SQL.ExecContext(ctx, `UPDATE device_sessions SET last_heartbeat_at=? WHERE connection_id=?`, now, lc.connID)

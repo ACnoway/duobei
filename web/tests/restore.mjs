@@ -15,7 +15,19 @@ try {
   const button = name => page.getByRole('button', { name, exact: true });
   const repo = page.getByLabel('存储仓库', { exact: true });
   const version = page.getByLabel(/备份时间与编号/);
-  const errors = [], downloads = [], submissions = [], files = [];
+  const device = page.getByLabel('目标设备', { exact: true });
+  const target = page.getByLabel('目标空目录', { exact: true });
+  const errors = [], downloads = [], submissions = [], files = [], browses = [];
+  const local = { id: 'server-17', isLocal: true, name: '杭州主机', capabilities: { allowedRestores: ['/restore'] } };
+  const remote = { id: 'agent-8', isLocal: false, name: '仓库电脑', online: true,
+    capabilities: { restoreReceive: true, allowedRestores: ['C:\\Restore', 'D:\\Backup'] } };
+  let nodes = [remote, local,
+    { ...remote, id: 'offline', name: '离线端', online: false },
+    { ...remote, id: 'revoked', name: '旧设备', revokedAt: 123 },
+    { ...remote, id: 'legacy', name: '旧代理', capabilities: { allowedRestores: ['/test'] } },
+    { ...remote, id: 'disabled', name: '未开启', capabilities: { restoreReceive: false, allowedRestores: ['/test'] } },
+    { ...remote, id: 'empty', name: '未授权', capabilities: { restoreReceive: true, allowedRestores: [] } },
+  ];
   page.on('pageerror', e => errors.push(e.message));
   page.on('download', d => files.push(d.suggestedFilename()));
   const repos = [{ id: 'r', name: '本机仓库' }, { id: 'slow', name: '归档仓库' }];
@@ -24,7 +36,8 @@ try {
     state: id === 'd' ? 'forgotten' : 'verified', format: id === 'c' ? 'tar_zst' : 'restic', complete: true,
   }));
   // Node 20 doesn't have Promise.withResolvers yet.
-  let releaseRepo, releaseTree;
+  let releaseRepo, releaseTree, releaseBrowse;
+  const lateBrowse = new Promise(resolve => { releaseBrowse = resolve; });
   const lateRepo = new Promise(resolve => { releaseRepo = resolve; });
   const lateTree = new Promise(resolve => { releaseTree = resolve; });
   let failList = true, failJob = true, omitB = false;
@@ -42,6 +55,7 @@ try {
       { repoId: 'r', name: '本机仓库', verifiedReplicas: 2, unverifiedReplicas: 1, latestRestorableCapturedAt: versions[0].capturedAt, rpoGapSeconds: 3600 },
       { repoId: 'slow', name: '归档仓库', verifiedReplicas: 0, unverifiedReplicas: 0, latestRestorableCapturedAt: 0, rpoGapSeconds: -1 },
     ] });
+    if (path === '/nodes') return reply({ items: nodes });
     if (path === '/repositories') return reply({ items: repos });
     if (path.endsWith('/snapshots/refresh')) return reply({ message: '仓库暂时不可用' }, 409);
     if (path === '/repositories/slow/snapshots') {
@@ -69,6 +83,23 @@ try {
       assert.equal(request.headers()['x-csrf-token'], 'test');
       downloads.push(request.postDataJSON());
       return route.fulfill({ contentType: 'application/octet-stream', body: downloads.length === 1 ? 'x' : 'abc' });
+    }
+    if (path === '/restore-locations/browse') {
+      assert.equal(request.method(), 'POST');
+      assert.equal(request.headers()['x-csrf-token'], 'test');
+      const body = request.postDataJSON();
+      browses.push(body);
+      const { targetNodeId, root, directory, query } = body;
+      const listing = (items, empty = false) => reply({ items, empty, truncated: false });
+      if (targetNodeId === local.id) {
+        if (!directory) return listing(['父目录']);
+        if (query) { await lateBrowse; return listing(['旧设备目录']); }
+        return listing([]); // Only files: no visible directories does not mean empty.
+      }
+      if (root === 'C:\\Restore') return reply({ message: '代理读取失败' }, 409);
+      if (!directory) return listing(['归档']);
+      if (directory === '归档') return listing(query ? [] : ['空目录']);
+      return listing([], directory === '归档/空目录');
     }
     if (path === '/restores') {
       assert.ok(request.headers()['idempotency-key']);
@@ -130,13 +161,97 @@ try {
   assert.equal(await button('浏览文件').count(), 0);
   await version.selectOption('b');
   await button('整份恢复').click();
-  await page.getByLabel('服务器上的目标空目录').fill('/restore/new');
+  assert.equal(await device.inputValue(), local.id);
+  assert.match(await device.locator('option:checked').innerText(), /杭州主机.*面板本机/);
+  await page.getByText(/Docker 部署请填写容器内路径/).waitFor();
+  for (const [id, reason] of [['offline', /离线/], ['revoked', /已停用/], ['legacy', /升级.*--enable-restore/],
+    ['disabled', /--enable-restore/], ['empty', /未授权/]]) {
+    const option = device.locator(`option[value="${id}"]`);
+    assert.ok(await option.isDisabled());
+    assert.match(await option.innerText(), reason);
+  }
+  await button('浏览目录').click();
+  await button('进入 父目录').click();
+  await page.getByText('没有可列出的子目录。', { exact: true }).waitFor();
+  assert.deepEqual(browses.at(-1), { targetNodeId: local.id, root: '/restore', directory: '父目录', query: '' });
+  assert.equal(await button('使用当前空目录').count(), 0);
+  await page.getByLabel('在当前目录下指定新目录名').fill('new');
+  await button('使用新目录').click();
+  assert.equal(await target.inputValue(), '/restore/父目录/new');
+  assert.equal(submissions.length, 0);
+  await target.fill('/restore-other/new');
+  assert.ok(await button('确认整份恢复').isDisabled());
+  await target.fill('/restore/new');
+  assert.match(await page.locator('.restore-confirm').innerText(), /杭州主机.*\/restore\/new/);
   await button('确认整份恢复').click();
   await button('重新查询').waitFor();
   assert.ok(await button('已有恢复作业待确认').isDisabled());
   await button('重新查询').click();
   await page.getByText('成功', { exact: true }).waitFor();
-  assert.deepEqual(submissions, [{ repoId: 'r', replicaId: 'b', snapshotId: 'b'.repeat(64), targetDir: '/restore/new' }]);
+  const snapshot = { repoId: 'r', replicaId: 'b', snapshotId: 'b'.repeat(64) };
+  assert.deepEqual(submissions, [{ ...snapshot, targetNodeId: local.id, targetDir: '/restore/new' }]);
+
+  // Switch devices mid-search. The previous path and the late reply must not carry over.
+  await button('浏览目录').click();
+  await button('进入 父目录').click();
+  await page.getByText('没有可列出的子目录。', { exact: true }).waitFor();
+  const pendingBrowse = page.waitForRequest('**/restore-locations/browse');
+  await page.getByLabel('搜索当前目录').fill('旧');
+  await button('搜索').click();
+  await pendingBrowse;
+  await device.selectOption(remote.id);
+  releaseBrowse();
+  assert.equal(await target.inputValue(), '');
+  assert.equal(await page.getByLabel('选择恢复目录').count(), 0);
+  assert.match(await page.locator('.restore-job').innerText(), /杭州主机.*\/restore\/new/);
+  await page.getByText(/普通文件和目录.*符号链接.*私有暂存空间.*部分文件/).waitFor();
+  await target.fill('D:\\Backup\\manual');
+  assert.ok(await button('确认整份恢复').isEnabled());
+  nodes = [local, { ...remote, online: false }];
+  await button('刷新设备').click();
+  await page.getByText(/离线，请刷新或重新选择目标设备/).waitFor();
+  assert.equal(await device.inputValue(), remote.id);
+  assert.equal(await button('确认整份恢复').count(), 0);
+  nodes = [local];
+  await button('刷新设备').click();
+  await page.getByText(/设备已不可用，请刷新或重新选择目标设备/).waitFor();
+  assert.equal(await device.inputValue(), remote.id);
+  assert.equal(await target.count(), 0);
+  nodes = [local, remote];
+  await button('刷新设备').click();
+  assert.equal(await target.inputValue(), '');
+  await button('浏览目录').click();
+  await page.getByText(/代理读取失败/).waitFor();
+  await page.getByLabel('从这里开始浏览').selectOption('D:\\Backup');
+  await button('进入 归档').click();
+  await button('进入 空目录').waitFor();
+  assert.equal(await page.getByText('旧设备目录').count(), 0);
+  await page.getByLabel('搜索当前目录').fill('无匹配');
+  await button('搜索').click();
+  await page.getByText('没有匹配的目录。').waitFor();
+  assert.equal(await button('使用当前空目录').count(), 0);
+  assert.deepEqual(browses.at(-1), { targetNodeId: remote.id, root: 'D:\\Backup', directory: '归档', query: '无匹配' });
+  await button('清空搜索').click();
+  await button('进入 空目录').click();
+  await button('使用当前空目录').click();
+  assert.deepEqual(browses.at(-1), { targetNodeId: remote.id, root: 'D:\\Backup', directory: '归档/空目录', query: '' });
+  const remotePath = 'D:\\Backup\\归档\\空目录';
+  assert.equal(await target.inputValue(), remotePath);
+  assert.match(await page.locator('.restore-confirm').innerText(), /仓库电脑.*D:\\Backup\\归档\\空目录/);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 360);
+  await button('确认整份恢复').click();
+  await page.getByText('成功', { exact: true }).waitFor();
+  assert.equal(submissions.length, 2);
+  assert.deepEqual(submissions[1], { ...snapshot, targetNodeId: remote.id, targetDir: remotePath });
+  await device.selectOption(local.id);
+  assert.equal(await target.inputValue(), '');
+  assert.match(await page.locator('.restore-job').innerText(), /仓库电脑.*D:\\Backup\\归档\\空目录/);
+  nodes = [{ ...local, capabilities: { allowedRestores: [] } }];
+  await button('刷新设备').click();
+  await page.getByText(/暂无可用设备/).waitFor();
+  assert.ok(await device.locator('option:checked').isDisabled());
+  assert.equal(await button('确认整份恢复').count(), 0);
+  assert.ok(await button('浏览文件').isEnabled());
   await button('存储仓库').click();
   await button('查看快照').first().click();
   await button('恢复此版本').nth(1).waitFor();
@@ -155,7 +270,7 @@ try {
   assert.equal(await button('浏览文件').count(), 0);
   await page.getByText('成功', { exact: true }).waitFor();
   assert.deepEqual(errors, []);
-  console.log('Restore UI: version isolation, paging, download integrity, job tracking and mobile layout passed');
+  console.log('Restore UI: versions, paging, downloads, device eligibility, local/remote destinations, job tracking and mobile layout passed');
 } finally {
   await browser.close();
   await server?.close();

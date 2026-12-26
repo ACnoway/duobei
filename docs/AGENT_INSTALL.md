@@ -1,6 +1,6 @@
 # 部署面板与独立 Agent
 
-使用同一版本的服务端和 Agent。控制面自带本机节点，不需要再装一个 Agent。独立 Agent 用于其他机器主动连回面板；默认只接入、心跳、重连与对账。要允许手动备份，请在设备上[单独授权](#agent-capture)。不要把「在线」当作已经备份。
+使用同一版本的服务端和 Agent。控制面自带本机节点，不需要再装一个 Agent。独立 Agent 用于其他机器主动连回面板；默认只接入、心跳、重连与对账。[接收整份恢复](#agent-restore)与[手动备份](#agent-capture)需在设备上分别授权。不要把「在线」当作已经备份。
 
 ## 从面板添加设备（首次安装）
 
@@ -80,11 +80,40 @@ agent logs --tail=30
 
 Agent 无入站端口，首次注册和常驻进程使用同一 `remote_agent_data` 卷。更换终端后重新设置地址并定义 `agent` 函数。重启或升级只执行 `agent pull && agent up -d`，不重新注册、不跨机器复制身份卷。控制面和 Agent 使用不同项目名和不同卷；不要让多台设备共享一个身份。
 
+<a id="agent-restore"></a>
+
+## 允许这台设备接收整份恢复
+
+独立 Agent **默认不接收**。注册角色须含 `storage` 或 `runner`，在原启动命令加 `--enable-restore --allowed-restores=/mnt/duobei-restore`（替换为实际路径），或设置下列环境变量。仅设置允许根不会启用接收。无需在接收端配置仓库密码或启用手动备份。
+
+- `DUOBEI_ALLOWED_RESTORES` 可填多个绝对路径，用英文逗号分隔。根必须已存在、专用、可写，根及祖先不能是符号链接。不要使用卷根，不能与状态目录、工作目录、备份源、仓库及其允许根、程序或 TLS 文件等受保护路径相互包含。先核对磁盘挂载。
+- Unix 恢复根必须归 Agent 运行账号所有且权限为 `0700`，状态目录也应私有。Windows 恢复根及状态目录使用受限 ACL：属主和获准访问者仅限服务账号、SYSTEM 或本机管理员组，检查继承权限。无有效根时设备不会声明接收能力。
+
+**Linux / systemd**：独立包或一键安装在 `/etc/duobei-standalone/agent.env` 中保留原配置，加入或更新：
+
+```ini
+DUOBEI_ENABLE_RESTORE=true
+DUOBEI_ALLOWED_RESTORES=/var/lib/duobei-standalone/restores
+```
+
+该目录由安装器为 `duobei-standalone` 创建。若用统一包 `deploy/install.sh`，则改 `/etc/duobei/agent.env`，保留其 `DUOBEI_ALLOWED_RESTORES=/var/lib/duobei/agent-restores`（账号 `duobei-agent`），不要用面板的 `/var/lib/duobei/restores`。修改后执行 `sudo systemctl restart duobei-agent`。
+
+**Docker Compose**：在原 `agent` 服务的 `environment` 下加入 `DUOBEI_ENABLE_RESTORE: "true"`，保留 `DUOBEI_ALLOWED_RESTORES: /var/lib/duobei/restores`。模板将 `remote_agent_restores` 卷挂到这个容器内路径；它与面板的 `duobei_restores` 不是同一个卷。先核对卷和属主（容器内 UID 10001），不要假设已有卷权限为 `0700`。以向导生成的 `compose.yml` 和正在运行的 Agent 为例：
+
+```bash
+docker compose exec agent chmod 0700 /var/lib/duobei/restores
+docker compose up -d agent
+```
+
+Release 模板用上文的 `agent` 函数代替 `docker compose`。一键安装的 `docker run` 只挂了身份卷；重建时沿用原 `duobei-agent-data` 和安全选项，另挂可写私有目录（如 `-v /mnt/duobei-restore:/var/lib/duobei/restores`）并加 `-e DUOBEI_ENABLE_RESTORE=true`。不要重新注册。
+
+重连后在「恢复数据 → 整份恢复」点「刷新设备」，先用小快照[测试恢复](06-console.md#whole-restore)。撤权前先核对在途作业，再移除启用参数或设 `DUOBEI_ENABLE_RESTORE=false` 并重启或重建容器。
+
 <a id="agent-capture"></a>
 
 ## 让面板请求这台设备备份一次
 
-这项设置只允许一对固定目录：**本设备的一个源目录 → 本设备已有的专用 Restic 仓库**。不需要开放入站端口，不经过面板中转文件。备份路径和仓库 ID 会显示给设备所有者。单纯注册、安装或设置允许根不会启用执行。暂不支持远端定时、脚本、网盘、远端恢复或跨设备复制。
+这项设置只允许一对固定目录：**本设备的一个源目录 → 本设备已有的专用 Restic 仓库**。不需要开放入站端口，不经过面板中转文件。备份路径和仓库 ID 会显示给设备所有者。单纯注册、安装或设置允许根不会启用执行。暂不支持远端定时、脚本、网盘或跨设备复制。手动备份的记录不进入面板快照索引；启用接收恢复也不会改变这一点。
 
 1. 在设备上装好 Restic，按上文注册，保留原 `--state-dir` 和设备身份。注册权限须含 `source`、`storage`、`runner`。不要同时运行服务和第二个同身份进程。以下为已配对的 Linux 示例，服务账户须能读源、写仓库及状态目录。
 2. 单独准备并核实**已初始化**的仓库，不能与本机面板登记的仓库或其他写入者共用。将仓库密码安全写入状态目录的 `capture.password`（普通单行文件，最多 4096 字节，不允许链接，Unix 权限 `0400` 或 `0600`，Windows 仅允许当前账户、SYSTEM 和管理员组读取）。不要放进命令参数、服务日志或备份源，另行安全保存恢复所需的密码。用相同账户查看仓库配置，取 `id` 的完整 64 位小写十六进制值：

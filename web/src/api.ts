@@ -49,6 +49,7 @@ export interface NodeItem {
     allowedSources: string[];
     allowedRepos: string[];
     allowedRestores: string[];
+    restoreReceive?: boolean;
     dockerEnabled: boolean;
     dockerAvailable: boolean;
     scriptsEnabled: boolean;

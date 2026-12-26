@@ -157,7 +157,7 @@ export default function App() {
     function list<T>(path: string, set: (items: T[]) => void) {
       load<{ items: T[] }>(path, data => set(data.items ?? []));
     }
-    if (['overview', 'nodes', 'flows', 'hooks', 'repos'].includes(tab)) {
+    if (['overview', 'nodes', 'flows', 'hooks', 'repos', 'restore'].includes(tab)) {
       list<NodeItem>('/nodes', items => {
         setNodes(items);
         setHookNodeId(id => id || items[0]?.id || '');
@@ -1032,7 +1032,7 @@ export default function App() {
         )}
 
         <RestorePage
-          active={tab === 'restore'} ready={ready} repos={repos} locked={!!sys?.vault.locked}
+          active={tab === 'restore'} ready={ready} repos={repos} nodes={nodes} onRefresh={refresh} locked={!!sys?.vault.locked}
           source={restoreSource} onSelect={setRestoreSource} onRepositories={() => setTab('repos')}
         />
 

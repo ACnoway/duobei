@@ -39,7 +39,7 @@
   - 增量归档链支持 `native_delta`（及可选 Duplicity 探测）、周期全量与最大增量轮转、无缓存中间版本恢复、缺卷影响范围定位（重建新基线不伪造旧历史）与递归前序清理保护。
 
 ### 4. 日常运维、桌面 Agent 与可选加密中继
-- **网页恢复与托管接收端**：按批次选源、文件树分页浏览、授权单文件流式下载、离线归档空间预估与安全解包；受控接收端支持凭据轮换与失挂哨兵保护。
+- **网页恢复与托管接收端**：浏览快照文件树，单文件下载到浏览器，整份 Restic 快照可恢复到面板本机或已授权的在线 Agent。另支持离线归档空间预估与安全解包；受控接收端支持凭据轮换与失挂哨兵保护。
 - **仓库巡检、多通道告警与可选自动清理**：支持结构检查与数据回读巡检、Webhook / Telegram / Email 去重告警与恢复通知；**自动清理默认关闭**，需逐仓逐任务显式开启，且受暂停状态、撤权、活跃恢复、过期校验、外部导入与增量链前序依赖多重阻断保护。
 - **独立口令加密 Recovery Kit**：按目的地导出限时单次下载的 `.duobei-kit.enc`，用 `duobei kit decrypt --help` 查看离线解密方法。提前保存二进制、独立口令与相应的外部解密密钥，参见[独立恢复手册](docs/RECOVERY_GUIDE.md)。恢复包只含访问资料和索引，不含业务数据。
 - **跨平台桌面 Agent（Linux / Windows / macOS）**：统一平台抽象与差异矩阵，支持 Windows 中文与 `\\?\` 超长路径映射、macOS 目录撤权诊断、休眠/唤醒与换网后先对账再恢复（拒绝复用旧租约继续写，已完成副本不重复，未确认操作不释锁）。
@@ -153,14 +153,16 @@ go test ./...
 1. 在「概览」按提示点「启用本机」，然后点「添加仓库」，选硬盘或网盘，在空目录中「新建仓库」。已有 Restic 仓库请点「导入已有仓库」（只读），不要重新初始化。
 2. 在可写仓库旁点「新建备份 → 选择备份目录」，进入要保护的目录后点「添加当前目录」，也可每行手填一个路径。这里是面板所在设备的路径，Docker 用户需先将源目录只读映射到容器内，例如 `/mnt/sources/my-site`。核对时区和频率，点「保存并发布」。发布时会自动校验，但自动备份默认保持暂停。
 3. 先点「立即备份」查看日志。确认没问题后，去「备份任务」里单独点「开启定时」。
-4. 在「存储仓库 → 查看快照」点「恢复此版本」，或直接在「恢复数据」选仓库和版本。核对时间与编号，点「浏览文件」下载一个文件做抽查；建议再点「整份恢复」，恢复到服务器允许范围内的独立空目录，验证文件能正常打开。详见[控制台操作说明](docs/06-console.md)。
+4. 在「存储仓库 → 查看快照」点「恢复此版本」，或在「恢复数据」选仓库和版本。核对时间与编号，点「浏览文件」通过浏览器下载单个文件做抽查。再做一次[整份恢复演练](docs/06-console.md#whole-restore)，验证文件和数据库。
+
+**整份 Restic 快照写到哪里？** 在「整份恢复 → 目标设备」按名称选择面板本机（运行面板的服务器或容器），也可选已[授权接收恢复](docs/AGENT_INSTALL.md#agent-restore)且在线的原设备或其他 Agent。点「浏览目录」选空目录或指定新目录，也可手填允许范围内的绝对路径。默认面板 Compose 可用 `/var/lib/duobei/restores/test-01`（容器内路径，卷 `duobei_restores`）。确认前和查看作业状态时都要核对设备与路径，不要覆盖生产数据。
 
 日常可以在「概览」点「立即备份」，或者点上次结果查看日志。排查问题时，到「运行记录」按任务名或编号搜索最近 100 次运行，选「失败 → 查看日志 → 只看警告和错误」。切换到「当时配置」可以核对该次备份使用的版本和目录，不会重新执行。详见[控制台操作](docs/06-console.md)和[定时采集限制](docs/03-scheduler.md#local-clock)。
 
 ## 部署模板索引
 
 - Linux：从源码构建目录或解压后的发布包根目录执行 `bash deploy/install.sh check`，确认文件后执行 `sudo bash deploy/install.sh install`。检查 `/etc/duobei/server.env` 后自行启用 `duobei-server`。主密钥默认在 `/etc/duobei/keys/master.key`，控制面本地节点使用 `/var/lib/duobei/local-agent`；独立 `duobei-agent` 使用 `/var/lib/duobei/agent`。旧安装须先停服并备份，核对旧密钥、节点身份归属和 `/etc/systemd/system` 中的旧单元再迁移。Nginx 模板适用 1.25.1+，请先替换域名和证书路径。
-- 独立 Agent：使用 HTTPS 控制面基址（不加 `/agent/v1/connect`）。首次注册才设置 `DUOBEI_ENROLL_TOKEN`，注册后立即移除。Linux 在 `/etc/duobei/agent.env` 配置 `DUOBEI_SERVER_URL`，再启用 `duobei-agent`。
+- 独立 Agent：使用 HTTPS 控制面基址（不加 `/agent/v1/connect`）。优先交互式注册；若用 `DUOBEI_ENROLL_TOKEN`，首次注册后立即移除。Linux 独立包或一键安装使用 `/etc/duobei-standalone/agent.env`，统一包使用 `/etc/duobei/agent.env`。接收恢复默认关闭，详见[各安装方式的配置](docs/AGENT_INSTALL.md#agent-restore)。
 - Windows：推荐在「设备 → 添加设备」下载对应架构的 EXE 双击安装，无需 PowerShell。手动使用统一包时，将二进制放入受管理员保护的本地目录，使用管理员 PowerShell 运行 `deploy\install-agent.ps1 -ServerUrl https://panel.example.com -BinaryPath 'C:\Program Files\Duobei\duobei.exe'`（发布包内路径）。安装脚本先注册设备，再建立 `DuobeiAgent` 服务；启用系统长路径需显式传 `-EnableLongPaths`。
 - macOS：将二进制放入 `/usr/local/bin/`，编辑 plist 内的 `DUOBEI_SERVER_URL`，用相同基址执行 `duobei agent --probe --server https://panel.example.com --state-dir "$HOME/Library/Application Support/Duobei"` 完成注册，再把 plist 安装至 `~/Library/LaunchAgents/`。日志位于 `~/Library/Logs/Duobei/agent.log`。
 

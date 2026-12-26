@@ -16,16 +16,18 @@ import (
 	"github.com/ACnoway/duobei/internal/agent"
 	"github.com/ACnoway/duobei/internal/engine"
 	"github.com/ACnoway/duobei/internal/flow"
+	"github.com/ACnoway/duobei/internal/gateway"
 	"github.com/ACnoway/duobei/internal/hooks"
 	"github.com/ACnoway/duobei/internal/store"
 	"github.com/ACnoway/duobei/internal/vault"
 )
 
 type Runner struct {
-	db       *store.DB
-	vault    *vault.Vault
-	restic   *engine.ResticEngine
-	agentCfg agent.Config
+	restoreGateway *gateway.Gateway
+	db             *store.DB
+	vault          *vault.Vault
+	restic         *engine.ResticEngine
+	agentCfg       agent.Config
 
 	mu        sync.Mutex
 	cancels   map[string]context.CancelFunc
@@ -66,10 +68,11 @@ type RunTriggerResult struct {
 }
 
 type RestoreRequest struct {
-	RepoID     string `json:"repoId"`
-	SnapshotID string `json:"snapshotId"`
-	ReplicaID  string `json:"replicaId,omitempty"`
-	TargetDir  string `json:"targetDir"`
+	TargetNodeID string `json:"targetNodeId,omitempty"`
+	RepoID       string `json:"repoId"`
+	SnapshotID   string `json:"snapshotId"`
+	ReplicaID    string `json:"replicaId,omitempty"`
+	TargetDir    string `json:"targetDir"`
 }
 
 // TriggerManualCapture starts a P1 single-step local capture run against the pinned flow revision.
@@ -672,24 +675,14 @@ func (r *Runner) StartRestoreJob(ctx context.Context, actorID string, req Restor
 		return nil, errors.New("repository missing password credential")
 	}
 
-	// Validate target directory is inside AllowedRestores, does not overlap repo, and is empty.
-	canonTarget, err := agent.ValidateAllowedPath(req.TargetDir, r.agentCfg.AllowedRestores)
-	if err != nil {
-		return nil, fmt.Errorf("restore target path denied: %w", err)
-	}
-	protected := []string{r.agentCfg.StateDir}
 	if engine.IsRclone(repoLocator) {
 		if err := r.restic.CheckRemote(repoLocator); err != nil {
 			return nil, err
 		}
-	} else {
-		protected = append(protected, repoLocator)
 	}
-	if err := agent.CheckNoOverlap([]string{canonTarget}, protected); err != nil {
-		return nil, fmt.Errorf("restore target overlaps protected path: %w", err)
-	}
-	if err := agent.CheckEmptyDir(canonTarget); err != nil {
-		return nil, fmt.Errorf("%w: %v", store.ErrConflict, err)
+	remote, err := r.checkRestoreDestination(ctx, actorID, &req)
+	if err != nil {
+		return nil, err
 	}
 
 	readOnly := origin == "imported" || canWrite == 0
@@ -712,7 +705,7 @@ func (r *Runner) StartRestoreJob(ctx context.Context, actorID string, req Restor
 		`, job.ID, job.Kind, job.State, req.RepoID, string(payload), now, now)); err != nil {
 			return err
 		}
-		read := RestoreRead{OwnerID: actorID, RepoID: req.RepoID, ReplicaID: req.ReplicaID, Format: "restic", Locator: req.SnapshotID, TargetDir: canonTarget}
+		read := RestoreRead{OwnerID: actorID, RepoID: req.RepoID, ReplicaID: req.ReplicaID, Format: "restic", Locator: req.SnapshotID, TargetDir: req.TargetDir}
 		if read.ReplicaID == "" {
 			err := tx.QueryRowContext(ctx, `SELECT id FROM replicas WHERE repo_id=? AND format='restic' AND locator=?`, req.RepoID, req.SnapshotID).Scan(&read.ReplicaID)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -723,7 +716,7 @@ func (r *Runner) StartRestoreJob(ctx context.Context, actorID string, req Restor
 	}); err != nil {
 		return nil, err
 	}
-	_ = r.db.RecordAudit(ctx, actorID, "restore.start", req.RepoID+":"+req.SnapshotID, "allow", requestID)
+	_ = r.db.RecordAudit(ctx, actorID, "restore.start", req.RepoID+":"+req.SnapshotID+":"+req.TargetNodeID, "allow", requestID)
 
 	go func() {
 		// Do not mutate job: the HTTP handler may still be encoding it.
@@ -735,14 +728,14 @@ func (r *Runner) StartRestoreJob(ctx context.Context, actorID string, req Restor
 			return
 		}
 		cacheDir := filepath.Join(r.agentCfg.WorkDir, "cache", req.RepoID)
-		res, runErr := r.restic.Restore(context.Background(), engine.RestoreSpec{
+		res, runErr := r.runRestore(engine.RestoreSpec{
 			RepoPath:   repoLocator,
 			Password:   string(passBytes),
 			CacheDir:   cacheDir,
 			SnapshotID: req.SnapshotID,
-			TargetDir:  canonTarget,
+			TargetDir:  req.TargetDir,
 			ReadOnly:   readOnly,
-		}, nil)
+		}, remote)
 		outcome.ResultJSON, _ = json.Marshal(res)
 		if runErr != nil {
 			msg := engine.Redact(runErr.Error(), []string{string(passBytes)})

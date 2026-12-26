@@ -24,6 +24,7 @@ type Config struct {
 	AllowedRepos    []string
 	AllowedRestores []string
 	WorkDir         string
+	EnableRestore   bool
 	EnableDocker    bool
 	EnableScripts   bool
 	BinaryPath      string
@@ -58,6 +59,7 @@ type Capabilities struct {
 	AllowedSources  []string                 `json:"allowedSources"`
 	AllowedRepos    []string                 `json:"allowedRepos"`
 	AllowedRestores []string                 `json:"allowedRestores"`
+	RestoreReceive  bool                     `json:"restoreReceive"`
 	WorkDir         string                   `json:"workDir"`
 	DockerEnabled   bool                     `json:"dockerEnabled"`
 	DockerAvailable bool                     `json:"dockerAvailable"`
@@ -136,6 +138,7 @@ func ProbeCapabilities(ctx context.Context, cfg Config) Capabilities {
 		binPath, _ = os.Executable()
 	}
 	watchdogReady := binPath != ""
+	restores := cfg.restoreRoots()
 
 	return Capabilities{
 		Roles:           []string{"source", "storage", "runner"},
@@ -144,7 +147,8 @@ func ProbeCapabilities(ctx context.Context, cfg Config) Capabilities {
 		Tools:           tools,
 		AllowedSources:  cleanRoots(cfg.AllowedSources),
 		AllowedRepos:    cleanRoots(cfg.AllowedRepos),
-		AllowedRestores: cleanRoots(cfg.AllowedRestores),
+		AllowedRestores: restores,
+		RestoreReceive:  len(restores) != 0,
 		WorkDir:         cfg.WorkDir,
 		DockerEnabled:   cfg.EnableDocker,
 		DockerAvailable: dockerAvail,
@@ -173,6 +177,9 @@ func probeTool(ctx context.Context, bin string, arg string) ToolInfo {
 		Path:      path,
 	}
 }
+
+// LocalRestoreRoots are the panel's own grants, independent of WSS receive opt-in.
+func (cfg Config) LocalRestoreRoots() []string { return cleanRoots(cfg.AllowedRestores) }
 
 func cleanRoots(in []string) []string {
 	out := make([]string, 0, len(in))

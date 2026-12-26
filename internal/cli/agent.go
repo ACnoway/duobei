@@ -44,6 +44,7 @@ func RunAgent(ctx context.Context, args []string) error {
 	fs.StringVar(&profile.Source, "capture-source", "", "Opt in to backup of this absolute local directory (requires --capture-repo and --capture-native-id)")
 	fs.StringVar(&profile.Repo, "capture-repo", "", "Absolute existing local Restic repository; put its password in a private <state-dir>/capture.password file")
 	fs.StringVar(&profile.NativeID, "capture-native-id", "", "Pinned Restic repository ID (64 lowercase hexadecimal characters)")
+	enableRestore := fs.Bool("enable-restore", EnvBool("DUOBEI_ENABLE_RESTORE"), "Receive restores into empty targets under existing private --allowed-restores directories")
 	enableDocker := fs.Bool("enable-docker", EnvBool("DUOBEI_ENABLE_DOCKER"), "Enable Docker maintenance capability")
 	enableScripts := fs.Bool("enable-scripts", EnvBool("DUOBEI_ENABLE_SCRIPTS"), "Enable custom scripts capability")
 	serverURL := fs.String("server", EnvOr("DUOBEI_SERVER_URL", ""), "Control plane URL for outbound WSS connection (e.g. https://panel.example.com)")
@@ -98,6 +99,7 @@ func RunAgent(ctx context.Context, args []string) error {
 		AllowedSources:  SplitCSV(*sources),
 		AllowedRepos:    SplitCSV(*repos),
 		AllowedRestores: SplitCSV(*restores),
+		EnableRestore:   *enableRestore,
 		EnableDocker:    *enableDocker,
 		EnableScripts:   *enableScripts,
 		BinaryPath:      binPath,
@@ -115,9 +117,7 @@ func run(ctx context.Context, cfg agent.Config, serverURL, enrollToken string, t
 	if cfg.WorkDir == "" {
 		cfg.WorkDir = filepath.Join(cfg.StateDir, "work")
 	}
-	if tlsOpts.KeyFile != "" {
-		cfg.ProtectedPaths = append(cfg.ProtectedPaths, tlsOpts.KeyFile)
-	}
+	cfg.ProtectedPaths = append(cfg.ProtectedPaths, tlsOpts.KeyFile, tlsOpts.CertFile, tlsOpts.CAFile)
 	executor, err := engine.NewAgentCapture(cfg)
 	if err != nil {
 		return err

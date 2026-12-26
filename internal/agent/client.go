@@ -74,7 +74,7 @@ func Enroll(ctx context.Context, serverURL, token string, cfg Config, tlsOpts TL
 	if err != nil {
 		return nil, err
 	}
-	caps := ProbeCapabilities(ctx, cfg)
+	caps := ProbeCapabilities(ctx, cfg.withTLSPaths(tlsOpts))
 	capsBytes, _ := json.Marshal(caps)
 
 	proof := protocol.SignEnrollProof(ed25519.PrivateKey(id.PrivateKey), token)
@@ -228,7 +228,7 @@ func (c *Client) connectOnce(ctx context.Context, onReady func()) error {
 	}
 
 	// 1. Send hello
-	caps := ProbeCapabilities(ctx, c.Cfg)
+	caps := ProbeCapabilities(ctx, c.Cfg.withTLSPaths(c.TLSOpts))
 	capsBytes, _ := json.Marshal(caps)
 	helloBytes, _ := json.Marshal(protocol.HelloPayload{
 		NodeID:       id.DeviceID,
@@ -325,6 +325,7 @@ type taskSession struct {
 	finished  map[string]journalEntry
 	reported  map[string]int
 	completed chan journalEntry
+	restores  chan protocol.Envelope // lazily started, single owner of staged bytes
 }
 
 type acceptedOffer struct {
@@ -450,6 +451,10 @@ func (s *taskSession) authorized(target string) bool {
 
 func (s *taskSession) handle(env protocol.Envelope) {
 	if s.ctx.Err() != nil || env.V != protocol.ProtocolVersion || env.NodeID != s.ready.NodeID || env.Generation != s.ready.Generation {
+		return
+	}
+	if env.Type == protocol.TypeRestoreCommand {
+		s.queueRestore(env)
 		return
 	}
 	if env.Type == protocol.TypeReconcileResolve {

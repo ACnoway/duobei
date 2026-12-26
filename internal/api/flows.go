@@ -409,10 +409,19 @@ func (s *Server) handleCancelAttempt(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateRestore(w http.ResponseWriter, r *http.Request) {
 	sess := getSession(r.Context())
-	var req scheduler.RestoreRequest
-	rawBody, err := readBodyAndDecode(r, &req)
+	// Distinguish a legacy omission from an explicit null or empty selection.
+	var body struct {
+		scheduler.RestoreRequest
+		TargetNodeID json.RawMessage `json:"targetNodeId"`
+	}
+	rawBody, err := readBodyAndDecode(r, &body)
 	if err != nil {
 		writeErr(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), "", "", false)
+		return
+	}
+	req := body.RestoreRequest
+	if body.TargetNodeID != nil && (json.Unmarshal(body.TargetNodeID, &req.TargetNodeID) != nil || req.TargetNodeID == "") {
+		writeErr(w, r, 422, "INVALID_RESTORE_DEVICE", "请选择有效的恢复设备", "targetNodeId", "", false)
 		return
 	}
 	idemKey := r.Header.Get("Idempotency-Key")
@@ -431,6 +440,9 @@ func (s *Server) handleCreateRestore(w http.ResponseWriter, r *http.Request) {
 
 	job, err := s.runner.StartRestoreJob(r.Context(), sess.UserID, req, getReqID(r.Context()))
 	if err != nil {
+		if restoreDestinationError(w, r, err) {
+			return
+		}
 		switch {
 		case errors.Is(err, scheduler.ErrRestoreBusy):
 			writeErr(w, r, http.StatusConflict, "RESTORE_BUSY", "仓库正在备份或维护中，请稍后再试", "", "", true)
@@ -462,8 +474,10 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 	var payload string
 	err := s.db.SQL.QueryRowContext(r.Context(), `
 		SELECT id, kind, state, ref_id, payload_json, result_json, error_json, created_at, updated_at
-		FROM jobs WHERE id=?
-	`, jobID).Scan(&j.ID, &j.Kind, &j.State, &refID, &payload, &resJSON, &errJSON, &j.CreatedAt, &j.UpdatedAt)
+		FROM jobs WHERE id=? AND (kind<>'restore' OR EXISTS (
+			SELECT 1 FROM repositories r JOIN endpoints e ON e.id=r.endpoint_id
+			WHERE r.id=jobs.ref_id AND e.owner_id=?))
+	`, jobID, getSession(r.Context()).UserID).Scan(&j.ID, &j.Kind, &j.State, &refID, &payload, &resJSON, &errJSON, &j.CreatedAt, &j.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeErr(w, r, http.StatusNotFound, "NOT_FOUND", "作业不存在", "", "", false)
 		return
